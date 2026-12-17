@@ -125,6 +125,13 @@ enum Command {
     /// Print JSON Schema for AppConfig (no config file is required)
     Schema,
 
+    /// Print the rule catalogue (rule type, label, required fields, description) as JSON
+    ListRules,
+
+    /// Print generated documentation snippets (rule table, payload fields, config defaults)
+    /// as JSON. Used by `make docs` to keep README and docs/alert-rules.md in sync.
+    DocsSnippets,
+
     /// Start the polling engine (watches all contracts in the config)
     Watch {
         /// Do not actually send webhooks; only log matched rules
@@ -240,6 +247,125 @@ fn validate_json(cfg: &AppConfig) -> serde_json::Value {
         "valid": true,
         "poll_interval_seconds": cfg.poll_interval_seconds,
         "contracts": contracts,
+    })
+}
+
+// ── Rule catalogue & docs snippets ────────────────────────────────────────────
+
+/// A single entry in the rule catalogue emitted by `list-rules`.
+#[derive(Debug, serde::Serialize)]
+struct RuleCatalogueEntry {
+    rule_type: &'static str,
+    label: &'static str,
+    required_fields: Vec<&'static str>,
+    description: &'static str,
+}
+
+/// Returns the static rule catalogue. This is the single source of truth for
+/// the generated rule table in README.md and docs/alert-rules.md.
+fn rule_catalogue() -> Vec<RuleCatalogueEntry> {
+    vec![
+        RuleCatalogueEntry {
+            rule_type: "large_transfer",
+            label: "Large Transfer",
+            required_fields: vec!["threshold"],
+            description: "Fires when a token transfer amount is greater than or equal to `threshold`.",
+        },
+        RuleCatalogueEntry {
+            rule_type: "contract_call",
+            label: "Contract Call",
+            required_fields: vec!["function"],
+            description: "Fires when the watched contract invokes the named function.",
+        },
+        RuleCatalogueEntry {
+            rule_type: "failed_tx",
+            label: "Failed Transaction",
+            required_fields: vec![],
+            description: "Fires when a transaction involving the watched contract fails.",
+        },
+        RuleCatalogueEntry {
+            rule_type: "admin_change",
+            label: "Admin Change",
+            required_fields: vec![],
+            description: "Fires when the contract's admin/owner setting is modified.",
+        },
+        RuleCatalogueEntry {
+            rule_type: "balance_threshold",
+            label: "Balance Threshold",
+            required_fields: vec!["threshold"],
+            description: "Fires when the contract's token balance crosses `threshold`.",
+        },
+    ]
+}
+
+/// Renders the rule catalogue as a Markdown table snippet.
+fn render_rule_table(rules: &[RuleCatalogueEntry]) -> String {
+    let mut out = String::new();
+    out.push_str("| Rule type | Label | Required fields | Description |\n");
+    out.push_str("| --- | --- | --- | --- |\n");
+    for r in rules {
+        let required = if r.required_fields.is_empty() {
+            "—".to_string()
+        } else {
+            r.required_fields
+                .iter()
+                .map(|f| format!("`{f}`"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        out.push_str(&format!(
+            "| `{}` | {} | {} | {} |\n",
+            r.rule_type, r.label, required, r.description
+        ));
+    }
+    out
+}
+
+/// Renders the payload field list as a Markdown table snippet.
+fn render_payload_fields() -> String {
+    let mut out = String::new();
+    out.push_str("| Field | Type | Description |\n");
+    out.push_str("| --- | --- | --- |\n");
+    let fields: &[(&str, &str, &str)] = &[
+        ("rule", "string", "Rule type that matched"),
+        ("label", "string", "Human-readable contract label"),
+        ("contract_id", "string", "Stellar contract ID (StrKey)"),
+        ("network", "string", "Network name (`mainnet`, `testnet`, `futurenet`)"),
+        ("tx_hash", "string", "Transaction hash that triggered the alert"),
+        ("ledger", "integer", "Ledger sequence number"),
+        ("timestamp", "string", "RFC 3339 timestamp of the alert"),
+        ("details", "object", "Rule-specific detail fields"),
+    ];
+    for (name, ty, desc) in fields {
+        out.push_str(&format!("| `{name}` | {ty} | {desc} |\n"));
+    }
+    out
+}
+
+/// Renders the config-defaults table as a Markdown table snippet.
+fn render_config_defaults() -> String {
+    let mut out = String::new();
+    out.push_str("| Setting | Default | Description |\n");
+    out.push_str("| --- | --- | --- |\n");
+    let defaults: &[(&str, &str, &str)] = &[
+        ("poll_interval_seconds", "10", "Seconds between Horizon poll cycles"),
+        ("cursor_file", "`cursors.json`", "Path to persisted per-contract cursors"),
+        ("webhook_timeout_seconds", "15", "HTTP timeout for webhook delivery"),
+        ("max_retries", "3", "Retry attempts for failed webhook deliveries"),
+    ];
+    for (name, default, desc) in defaults {
+        out.push_str(&format!("| `{name}` | {default} | {desc} |\n"));
+    }
+    out
+}
+
+/// Builds the machine-readable `docs-snippets` document.
+fn docs_snippets_json() -> serde_json::Value {
+    let rules = rule_catalogue();
+    serde_json::json!({
+        "rule_table": render_rule_table(&rules),
+        "payload_fields": render_payload_fields(),
+        "config_defaults": render_config_defaults(),
     })
 }
 
@@ -387,8 +513,11 @@ fn check_container_process() -> Result<()> {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    // Schema output is machine-readable: do not initialize stdout logging for it.
-    if !matches!(&cli.command, Command::Schema) {
+    // Machine-readable outputs: do not initialize stdout logging for them.
+    if !matches!(
+        &cli.command,
+        Command::Schema | Command::ListRules | Command::DocsSnippets
+    ) {
         tracing_subscriber::fmt()
             .with_env_filter(
                 tracing_subscriber::EnvFilter::try_from_default_env()
@@ -398,6 +527,21 @@ async fn main() -> Result<()> {
     }
 
     match cli.command {
+        Command::Schema => {
+            println!("{}", txwatch_config::schema_json()?);
+            Ok(())
+        }
+
+        Command::ListRules => {
+            println!("{}", serde_json::to_string_pretty(&rule_catalogue())?);
+            Ok(())
+        }
+
+        Command::DocsSnippets => {
+            println!("{}", serde_json::to_string_pretty(&docs_snippets_json())?);
+            Ok(())
+        }
+
         Command::Validate { check_webhooks, check_contracts, output } => {
             let cfg = AppConfig::from_file(&cli.config)
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;

@@ -142,6 +142,17 @@ fn spawn_body_receiver(
     status_line: &'static str,
     response_body: &'static str,
 ) -> (String, JoinHandle<(HashMap<String, String>, Vec<u8>)>) {
+    spawn_ack_receiver(status_line, response_body, None)
+}
+
+/// Accepts one HTTP request on a loopback port, replies with the given status
+/// line, optional extra response header (`(name, value)`), and response body,
+/// returning the lowercased request headers together with the raw request body.
+fn spawn_ack_receiver(
+    status_line: &'static str,
+    response_body: &'static str,
+    extra_header: Option<(&'static str, &'static str)>,
+) -> (String, JoinHandle<(HashMap<String, String>, Vec<u8>)>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/webhook", listener.local_addr().unwrap());
 
@@ -170,8 +181,12 @@ fn spawn_body_receiver(
 
         let mut body = vec![0u8; content_length];
         reader.read_exact(&mut body).unwrap();
+        let extra = match extra_header {
+            Some((name, value)) => format!("{name}: {value}\r\n"),
+            None => String::new(),
+        };
         let response = format!(
-            "{status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+            "{status_line}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
             response_body.len()
         );
         reader.get_mut().write_all(response.as_bytes()).unwrap();
@@ -610,4 +625,130 @@ fn test_webhook_hmac_signature_empty_body() {
     assert_eq!(signature, expected);
     assert!(signature.starts_with("sha256="));
     assert_eq!(signature["sha256=".len()..].len(), 64);
+}
+
+#[test]
+fn test_webhook_logs_receiver_id_from_response_header() {
+    let cfg_path = write_valid_config("txwatch_test_webhook_receiver_id_header.toml");
+    let (url, receiver) = spawn_ack_receiver(
+        "HTTP/1.1 200 OK",
+        "",
+        Some(("X-TxWatch-Receiver-Id", "incident-12345")),
+    );
+
+    let output = run_test_webhook(&cfg_path, &url, &[]);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "expected exit code 0, stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("incident-12345"),
+        "expected receiver id from response header to be logged, got: {combined}"
+    );
+
+    let _ = receiver.join();
+}
+
+#[test]
+fn test_webhook_logs_receiver_id_from_json_ack_body() {
+    let cfg_path = write_valid_config("txwatch_test_webhook_receiver_id_body.toml");
+    let (url, receiver) = spawn_ack_receiver(
+        "HTTP/1.1 200 OK",
+        r#"{"receiver_id":"incident-67890"}"#,
+        None,
+    );
+
+    let output = run_test_webhook(&cfg_path, &url, &[]);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "expected exit code 0, stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("incident-67890"),
+        "expected receiver id from JSON ack body to be logged, got: {combined}"
+    );
+
+    let _ = receiver.join();
+}
+
+#[test]
+fn test_webhook_caps_overlong_receiver_id() {
+    let cfg_path = write_valid_config("txwatch_test_webhook_receiver_id_capped.toml");
+    let long_id = "r".repeat(512);
+    let leaked = long_id.clone();
+    let (url, receiver) = spawn_ack_receiver(
+        "HTTP/1.1 200 OK",
+        "",
+        Some(("X-TxWatch-Receiver-Id", Box::leak(long_id.into_boxed_str()))),
+    );
+
+    let output = run_test_webhook(&cfg_path, &url, &[]);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "expected exit code 0, stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !combined.contains(&leaked),
+        "overlong receiver id should be capped, but full value was logged"
+    );
+
+    let _ = receiver.join();
+}
+
+#[test]
+fn test_webhook_without_ack_leaves_output_unchanged() {
+    let cfg_path = write_valid_config("txwatch_test_webhook_no_ack.toml");
+    let (url, receiver) = spawn_ack_receiver("HTTP/1.1 200 OK", "", None);
+
+    let output = run_test_webhook(&cfg_path, &url, &[]);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "expected exit code 0, stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        !combined.to_ascii_lowercase().contains("receiver_id"),
+        "absent ack should not add receiver id fields, got: {combined}"
+    );
+
+    let _ = receiver.join();
 }

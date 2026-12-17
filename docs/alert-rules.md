@@ -263,29 +263,12 @@ All matching rules fire; there is no short-circuit.
 
 ## Webhook payload fields
 
-| Field                 | Type        | Always present | Description                              |
-|-----------------------|-------------|----------------|------------------------------------------|
-| `label`               | string      | yes            | Contract label from config               |
-| `contract_id`         | string      | yes            | Stellar C-address                        |
-| `network`             | string      | yes            | `mainnet` / `testnet` / `futurenet`      |
-| `rule_type`           | string      | yes            | Stable machine-readable rule variant (see [Stable rule_type values](#stable-rule_type-values)) |
-| `rule_triggered`      | string      | yes            | Human-readable rule description          |
-| `transaction_hash`    | string      | yes            | Stellar transaction hash                 |
-| `function_name`       | string/null | no             | First invoked Soroban function name if available; `null` indicates a non-Soroban transaction |
-| `function_names`      | [string]    | yes            | All invoked Soroban function names in the transaction (may contain multiple entries) |
-| `amount_xlm`          | u64/null    | no             | Transfer amount in XLM if available      |
-| `amount_stroops`      | u64/null    | no             | Transfer amount in stroops if available  |
-| `operation_count`     | u32/null    | no             | Total number of operations in the transaction |
-| `memo_type`           | string/null | no             | Transaction memo type: `"text"`, `"hash"`, `"id"`, `"return"`, or `"none"` |
-| `memo`                | string/null | no             | Transaction memo value                   |
-| `ledger_sequence`     | u32/null    | no             | Ledger sequence the transaction was included in |
-| `source_account`      | string/null | no             | The `G...` account that signed/submitted the transaction |
-| `tags`                | object/null | no             | Per-contract tags from config (string→string map) for routing/filtering; omitted entirely when unset |
-| `fee_charged_stroops` | u64/null    | no             | Fee charged for the transaction in stroops |
-| `timestamp`           | i64         | yes            | Unix timestamp (seconds) of transaction  |
-| `timestamp_iso`       | string      | yes            | ISO 8601 timestamp of the transaction    |
-| `horizon_link`        | string      | yes            | Direct link to transaction on Horizon    |
-| `explorer_link`       | string      | yes            | Stellar Expert explorer link for the transaction |
+<!-- BEGIN GENERATED: payload-fields (do not edit by hand; run `make docs`) -->
+<!-- END GENERATED: payload-fields -->
+
+> **Generated section:** the payload field table above is generated from the payload golden
+> fixtures by `make docs` and committed under `docs/generated/payload-fields.md`. Do not edit
+> it by hand — CI fails when the committed snippet differs from regenerated output.
 
 > `horizon_link` and `explorer_link` are always present in every alert payload, even when `function_name` is `null` for a non-Soroban transaction.
 
@@ -304,19 +287,12 @@ The webhook payload includes two rule-related fields:
 
 ### Rule type table
 
-| Rule | `rule_type` value |
-|------|-------------------|
-| `AnyTransaction` | `"AnyTransaction"` |
-| `TransactionFailed` | `"TransactionFailed"` |
-| `InsufficientFunds` | `"InsufficientFunds"` |
-| `SorobanInvocation` | `"SorobanInvocation"` |
-| `LargeTransfer` | `"LargeTransfer"` |
-| `FunctionCalled` | `"FunctionCalled"` |
-| `AdminFunctionCalled` | `"AdminFunctionCalled"` |
-| `HighFee` | `"HighFee"` |
-| `SourceAccountMatch` | `"SourceAccountMatch"` |
-| `SuccessRateThreshold` | `"SuccessRateThreshold"` |
-| `TimeWindow` | `"TimeWindow"` |
+<!-- BEGIN GENERATED: rule-types (do not edit by hand; run `make docs`) -->
+<!-- END GENERATED: rule-types -->
+
+> **Generated section:** the rule type table above is generated from the `list-rules`
+> catalogue command by `make docs` and committed under `docs/generated/rule-types.md`. Do not
+> edit it by hand — CI fails when the committed snippet differs from regenerated output.
 
 ## SSE event types (`/stream`)
 
@@ -362,3 +338,42 @@ data: {"delivery_status":"success","transaction_hash":"abc...","rule_type":"Larg
 event: delivery:failed
 data: {"delivery_status":"failed","transaction_hash":"abc...","rule_type":"LargeTransfer","attempts":3,"error":"connection refused"}
 ```
+
+## Receiver acknowledgement contract (optional)
+
+Receivers that assign their own incident or correlation ids can echo them back to the
+engine so they are persisted alongside delivery results and surfaced in logs and SSE
+`delivery:*` events. This contract is **opt-in**: if a receiver returns neither the header
+nor the body field, delivery behaviour and all existing fields are unchanged.
+
+### Preferred: response header
+
+Return the receiver-assigned id in the `X-TxWatch-Receiver-Id` response header on a
+successful (`2xx`) delivery response:
+
+```
+HTTP/1.1 200 OK
+X-TxWatch-Receiver-Id: INC-12345
+```
+
+### Alternative: JSON ack body
+
+If the response has a JSON content type, the id may instead be supplied as the
+`receiver_id` field of a small JSON object:
+
+```json
+{"receiver_id": "INC-12345"}
+```
+
+The response body read is capped at `MAX_RESPONSE_BODY_BYTES`, so oversized bodies are
+never fully buffered. When both the header and the body field are present, the header
+wins.
+
+### Limits and behaviour
+
+- **Maximum length:** the captured id is capped at 128 characters; longer values are
+  truncated (or rejected) rather than stored unbounded.
+- **Absent ack:** no `receiver_id` is recorded and existing delivery results, logs and
+  SSE events are untouched.
+- **Surfacing:** when present, the id is attached to delivery result logs, dead-letter
+  records, and SSE `delivery:success` / `delivery:failed` events.

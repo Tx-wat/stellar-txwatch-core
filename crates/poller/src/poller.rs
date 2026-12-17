@@ -204,6 +204,22 @@ pub async fn run_with_shutdown(
     #[cfg(feature = "metrics")]
     crate::metrics::set_contracts_active(n_contracts);
 
+    // #748: expose the enabled/disabled split and per-network watched counts
+    // so dashboards can trend capacity toward MAX_CONTRACTS and detect
+    // network mix drift after reloads.
+    #[cfg(feature = "metrics")]
+    refresh_contract_gauges(&cfg);
+
+    // #751: track the last-flushed paging token per contract so the
+    // cursor persistence lag gauge can be computed at flush cadence.
+    let mut last_flushed_tokens: HashMap<String, Option<String>> = HashMap::new();
+    for contract in &cfg.contracts {
+        last_flushed_tokens.insert(
+            contract.label.clone(),
+            cursors.get(&contract.label).and_then(|e| e.paging_token.clone()),
+        );
+    }
+
     let contracts_list = cfg.contracts.iter().map(|c| c.label.as_str()).collect::<Vec<_>>().join(", ");
     let mut networks: Vec<&str> = cfg.contracts.iter().map(|c| c.network.as_str()).collect();
     networks.sort();
@@ -324,7 +340,33 @@ pub async fn run_with_shutdown(
         if let Some(path) = &cfg.cursor_file {
             if let Err(e) = cursors.save_to_file(std::path::Path::new(path)) {
                 warn!(error = %e, "failed to persist cursor file");
+            } else {
+                // #751: the flush succeeded — record the flushed token per
+                // contract and reset the persistence lag gauge to zero.
+                for contract in &cfg.contracts {
+                    let current = cursors
+                        .get(&contract.label)
+                        .and_then(|e| e.paging_token.clone());
+                    last_flushed_tokens.insert(contract.label.clone(), current);
+                    #[cfg(feature = "metrics")]
+                    crate::metrics::set_cursor_persist_lag_txs(&contract.label, 0);
+                }
             }
+        }
+
+        // #751: compute the lag between the newest in-memory token and the
+        // last-flushed token. No extra I/O — purely in-memory bookkeeping.
+        #[cfg(feature = "metrics")]
+        for contract in &cfg.contracts {
+            let current = cursors
+                .get(&contract.label)
+                .and_then(|e| e.paging_token.clone());
+            let flushed = last_flushed_tokens
+                .get(&contract.label)
+                .cloned()
+                .flatten();
+            let lag = cursor_lag_txs(flushed.as_deref(), current.as_deref());
+            crate::metrics::set_cursor_persist_lag_txs(&contract.label, lag);
         }
 
         tokio::select! {
@@ -339,6 +381,54 @@ pub async fn run_with_shutdown(
     }
 
     Ok(())
+}
+
+// ── #748: contract gauges ─────────────────────────────────────────────────────
+
+/// Refresh `txwatch_contracts_active{state}` and
+/// `txwatch_contracts_watched{network}` from the active configuration.
+///
+/// Label cardinality is bounded: `state` is a fixed enum (`enabled`/`disabled`)
+/// and `network` is the small set of supported networks.
+#[cfg(feature = "metrics")]
+pub(crate) fn refresh_contract_gauges(cfg: &AppConfig) {
+    let mut enabled: u64 = 0;
+    let mut disabled: u64 = 0;
+    let mut per_network: HashMap<&str, u64> = HashMap::new();
+
+    for contract in &cfg.contracts {
+        if contract.enabled {
+            enabled += 1;
+        } else {
+            disabled += 1;
+        }
+        *per_network.entry(contract.network.as_str()).or_insert(0) += 1;
+    }
+
+    crate::metrics::set_contracts_active_state("enabled", enabled);
+    crate::metrics::set_contracts_active_state("disabled", disabled);
+    for (network, count) in per_network {
+        crate::metrics::set_contracts_watched(network, count);
+    }
+}
+
+// ── #751: cursor persistence lag ──────────────────────────────────────────────
+
+/// Distance (in paging tokens / transactions) between the last-flushed token
+/// and the newest in-memory token. Returns 0 when they match or when either
+/// token is absent (nothing to lag behind).
+pub(crate) fn cursor_lag_txs(flushed: Option<&str>, current: Option<&str>) -> u64 {
+    match (flushed, current) {
+        (Some(f), Some(c)) if f != c => {
+            // Paging tokens are numeric cursors; fall back to a unit lag when
+            // they are not parseable so the gauge still signals staleness.
+            match (f.parse::<u64>(), c.parse::<u64>()) {
+                (Ok(fv), Ok(cv)) => cv.saturating_sub(fv),
+                _ => 1,
+            }
+        }
+        _ => 0,
+    }
 }
 
 // ── Horizon URL resolution ────────────────────────────────────────────────────
@@ -618,5 +708,32 @@ mod tests {
         assert!(!limiter.try_acquire_at(start + Duration::from_millis(500)));
         // Another half second completes the token.
         assert!(limiter.try_acquire_at(start + Duration::from_secs(1)));
+    }
+
+    // ── #751: cursor persistence lag ─────────────────────────────────────────
+
+    #[test]
+    fn cursor_lag_is_zero_when_tokens_match() {
+        assert_eq!(cursor_lag_txs(Some("100"), Some("100")), 0);
+        assert_eq!(cursor_lag_txs(None, None), 0);
+        assert_eq!(cursor_lag_txs(Some("100"), None), 0);
+    }
+
+    #[test]
+    fn cursor_lag_grows_until_flush_then_resets() {
+        // Simulate a paused clock: in-memory cursor advances while the
+        // last-flushed token stays put, then a flush resets the lag.
+        let flushed = Some("100");
+        assert_eq!(cursor_lag_txs(flushed, Some("100")), 0);
+        assert_eq!(cursor_lag_txs(flushed, Some("105")), 5);
+        assert_eq!(cursor_lag_txs(flushed, Some("120")), 20);
+        // Flush: last-flushed token catches up to the in-memory token.
+        let flushed_after = Some("120");
+        assert_eq!(cursor_lag_txs(flushed_after, Some("120")), 0);
+    }
+
+    #[test]
+    fn cursor_lag_falls_back_to_unit_for_non_numeric_tokens() {
+        assert_eq!(cursor_lag_txs(Some("abc"), Some("def")), 1);
     }
 }

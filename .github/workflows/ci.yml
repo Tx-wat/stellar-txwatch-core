@@ -152,6 +152,34 @@ jobs:
         # Run only the config crate so this check is independent of the poller.
         run: cargo test --locked -p txwatch-config --test schema
 
+  # ── Docs drift ──────────────────────────────────────────────────────────────
+  docs-drift:
+    name: Generated docs drift check
+    needs: [manifest]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-docs-${{ hashFiles('**/Cargo.lock') }}-${{ hashFiles('rust-toolchain*') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-docs-
+
+      - name: Regenerate docs and fail on drift
+        # Regenerates the rule/payload/config-defaults table snippets from
+        # command output and fixtures and fails if the committed snippets
+        # differ. Fix locally with `make docs` and commit the result.
+        run: make docs-check
+
   # ── MSRV Check ──────────────────────────────────────────────────────────────
   msrv:
     name: MSRV Check (Rust 1.75)

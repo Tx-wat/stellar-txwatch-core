@@ -165,7 +165,58 @@ pub struct DeliveryResult {
     pub attempts: u32,
     /// HTTP status code of the successful response.
     pub final_status: u16,
+    /// Optional receiver-supplied correlation id echoed back by the receiver
+    /// (Issue #744). Captured from the `X-TxWatch-Receiver-Id` response header
+    /// (preferred) or a capped JSON body field `receiver_id`. `None` when the
+    /// receiver does not supply one.
+    pub receiver_id: Option<String>,
 }
+
+/// Response header a webhook receiver may set to echo back its own
+/// incident/correlation id (Issue #744).
+pub const RECEIVER_ID_HEADER: &str = "X-TxWatch-Receiver-Id";
+
+/// Maximum length (in characters) accepted for a receiver-supplied id
+/// (Issue #744). Longer values are rejected.
+pub const MAX_RECEIVER_ID_LEN: usize = 256;
+
+/// Validate and normalize a candidate receiver-supplied id.
+///
+/// Trims surrounding whitespace, rejects empty values and values longer than
+/// [`MAX_RECEIVER_ID_LEN`] characters, and rejects control characters.
+fn normalize_receiver_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_RECEIVER_ID_LEN {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Extract an optional receiver-supplied id from response headers (preferred)
+/// or, failing that, from a capped JSON response body field `receiver_id`
+/// (Issue #744).
+fn extract_receiver_id(headers: &HeaderMap, body_text: &str) -> Option<String> {
+    if let Some(value) = headers.get(RECEIVER_ID_HEADER) {
+        if let Ok(s) = value.to_str() {
+            if let Some(id) = normalize_receiver_id(s) {
+                return Some(id);
+            }
+        }
+    }
+    // Fall back to a small JSON body field. The body is already capped by
+    // `read_response_body_capped`, so parsing is bounded.
+    let trimmed = body_text.trim_end_matches(" [truncated]");
+    if let Ok(json) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        if let Some(id) = json.get("receiver_id").and_then(|v| v.as_str()) {
+            return normalize_receiver_id(id);
+        }
+    }
+    None
+}
+=======
 
 /// Default webhook delivery timeout, used when no override is configured (Issue #462).
 pub const DEFAULT_WEBHOOK_TIMEOUT_SECS: u64 = 15;
@@ -468,9 +519,18 @@ async fn send_webhook_with_backoff_opts(
             Ok(resp) if resp.status().is_success() => {
                 let final_status = resp.status().as_u16();
                 span.record("status", final_status);
+                // Issue #744: capture an optional receiver-supplied id from the
+                // response headers (preferred) before consuming the body.
+                let header_receiver_id = resp
+                    .headers()
+                    .get(RECEIVER_ID_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(normalize_receiver_id);
                 // Issue #24: log response body at debug level.
                 // HTTP 2xx = delivery success regardless of body content.
                 let body_text = read_response_body_capped(resp).await;
+                let receiver_id = header_receiver_id
+                    .or_else(|| extract_receiver_id(&HeaderMap::new(), &body_text));
                 debug!(
                     timestamp     = %ts,
                     url           = %url,
@@ -478,15 +538,27 @@ async fn send_webhook_with_backoff_opts(
                     response_body = %body_text,
                     "webhook 2xx response body"
                 );
-                info!(
-                    timestamp = %ts,
-                    url       = %url,
-                    rule      = %payload.rule_triggered,
-                    tx        = %payload.transaction_hash,
-                    attempts  = attempt,
-                    "webhook delivered"
-                );
-                return Ok(DeliveryResult { attempts: attempt, final_status });
+                if let Some(ref rid) = receiver_id {
+                    info!(
+                        timestamp   = %ts,
+                        url         = %url,
+                        rule        = %payload.rule_triggered,
+                        tx          = %payload.transaction_hash,
+                        attempts    = attempt,
+                        receiver_id = %rid,
+                        "webhook delivered"
+                    );
+                } else {
+                    info!(
+                        timestamp = %ts,
+                        url       = %url,
+                        rule      = %payload.rule_triggered,
+                        tx        = %payload.transaction_hash,
+                        attempts  = attempt,
+                        "webhook delivered"
+                    );
+                }
+                return Ok(DeliveryResult { attempts: attempt, final_status, receiver_id });
             }
             Ok(resp) => {
                 let status = resp.status();
@@ -644,7 +716,15 @@ async fn send_batched_webhook_with_backoff(
             Ok(resp) if resp.status().is_success() => {
                 let final_status = resp.status().as_u16();
                 span.record("status", final_status);
+                // Issue #744: capture an optional receiver-supplied id.
+                let header_receiver_id = resp
+                    .headers()
+                    .get(RECEIVER_ID_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(normalize_receiver_id);
                 let body_text = read_response_body_capped(resp).await;
+                let receiver_id = header_receiver_id
+                    .or_else(|| extract_receiver_id(&HeaderMap::new(), &body_text));
                 debug!(
                     timestamp     = %ts,
                     url           = %url,
@@ -652,15 +732,27 @@ async fn send_batched_webhook_with_backoff(
                     response_body = %body_text,
                     "batched webhook 2xx response body"
                 );
-                info!(
-                    timestamp  = %ts,
-                    url        = %url,
-                    tx         = %batch.transaction_hash,
-                    rule_count = batch.rule_count,
-                    attempts   = attempt,
-                    "batched webhook delivered"
-                );
-                return Ok(DeliveryResult { attempts: attempt, final_status });
+                if let Some(ref rid) = receiver_id {
+                    info!(
+                        timestamp   = %ts,
+                        url         = %url,
+                        tx          = %batch.transaction_hash,
+                        rule_count  = batch.rule_count,
+                        attempts    = attempt,
+                        receiver_id = %rid,
+                        "batched webhook delivered"
+                    );
+                } else {
+                    info!(
+                        timestamp  = %ts,
+                        url        = %url,
+                        tx         = %batch.transaction_hash,
+                        rule_count = batch.rule_count,
+                        attempts   = attempt,
+                        "batched webhook delivered"
+                    );
+                }
+                return Ok(DeliveryResult { attempts: attempt, final_status, receiver_id });
             }
             Ok(resp) => {
                 let status = resp.status();
@@ -1701,6 +1793,137 @@ mod tests {
             assert!(body.get("rules_triggered").is_none());
             assert_eq!(body["transaction_hash"], "tx1");
         }
+    }
+
+    // ── Receiver ack callback tests (Issue #744) ──────────────────────────────
+
+    #[tokio::test]
+    async fn receiver_id_captured_from_response_header() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(
+                ResponseTemplate::new(200).insert_header(RECEIVER_ID_HEADER, "incident-42"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let delivery = send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown())
+            .await
+            .unwrap();
+        assert_eq!(delivery.receiver_id.as_deref(), Some("incident-42"));
+    }
+
+    #[tokio::test]
+    async fn receiver_id_captured_from_json_body_when_header_absent() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"{"receiver_id":"incident-99"}"#),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let delivery = send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown())
+            .await
+            .unwrap();
+        assert_eq!(delivery.receiver_id.as_deref(), Some("incident-99"));
+    }
+
+    #[tokio::test]
+    async fn receiver_id_header_takes_precedence_over_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .insert_header(RECEIVER_ID_HEADER, "from-header")
+                    .set_body_string(r#"{"receiver_id":"from-body"}"#),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let delivery = send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown())
+            .await
+            .unwrap();
+        assert_eq!(delivery.receiver_id.as_deref(), Some("from-header"));
+    }
+
+    #[tokio::test]
+    async fn overlong_receiver_id_is_rejected() {
+        let server = MockServer::start().await;
+        let too_long = "a".repeat(MAX_RECEIVER_ID_LEN + 1);
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(
+                ResponseTemplate::new(200).insert_header(RECEIVER_ID_HEADER, too_long.as_str()),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let delivery = send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown())
+            .await
+            .unwrap();
+        assert_eq!(delivery.receiver_id, None);
+    }
+
+    #[tokio::test]
+    async fn absent_receiver_id_leaves_field_none() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let delivery = send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown())
+            .await
+            .unwrap();
+        assert_eq!(delivery.receiver_id, None);
+        assert_eq!(delivery.attempts, 1);
+        assert_eq!(delivery.final_status, 200);
+    }
+
+    #[tokio::test]
+    async fn batched_webhook_captures_receiver_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(
+                ResponseTemplate::new(200).insert_header(RECEIVER_ID_HEADER, "batch-incident-7"),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let payloads = vec![
+            payload_with_rule("tx1", "RuleA"),
+            payload_with_rule("tx1", "RuleB"),
+        ];
+        let batches = group_by_transaction(&payloads);
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let delivery = send_batched_webhook(&client, &url, &batches[0], None, dummy_shutdown())
+            .await
+            .unwrap();
+        assert_eq!(delivery.receiver_id.as_deref(), Some("batch-incident-7"));
     }
 
     #[tokio::test]
