@@ -446,7 +446,7 @@ pub(crate) async fn poll_contract_with_http_limited(
                             "alert suppressed by rate limiting"
                         );
                         #[cfg(feature = "metrics")]
-                        crate::metrics::inc_alerts_suppressed(&contract.label);
+                        crate::metrics::inc_alerts_suppressed(&contract.label, "cap", 1);
                         continue;
                     }
                 }

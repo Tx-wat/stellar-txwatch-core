@@ -237,3 +237,98 @@ fn watcher_debounces_rapid_writes() {
         "expected rapid writes to be debounced into a single reload event, got an extra event"
     );
 }
+
+fn config_with_horizon_url(horizon_url: &str) -> String {
+    format!(
+        r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+threshold_xlm = 100
+horizon_url = "{}"
+"#,
+        horizon_url
+    )
+}
+
+#[test]
+fn horizon_url_override_rejects_wrong_scheme() {
+    for url in ["ws://horizon.example.com", "ftp://horizon.example.com", "horizon.example.com"] {
+        let toml = config_with_horizon_url(url);
+        let err = AppConfig::from_str(&toml)
+            .expect_err(&format!("horizon_url `{}` should be rejected", url));
+        let msg = err.to_string();
+        assert!(
+            msg.to_lowercase().contains("horizon_url"),
+            "expected a labelled horizon_url validation error for `{}`, got: {}",
+            url,
+            msg
+        );
+    }
+}
+
+#[test]
+fn horizon_url_override_rejects_path_and_query() {
+    for url in [
+        "https://horizon.example.com/path",
+        "https://horizon.example.com/",
+        "https://horizon.example.com?foo=bar",
+        "https://horizon.example.com#frag",
+    ] {
+        let toml = config_with_horizon_url(url);
+        let err = AppConfig::from_str(&toml)
+            .expect_err(&format!("horizon_url `{}` should be rejected", url));
+        let msg = err.to_string();
+        assert!(
+            msg.to_lowercase().contains("horizon_url"),
+            "expected a labelled horizon_url validation error for `{}`, got: {}",
+            url,
+            msg
+        );
+    }
+}
+
+#[test]
+fn horizon_url_override_rejects_empty_host() {
+    for url in ["https://", "http://", "https://:8000"] {
+        let toml = config_with_horizon_url(url);
+        let err = AppConfig::from_str(&toml)
+            .expect_err(&format!("horizon_url `{}` should be rejected", url));
+        let msg = err.to_string();
+        assert!(
+            msg.to_lowercase().contains("horizon_url"),
+            "expected a labelled horizon_url validation error for `{}`, got: {}",
+            url,
+            msg
+        );
+    }
+}
+
+#[test]
+fn horizon_url_override_divergent_host_emits_warning() {
+    let toml = config_with_horizon_url("https://private-horizon.example.com");
+    let cfg = AppConfig::from_str(&toml).expect("divergent-host override should still validate");
+    let warnings = cfg.validate_warnings();
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.to_lowercase().contains("horizon_url")),
+        "expected a documented horizon_url warning for a divergent host, got: {:?}",
+        warnings
+    );
+}
+
+#[test]
+fn horizon_url_override_valid_custom_mirror_has_no_warnings() {
+    let toml = config_with_horizon_url("https://horizon.stellar.org");
+    let cfg = AppConfig::from_str(&toml).expect("official horizon base should validate");
+    let warnings = cfg.validate_warnings();
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w.to_lowercase().contains("horizon_url")),
+        "official horizon base should not emit a horizon_url warning, got: {:?}",
+        warnings
+    );
+}

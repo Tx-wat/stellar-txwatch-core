@@ -87,6 +87,57 @@ pub fn empty_page() -> serde_json::Value {
     serde_json::json!({ "_embedded": { "records": [] } })
 }
 
+/// Builds a contract with explicit suppression settings (per-cycle cap,
+/// cooldown window and rule filter) so matrix tests can exercise the
+/// interaction of the three suppression dimensions.
+pub fn contract_with_suppression(
+    webhook_url: &str,
+    rules: Vec<AlertRule>,
+    max_alerts_per_cycle: Option<u32>,
+    alert_cooldown_secs: Option<u64>,
+    webhook_rule_filter: Vec<String>,
+) -> WatchedContract {
+    let mut c = contract(webhook_url, rules);
+    c.max_alerts_per_cycle = max_alerts_per_cycle;
+    c.alert_cooldown_secs = alert_cooldown_secs;
+    c.webhook_rule_filter = webhook_rule_filter;
+    c
+}
+
+/// Reads the current value of a Prometheus counter/gauge from the global
+/// registry by metric name and optional label pairs. Returns `None` when the
+/// series has not been registered/observed yet.
+pub fn metric_value(name: &str, labels: &[(&str, &str)]) -> Option<f64> {
+    let mut out = String::new();
+    let encoder = prometheus::TextEncoder::new();
+    let families = prometheus::gather();
+    encoder.encode(&families, &mut out).ok()?;
+    let label_suffix = if labels.is_empty() {
+        String::new()
+    } else {
+        let inner = labels
+            .iter()
+            .map(|(k, v)| format!("{k}=\"{v}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!("{{{inner}}}")
+    };
+    let prefix = format!("{name}{label_suffix} ");
+    for line in out.lines() {
+        if let Some(rest) = line.strip_prefix(&prefix) {
+            if let Ok(v) = rest.trim().parse::<f64>() {
+                return Some(v);
+            }
+        }
+    }
+    None
+}
+
+/// Convenience wrapper for reading a labelled suppression counter value.
+pub fn suppressed_total(reason: &str) -> f64 {
+    metric_value("txwatch_alerts_suppressed_total", &[("reason", reason)]).unwrap_or(0.0)
+}
+
 pub fn tx_page_3(hash1: &str, hash2: &str, hash3: &str) -> serde_json::Value {
     serde_json::json!({
         "_embedded": {

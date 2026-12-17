@@ -53,7 +53,7 @@ committed schema after configuration changes.
 | Key | Type | Description |
 | --- | --- | --- |
 | `poll_interval_seconds` | integer | How often the poller checks for new transactions. |
-| `horizon_url` | string (optional) | Base URL of the Horizon server to poll. Defaults to the public Horizon endpoint for the network. |
+| `horizon_url` | string (optional) | Base URL of the Horizon server to poll. Defaults to the public Horizon endpoint for the network. Must be an `http://` or `https://` URL with a bare host (optional port) and no path, query, or fragment. See [Horizon URL overrides](#horizon-url-overrides). |
 | `horizon_startup_check` | boolean (optional) | When `true`, probe Horizon connectivity once at startup. The check is warn-only: failures are logged and never abort startup (default: `false`). |
 | `http_user_agent` | string (optional) | Custom HTTP User-Agent header for Horizon requests (default: `txwatch/<version>`). |
 | `webhook_timeout_seconds` | integer (optional) | Timeout for each webhook delivery attempt, in seconds (default: `15`). Applies to all webhook deliveries, including contracts using TLS or pinned-certificate clients. |
@@ -135,6 +135,43 @@ allows one `LargeTransfer` alert and one `FunctionCalled` alert every five minut
 one rule type does not suppress another. Cooldown timestamps are kept in memory
 and reset when TxWatch restarts. Cooldown begins when delivery is attempted, even
 if the webhook ultimately fails; dry-run matches do not start a cooldown.
+
+### Suppression evaluation order
+
+When several suppression mechanisms could apply to the same alert, TxWatch
+evaluates them in this fixed order:
+
+1. **Cooldown** — if the rule type is still inside its `alert_cooldown_secs`
+   window, the alert is suppressed and counted under the cooldown reason.
+2. **Per-cycle cap** — if the global `max_alerts_per_cycle` budget for the
+   current polling cycle is exhausted, the alert is suppressed and counted under
+   the cap reason.
+3. **Rule filter** — the alert is matched against the contract's rules; alerts
+   that match no rule are not delivered.
+
+Because the cooldown check runs first, an alert suppressed by cooldown never
+consumes a per-cycle cap slot. Conversely, an alert suppressed by the per-cycle
+cap **does not start or extend its cooldown window**: since it was never
+delivered, the next cycle may deliver it normally once cap budget is available.
+Per-contract `max_alerts_per_minute` throttling is applied independently of this
+order and is attributed to its own suppression reason.
+
+### Horizon URL overrides
+
+The top-level `horizon_url` setting overrides the Horizon base URL used for
+polling. Overrides are validated at `validate` time:
+
+- The scheme must be `http` or `https`; other schemes (for example `ws://`) are
+  rejected with a validation error.
+- The URL must consist of a bare host with an optional port. Paths, query
+  strings, and fragments (for example `https://horizon.example.com/v1`) are
+  rejected.
+- An empty host is rejected.
+
+If the override's host differs from the network's official Horizon base (for
+example, a typo in the hostname), validation emits a warning so the divergence
+is visible before monitoring starts. A valid custom mirror on a different host is
+accepted, but still produces this warning.
 
 ### Migrating cursors for renamed contracts
 

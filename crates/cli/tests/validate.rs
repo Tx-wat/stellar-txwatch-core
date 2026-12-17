@@ -237,6 +237,94 @@ fn validate_example_config_is_valid() {
     );
 }
 
+const MALFORMED_HORIZON_URL_CONFIG: &str = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label       = "Test Contract"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+network     = "testnet"
+webhook_url = "https://hooks.example.com/test"
+horizon_url = "ws://horizon-testnet.stellar.org"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#;
+
+const DIVERGENT_HORIZON_URL_CONFIG: &str = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label       = "Test Contract"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+network     = "testnet"
+webhook_url = "https://hooks.example.com/test"
+horizon_url = "https://horizon-mirror.example.com"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#;
+
+#[test]
+fn validate_rejects_malformed_horizon_url_override() {
+    let dir = env::temp_dir();
+    let path = dir.join("txwatch_malformed_horizon_url_test.toml");
+    fs::write(&path, MALFORMED_HORIZON_URL_CONFIG).unwrap();
+
+    let output = txwatch_bin()
+        .args(["--config", path.to_str().unwrap(), "validate"])
+        .output()
+        .expect("failed to run txwatch");
+
+    assert_ne!(
+        output.status.code(),
+        Some(0),
+        "expected non-zero exit code for malformed horizon_url override"
+    );
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("horizon_url"),
+        "expected labelled horizon_url validation error, got:\n{}",
+        combined
+    );
+}
+
+#[test]
+fn validate_warns_for_divergent_horizon_url_override() {
+    let dir = env::temp_dir();
+    let path = dir.join("txwatch_divergent_horizon_url_test.toml");
+    fs::write(&path, DIVERGENT_HORIZON_URL_CONFIG).unwrap();
+
+    let output = txwatch_bin()
+        .args(["--config", path.to_str().unwrap(), "validate"])
+        .output()
+        .expect("failed to run txwatch");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "expected exit code 0 for divergent-host horizon_url override\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.to_lowercase().contains("warning"),
+        "expected warning for divergent horizon_url override, got:\n{}",
+        combined
+    );
+}
+
 #[test]
 fn version_flag_prints_cargo_pkg_version() {
     let output = txwatch_bin()
