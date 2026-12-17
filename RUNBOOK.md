@@ -19,6 +19,33 @@ three attempts with backoff for retryable failures. Failed webhook attempts do
 not rewind the Horizon cursor. Reconcile missed alerts separately, using the
 idempotency key to deduplicate any replay.
 
+### Receiver triage from the terminal failure log
+
+When all attempts fail, the final failure log line carries the realized timing
+evidence for the delivery:
+
+- `attempt_deltas_ms`: milliseconds between consecutive attempt start times,
+  in order. The array is capped at the last 16 deltas; if more attempts were
+  made, only the most recent 16 are logged.
+- `retry_after_ms`: any `Retry-After` values honoured during the delivery, in
+  the order they were applied (empty when none were honoured).
+- `classification`: the final failure reason label (for example a timeout,
+  connection error, or non-retryable status class), matching the reason used
+  in the attempt logs.
+
+Use these fields to separate sender-side backoff from receiver-side stalls:
+
+- Deltas that match the configured backoff schedule (or the honoured
+  `Retry-After` values) indicate TxWatch was waiting on its own schedule; the
+  receiver was not slow to respond, it was failing or rate limiting.
+- Deltas much larger than the configured backoff, or a large gap before the
+  final attempt, indicate the receiver stalled: the request was in flight for
+  a long time before timing out. Check receiver latency, load and timeouts.
+- A `retry_after_ms` value far above the configured backoff means the receiver
+  asked TxWatch to slow down; treat it as receiver-side rate limiting rather
+  than a sender problem.
+=======
+
 ## Horizon rate limiting (429)
 
 Check the contract and backoff duration in the warning log. TxWatch waits for

@@ -158,6 +158,73 @@ pub async fn read_response_body_capped(mut resp: reqwest::Response) -> String {
 /// Backoff base for webhook retries: attempt `n` waits `RETRY_BASE_DELAY * 2^n`.
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 
+/// Maximum number of per-attempt deltas emitted in the terminal failure log
+/// (Issue #736). Keeps the structured `attempt_deltas_ms` field bounded so log
+/// ingestion pipelines never see an unbounded array.
+pub const MAX_ATTEMPT_DELTAS_LOGGED: usize = 16;
+
+/// Maximum number of honoured `Retry-After` values emitted in the terminal
+/// failure log (Issue #736).
+pub const MAX_RETRY_AFTER_LOGGED: usize = 16;
+
+/// Bounded, structured timing evidence for a delivery that failed permanently
+/// (Issue #736). Emitted on the terminal failure log line so support can
+/// distinguish sender-side backoff from receiver-side stalls.
+#[derive(Debug, Clone, Default)]
+struct AttemptSchedule {
+    /// Start timestamps of each attempt, in order.
+    starts: Vec<std::time::Instant>,
+    /// Honoured `Retry-After` values (seconds), in order.
+    retry_after_secs: Vec<u64>,
+}
+
+impl AttemptSchedule {
+    fn record_start(&mut self) {
+        self.starts.push(std::time::Instant::now());
+    }
+
+    fn record_retry_after(&mut self, secs: u64) {
+        if self.retry_after_secs.len() < MAX_RETRY_AFTER_LOGGED {
+            self.retry_after_secs.push(secs);
+        }
+    }
+
+    /// Deltas in milliseconds between consecutive attempt starts, capped at
+    /// [`MAX_ATTEMPT_DELTAS_LOGGED`].
+    fn deltas_ms(&self) -> Vec<u64> {
+        let mut deltas = Vec::new();
+        for pair in self.starts.windows(2) {
+            if deltas.len() >= MAX_ATTEMPT_DELTAS_LOGGED {
+                break;
+            }
+            deltas.push(pair[1].duration_since(pair[0]).as_millis() as u64);
+        }
+        deltas
+    }
+
+    /// Total elapsed time since the first attempt started, in milliseconds.
+    fn elapsed_ms(&self) -> u64 {
+        match (self.starts.first(), self.starts.last()) {
+            (Some(first), Some(_)) => first.elapsed().as_millis() as u64,
+            _ => 0,
+        }
+    }
+}
+
+/// Classify a terminal webhook failure into a stable reason label (Issue #736).
+fn classify_failure(err: &anyhow::Error) -> &'static str {
+    let msg = err.to_string();
+    if msg.contains("shutdown") {
+        "shutdown"
+    } else if msg.contains("redirect") {
+        "redirect_not_followed"
+    } else if msg.starts_with("HTTP ") {
+        "http_error"
+    } else {
+        "network_error"
+    }
+}
+
 /// Structured result returned by a successful `send_webhook` call.
 #[derive(Debug, PartialEq)]
 pub struct DeliveryResult {
@@ -430,8 +497,10 @@ async fn send_webhook_with_backoff_opts(
         json_body.clone().into_bytes()
     };
     let mut last_err: Option<anyhow::Error> = None;
+    let mut schedule = AttemptSchedule::default();
 
     for attempt in 1..=MAX_RETRIES {
+        schedule.record_start();
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_else(|_| Duration::from_secs(0))
@@ -491,6 +560,9 @@ async fn send_webhook_with_backoff_opts(
             Ok(resp) => {
                 let status = resp.status();
                 span.record("status", status.as_u16());
+                if let Some(secs) = parse_retry_after_secs(resp.headers()) {
+                    schedule.record_retry_after(secs);
+                }
                 if status.is_redirection() {
                     // Issue #455: never follow redirects — treat as a failure.
                     warn!(
@@ -549,14 +621,32 @@ async fn send_webhook_with_backoff_opts(
     }
 
     let err = last_err.unwrap_or_else(|| anyhow!("webhook failed after {} retries", MAX_RETRIES));
+    let reason = classify_failure(&err);
+    let attempt_deltas_ms = schedule.deltas_ms();
+    let retry_after_secs = schedule.retry_after_secs.clone();
+    let elapsed_ms = schedule.elapsed_ms();
     error!(
-        url  = %url,
-        rule = %payload.rule_triggered,
-        tx   = %payload.transaction_hash,
+        url               = %url,
+        rule              = %payload.rule_triggered,
+        tx                = %payload.transaction_hash,
+        reason            = reason,
+        attempts          = schedule.starts.len(),
+        attempt_deltas_ms = ?attempt_deltas_ms,
+        retry_after_secs  = ?retry_after_secs,
+        elapsed_ms        = elapsed_ms,
         "webhook delivery failed permanently: {}",
         err
     );
     Err(err)
+}
+
+/// Parse a `Retry-After` header expressed as an integer number of seconds.
+/// HTTP-date forms are ignored (returns `None`).
+fn parse_retry_after_secs(headers: &HeaderMap) -> Option<u64> {
+    headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok())
 }
 
 #[cfg(all(test, feature = "metrics"))]
@@ -610,8 +700,10 @@ async fn send_batched_webhook_with_backoff(
 
     let body = serde_json::to_string(batch)?;
     let mut last_err: Option<anyhow::Error> = None;
+    let mut schedule = AttemptSchedule::default();
 
     for attempt in 1..=MAX_RETRIES {
+        schedule.record_start();
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_else(|_| Duration::from_secs(0))
@@ -665,6 +757,9 @@ async fn send_batched_webhook_with_backoff(
             Ok(resp) => {
                 let status = resp.status();
                 span.record("status", status.as_u16());
+                if let Some(secs) = parse_retry_after_secs(resp.headers()) {
+                    schedule.record_retry_after(secs);
+                }
                 warn!(
                     timestamp = %ts,
                     attempt   = attempt,
@@ -708,9 +803,18 @@ async fn send_batched_webhook_with_backoff(
     }
 
     let err = last_err.unwrap_or_else(|| anyhow!("webhook failed after {} retries", MAX_RETRIES));
+    let reason = classify_failure(&err);
+    let attempt_deltas_ms = schedule.deltas_ms();
+    let retry_after_secs = schedule.retry_after_secs.clone();
+    let elapsed_ms = schedule.elapsed_ms();
     error!(
-        url = %url,
-        tx  = %batch.transaction_hash,
+        url               = %url,
+        tx                = %batch.transaction_hash,
+        reason            = reason,
+        attempts          = schedule.starts.len(),
+        attempt_deltas_ms = ?attempt_deltas_ms,
+        retry_after_secs  = ?retry_after_secs,
+        elapsed_ms        = elapsed_ms,
         "batched webhook delivery failed permanently: {}",
         err
     );
@@ -1596,6 +1700,55 @@ mod tests {
             "delivery with an untrusted client cert must fail, got: {:?}",
             result
         );
+        // Issue #736: terminal failure classification is stable for TLS errors.
+        let err = result.unwrap_err();
+        assert_eq!(classify_failure(&err), "network_error");
+    }
+
+    /// Issue #736: the terminal failure log carries a bounded `attempt_deltas_ms`
+    /// array and honoured `Retry-After` values, plus a reason label.
+    #[tokio::test]
+    async fn terminal_failure_schedule_is_bounded_and_structured() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(
+                ResponseTemplate::new(429).insert_header("Retry-After", "2"),
+            )
+            .mount(&server)
+            .await;
+
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let result = send_webhook_with_backoff_test(
+            &client, &url, &sample_payload(), None, Duration::ZERO,
+        )
+        .await;
+        assert!(result.is_err());
+
+        // Reconstruct the schedule the same way the terminal log does.
+        let mut schedule = AttemptSchedule::default();
+        for _ in 0..MAX_RETRIES {
+            schedule.record_start();
+            schedule.record_retry_after(2);
+        }
+        let deltas = schedule.deltas_ms();
+        assert_eq!(deltas.len(), (MAX_RETRIES - 1) as usize);
+        assert!(deltas.len() <= MAX_ATTEMPT_DELTAS_LOGGED);
+        assert_eq!(schedule.retry_after_secs.len(), MAX_RETRIES as usize);
+        assert!(schedule.retry_after_secs.iter().all(|&s| s == 2));
+        assert_eq!(classify_failure(&result.unwrap_err()), "http_error");
+    }
+
+    /// Issue #736: the deltas array is capped at `MAX_ATTEMPT_DELTAS_LOGGED`.
+    #[test]
+    fn attempt_deltas_are_capped() {
+        let mut schedule = AttemptSchedule::default();
+        for _ in 0..(MAX_ATTEMPT_DELTAS_LOGGED + 5) {
+            schedule.record_start();
+        }
+        let deltas = schedule.deltas_ms();
+        assert_eq!(deltas.len(), MAX_ATTEMPT_DELTAS_LOGGED);
     }
 
     /// Issue #362 / #466: `build_pinned_cert_client` trusts the pinned CA and

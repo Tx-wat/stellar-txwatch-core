@@ -12,6 +12,7 @@
 //! - `txwatch_cursor_save_failures_total` — total failed cursor-file persistence attempts
 //! - `txwatch_circuit_breaker_open_total` — total times a contract entered circuit-breaker state
 //! - `txwatch_horizon_errors_total`     — total Horizon HTTP errors (labelled by `status_code`)
+//! - `txwatch_rule_evaluations_total`   — rule evaluations by `rule_type` and `outcome` (`matched`/`missed`)
 //!
 //! And one histogram:
 //! - `txwatch_horizon_latency_seconds`  — Horizon API request duration, labelled by `endpoint`
@@ -168,6 +169,24 @@ fn horizon_errors_total() -> &'static IntCounterVec {
     })
 }
 
+/// Outcome label values accepted by `txwatch_rule_evaluations_total`.
+///
+/// The label set is deliberately closed (two values) so that cardinality stays
+/// bounded by the number of configured rule types (issue #732).
+pub const RULE_EVALUATION_OUTCOMES: [&str; 2] = ["matched", "missed"];
+
+fn rule_evaluations_total() -> &'static IntCounterVec {
+    static C: OnceLock<IntCounterVec> = OnceLock::new();
+    C.get_or_init(|| {
+        register_int_counter_vec!(
+            "txwatch_rule_evaluations_total",
+            "Total rule evaluations by rule type and outcome (matched/missed); see issue #732",
+            &["rule_type", "outcome"]
+        )
+        .expect("register txwatch_rule_evaluations_total")
+    })
+}
+
 /// Increment the `txwatch_transactions_total` counter by `n`.
 pub fn inc_transactions(n: u64) {
     transactions_total().inc_by(n);
@@ -252,6 +271,34 @@ pub fn inc_poll_cycle(contract: &str) {
 pub fn inc_horizon_error(status_code: u16) {
     let label = status_code.to_string();
     horizon_errors_total().with_label_values(&[label.as_str()]).inc();
+}
+
+/// Increment `txwatch_rule_evaluations_total` for `rule_type` and `outcome` by `n`.
+///
+/// `outcome` must be one of [`RULE_EVALUATION_OUTCOMES`] (`"matched"` or
+/// `"missed"`); any other value is ignored so the label set stays bounded by
+/// the configured rule types (issue #732).
+pub fn inc_rule_evaluations(rule_type: &str, outcome: &str, n: u64) {
+    if n == 0 || !RULE_EVALUATION_OUTCOMES.contains(&outcome) {
+        return;
+    }
+    rule_evaluations_total()
+        .with_label_values(&[rule_type, outcome])
+        .inc_by(n);
+}
+
+/// Increment `txwatch_rule_evaluations_total{outcome="matched"}` for `rule_type` by `n`.
+pub fn inc_rule_matched(rule_type: &str, n: u64) {
+    inc_rule_evaluations(rule_type, "matched", n);
+}
+
+/// Increment `txwatch_rule_evaluations_total{outcome="missed"}` for `rule_type` by `n`.
+///
+/// A "miss" is a rule that was evaluated against a transaction but did not
+/// match — the signal that distinguishes "rules too narrow" from "contract
+/// idle" (issue #732).
+pub fn inc_rule_missed(rule_type: &str, n: u64) {
+    inc_rule_evaluations(rule_type, "missed", n);
 }
 
 // ── /metrics HTTP endpoint ────────────────────────────────────────────────────
@@ -342,5 +389,47 @@ mod tests {
             .flat_map(|m| m.get_label().iter().map(|l| l.get_name().to_string()))
             .collect();
         assert!(labels.iter().any(|l| l == "status_code"));
+    }
+
+    #[test]
+    fn rule_evaluations_counter_registers_with_rule_type_and_outcome_labels() {
+        inc_rule_matched("threshold", 3);
+        inc_rule_missed("threshold", 7);
+        let families = prometheus::gather();
+        let family = families
+            .iter()
+            .find(|f| f.get_name() == "txwatch_rule_evaluations_total")
+            .expect("txwatch_rule_evaluations_total should be registered");
+        let label_names: Vec<String> = family
+            .get_metric()
+            .iter()
+            .flat_map(|m| m.get_label().iter().map(|l| l.get_name().to_string()))
+            .collect();
+        assert!(label_names.iter().any(|l| l == "rule_type"));
+        assert!(label_names.iter().any(|l| l == "outcome"));
+    }
+
+    #[test]
+    fn rule_evaluations_counter_rejects_unknown_outcome() {
+        inc_rule_evaluations("threshold", "bogus", 5);
+        let families = prometheus::gather();
+        let family = families
+            .iter()
+            .find(|f| f.get_name() == "txwatch_rule_evaluations_total")
+            .expect("txwatch_rule_evaluations_total should be registered");
+        let outcomes: Vec<String> = family
+            .get_metric()
+            .iter()
+            .flat_map(|m| {
+                m.get_label()
+                    .iter()
+                    .filter(|l| l.get_name() == "outcome")
+                    .map(|l| l.get_value().to_string())
+            })
+            .collect();
+        assert!(
+            outcomes.iter().all(|o| RULE_EVALUATION_OUTCOMES.contains(&o.as_str())),
+            "unexpected outcome labels: {outcomes:?}"
+        );
     }
 }

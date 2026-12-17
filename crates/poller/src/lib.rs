@@ -145,6 +145,128 @@ struct OpsEmbedded {
 mod counters;
 pub(crate) use counters::Counters;
 
+// ── Rule-miss accounting (#732) ───────────────────────────────────────────────
+
+/// Per-rule-type evaluated/matched counts aggregated during a poll cycle.
+///
+/// The key set is bounded by the configured rule types: only rule types that
+/// appear in the contract's `rules` are ever inserted, so the cardinality of
+/// the span fields and the `txwatch_rule_evaluations_total{outcome}` metric is
+/// bounded by the number of distinct configured rule types.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RuleStats {
+    /// rule_type -> (evaluated, matched)
+    counts: HashMap<String, (u64, u64)>,
+}
+
+impl RuleStats {
+    /// Register the rule types configured for a contract so that they are
+    /// present in the stats even when no transaction was evaluated.
+    pub fn register_rule_types<'a>(&mut self, rule_types: impl IntoIterator<Item = &'a str>) {
+        for rule_type in rule_types {
+            self.counts.entry(rule_type.to_string()).or_insert((0, 0));
+        }
+    }
+
+    /// Record one evaluation of `rule_type`; `matched` is true when the rule
+    /// produced an alert payload.
+    pub fn record(&mut self, rule_type: &str, matched: bool) {
+        let entry = self.counts.entry(rule_type.to_string()).or_insert((0, 0));
+        entry.0 = entry.0.saturating_add(1);
+        if matched {
+            entry.1 = entry.1.saturating_add(1);
+        }
+    }
+
+    /// Merge another `RuleStats` into this one.
+    pub fn merge(&mut self, other: &RuleStats) {
+        for (rule_type, (evaluated, matched)) in &other.counts {
+            let entry = self.counts.entry(rule_type.clone()).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(*evaluated);
+            entry.1 = entry.1.saturating_add(*matched);
+        }
+    }
+
+    /// Total evaluations across all rule types.
+    pub fn total_evaluated(&self) -> u64 {
+        self.counts.values().map(|(e, _)| *e).sum()
+    }
+
+    /// Total matches across all rule types.
+    pub fn total_matched(&self) -> u64 {
+        self.counts.values().map(|(_, m)| *m).sum()
+    }
+
+    /// Total rule misses (evaluated but unmatched) across all rule types.
+    pub fn total_misses(&self) -> u64 {
+        self.total_evaluated().saturating_sub(self.total_matched())
+    }
+
+    /// Matched / evaluated ratio in `[0.0, 1.0]`, or `None` when nothing was
+    /// evaluated.
+    pub fn match_ratio(&self) -> Option<f64> {
+        let evaluated = self.total_evaluated();
+        if evaluated == 0 {
+            None
+        } else {
+            Some(self.total_matched() as f64 / evaluated as f64)
+        }
+    }
+
+    /// Per-rule-type `(evaluated, matched)` pairs, sorted by rule type for
+    /// deterministic span fields and log output.
+    pub fn per_rule(&self) -> Vec<(String, u64, u64)> {
+        let mut entries: Vec<(String, u64, u64)> = self
+            .counts
+            .iter()
+            .map(|(rule_type, (evaluated, matched))| (rule_type.clone(), *evaluated, *matched))
+            .collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        entries
+    }
+
+    /// Format the per-rule counts as a compact, deterministic string suitable
+    /// for a span field or log field, e.g. `AnyTransaction=3/1,FunctionCalled=2/0`
+    /// (evaluated/matched).
+    pub fn format_counts(&self) -> String {
+        self.per_rule()
+            .into_iter()
+            .map(|(rule_type, evaluated, matched)| format!("{}={}/{}", rule_type, evaluated, matched))
+            .collect::<Vec<_>>()
+            .join(",")
+    }
+
+    /// Format the evaluated/matched ratio as a percentage string, e.g. `33.3%`,
+    /// or `n/a` when nothing was evaluated.
+    pub fn format_ratio(&self) -> String {
+        match self.match_ratio() {
+            Some(ratio) => format!("{:.1}%", ratio * 100.0),
+            None => "n/a".to_string(),
+        }
+    }
+}
+
+/// Rule type name for a configured [`txwatch_config::AlertRule`], used to bound
+/// the rule-miss accounting to configured rule types.
+fn rule_type_name(rule: &txwatch_config::AlertRule) -> &'static str {
+    match rule {
+        txwatch_config::AlertRule::AnyTransaction => "AnyTransaction",
+        txwatch_config::AlertRule::FunctionCalled { .. } => "FunctionCalled",
+        txwatch_config::AlertRule::PaymentReceived { .. } => "PaymentReceived",
+        txwatch_config::AlertRule::PaymentSent { .. } => "PaymentSent",
+        txwatch_config::AlertRule::ContractEvent { .. } => "ContractEvent",
+        txwatch_config::AlertRule::FailedTransaction => "FailedTransaction",
+        txwatch_config::AlertRule::LargeTransfer { .. } => "LargeTransfer",
+        txwatch_config::AlertRule::TimeWindow { .. } => "TimeWindow",
+        txwatch_config::AlertRule::Threshold { .. } => "Threshold",
+        txwatch_config::AlertRule::FunctionArgument { .. } => "FunctionArgument",
+        txwatch_config::AlertRule::Memo { .. } => "Memo",
+        txwatch_config::AlertRule::Asset { .. } => "Asset",
+        txwatch_config::AlertRule::ContractCall { .. } => "ContractCall",
+        txwatch_config::AlertRule::Custom { .. } => "Custom",
+    }
+}
+
 // ── Pagination helper ─────────────────────────────────────────────────────────
 
 /// Fetches all pages from a paginated Horizon endpoint and collects every record.
@@ -390,10 +512,16 @@ async fn run_internal(
                     // One structured line per contract, so operators can tell
                     // which contract is generating traffic.
                     for (contract, txs, alerts) in c.take_interval_per_contract(&labels) {
+                        let rule_stats = c.take_interval_rule_stats(&contract);
                         info!(
                             contract              = %contract,
                             transactions_interval = txs,
                             alerts_interval       = alerts,
+                            rule_evaluated        = rule_stats.total_evaluated(),
+                            rule_matched          = rule_stats.total_matched(),
+                            rule_misses           = rule_stats.total_misses(),
+                            rule_match_ratio      = %rule_stats.format_ratio(),
+                            rule_counts           = %rule_stats.format_counts(),
                             "60-second summary (per contract)"
                         );
                     }
@@ -503,18 +631,28 @@ async fn poll_cycle(
             )
             .await;
             match &result {
-                Ok((txs, alerts, suppressed)) => {
+                Ok((txs, alerts, suppressed, rule_stats)) => {
                     counters.interval_suppressed.fetch_add(*suppressed, Ordering::Relaxed);
                     counters.transactions.fetch_add(*txs, Ordering::Relaxed);
                     counters.alerts.fetch_add(*alerts, Ordering::Relaxed);
                     counters.interval_transactions.fetch_add(*txs, Ordering::Relaxed);
                     counters.interval_alerts.fetch_add(*alerts, Ordering::Relaxed);
                     counters.record_contract(&contract.label, *txs, *alerts);
+                    counters.record_rule_stats(&contract.label, rule_stats);
                     // Issue #25: increment Prometheus counters when metrics feature is enabled.
                     #[cfg(feature = "metrics")]
                     {
                         metrics::inc_transactions(*txs);
                         metrics::inc_alerts(*alerts);
+                        for (rule_type, evaluated, matched) in rule_stats.per_rule() {
+                            metrics::inc_rule_evaluations(&rule_type, "evaluated", evaluated);
+                            metrics::inc_rule_evaluations(&rule_type, "matched", matched);
+                            metrics::inc_rule_evaluations(
+                                &rule_type,
+                                "missed",
+                                evaluated.saturating_sub(matched),
+                            );
+                        }
                     }
                 }
                 Err(e) => error!(error = %e, "contract polling task failed"),
@@ -569,12 +707,17 @@ fn spawn_summary_logger(
                     let Some(c) = weak.upgrade() else { break };
                     let interval_txs    = c.interval_transactions.swap(0, Ordering::Relaxed);
                     let interval_alerts = c.interval_alerts.swap(0, Ordering::Relaxed);
+                    let interval_rule_stats = c.take_interval_rule_stats_all();
                     info!(
                         contracts             = n_contracts,
                         transactions_total    = c.transactions.load(Ordering::Relaxed),
                         alerts_total          = c.alerts.load(Ordering::Relaxed),
                         transactions_interval = interval_txs,
                         alerts_interval       = interval_alerts,
+                        rule_evaluated        = interval_rule_stats.total_evaluated(),
+                        rule_matched          = interval_rule_stats.total_matched(),
+                        rule_misses           = interval_rule_stats.total_misses(),
+                        rule_match_ratio      = %interval_rule_stats.format_ratio(),
                         "60-second summary"
                     );
                 }
@@ -691,9 +834,22 @@ pub async fn run_once(cfg: AppConfig, dry_run: bool) -> Result<usize> {
     let mut failed = 0;
 
     for contract in cfg.contracts.iter().filter(|c| c.enabled) {
-        if let Err(e) = poll_contract(&client, &client, contract, &mut cursors, dry_run).await {
-            error!(contract = %contract.label, error = %e, "contract polling task failed");
-            failed += 1;
+        match poll_contract(&client, &client, contract, &mut cursors, dry_run).await {
+            Ok((_txs, _alerts, _suppressed, rule_stats)) => {
+                info!(
+                    contract         = %contract.label,
+                    rule_evaluated   = rule_stats.total_evaluated(),
+                    rule_matched     = rule_stats.total_matched(),
+                    rule_misses      = rule_stats.total_misses(),
+                    rule_match_ratio = %rule_stats.format_ratio(),
+                    rule_counts      = %rule_stats.format_counts(),
+                    "poll cycle rule accounting"
+                );
+            }
+            Err(e) => {
+                error!(contract = %contract.label, error = %e, "contract polling task failed");
+                failed += 1;
+            }
         }
     }
 
@@ -781,7 +937,7 @@ async fn poll_contract(
     contract: &WatchedContract,
     cursors: &mut HashMap<String, String>,
     dry_run: bool,
-) -> Result<(u64, u64, u64)> {
+) -> Result<(u64, u64, u64, RuleStats)> {
     poll_contract_with_cooldowns(
         client,
         webhook_client,
@@ -804,6 +960,11 @@ async fn poll_contract(
     alert_count = tracing::field::Empty,
     duration_ms = tracing::field::Empty,
     outcome     = tracing::field::Empty,
+    rule_evaluated = tracing::field::Empty,
+    rule_matched   = tracing::field::Empty,
+    rule_misses    = tracing::field::Empty,
+    rule_match_ratio = tracing::field::Empty,
+    rule_counts    = tracing::field::Empty,
 ))]
 async fn poll_contract_with_cooldowns(
     client:         &Client,
@@ -812,7 +973,7 @@ async fn poll_contract_with_cooldowns(
     cursors:        &mut HashMap<String, String>,
     cooldowns:      &mut AlertCooldowns,
     dry_run:        bool,
-) -> Result<(u64, u64, u64)> {
+) -> Result<(u64, u64, u64, RuleStats)> {
     let protected_client;
     let webhook_client = if contract.webhook_headers.is_empty() {
         webhook_client
@@ -866,7 +1027,7 @@ async fn poll_contract_with_cooldowns(
                 .unwrap_or(5);
             warn!(contract = %contract.label, retry_after, "Horizon returned 429 — backing off");
             tokio::time::sleep(Duration::from_secs(retry_after)).await;
-            return Ok((0, 0, 0));
+            return Ok((0, 0, 0, RuleStats::default()));
         }
 
         // Issue #378: Horizon returns 410 Gone once a paging cursor has expired.
@@ -874,7 +1035,7 @@ async fn poll_contract_with_cooldowns(
         if response.status() == reqwest::StatusCode::GONE {
             warn!(contract = %contract.label, cursor = %page_cursor, "Horizon returned 410 — cursor expired, resetting to \"now\"");
             cursors.insert(contract.contract_id.clone(), "now".to_string());
-            return Ok((0, 0, 0));
+            return Ok((0, 0, 0, RuleStats::default()));
         }
 
         if !response.status().is_success() {
@@ -937,6 +1098,10 @@ fn reset_idle_counter(contract_id: &str) {
     let mut tx_count    = 0u64;
     let mut alert_count = 0u64;
     let mut suppressed  = 0u64;
+    // #732: per-rule-type evaluated/matched accounting, bounded by the
+    // configured rule types.
+    let mut rule_stats = RuleStats::default();
+    rule_stats.register_rule_types(contract.rules.iter().map(rule_type_name));
 
     for record in all_records {
         let paging_token = record.tx.paging_token.clone();
@@ -992,6 +1157,16 @@ fn reset_idle_counter(contract_id: &str) {
             contract.tags.as_ref(),
             &enriched,
         );
+
+        // #732: account for every configured rule type as evaluated, and mark
+        // the ones that produced a payload as matched. Rule types that were
+        // evaluated but produced no payload are the rule misses.
+        let matched_types: std::collections::HashSet<&str> =
+            payloads.iter().map(|p| p.rule_type.as_str()).collect();
+        for rule in &contract.rules {
+            let rule_type = rule_type_name(rule);
+            rule_stats.record(rule_type, matched_types.contains(rule_type));
+        }
 
         if payloads.is_empty() {
             debug!(contract = %contract.label, tx = %tx_hash, rules = ?contract.rules,
@@ -1071,8 +1246,15 @@ fn reset_idle_counter(contract_id: &str) {
     span.record("alert_count", alert_count);
     span.record("duration_ms", duration_ms);
     span.record("outcome", "ok");
+    // #732: expose per-rule evaluated/matched counts and the match ratio on the
+    // cycle span so rule tuning does not require per-miss debug logs.
+    span.record("rule_evaluated", rule_stats.total_evaluated());
+    span.record("rule_matched", rule_stats.total_matched());
+    span.record("rule_misses", rule_stats.total_misses());
+    span.record("rule_match_ratio", rule_stats.format_ratio().as_str());
+    span.record("rule_counts", rule_stats.format_counts().as_str());
 
-    Ok((tx_count, alert_count, suppressed))
+    Ok((tx_count, alert_count, suppressed, rule_stats))
 }
 
 // ── Soroban operation enrichment ──────────────────────────────────────────────

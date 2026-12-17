@@ -25,6 +25,89 @@ use crate::cursor::CursorMap;
 use crate::enrichment::fetch_soroban_details;
 use crate::horizon::HorizonPage;
 
+// ── #732: per-rule-type evaluation accounting ─────────────────────────────────
+
+/// Aggregated per-rule-type evaluation counts for a single poll cycle.
+///
+/// Keyed by rule type (bounded by the number of configured rule types), so the
+/// resulting span fields and metric label sets stay bounded.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct RuleEvalCounts {
+    /// rule_type -> (evaluated, matched)
+    counts: HashMap<String, (u64, u64)>,
+}
+
+impl RuleEvalCounts {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one evaluation of `rule_type`; `matched` is true when the rule fired.
+    pub(crate) fn record(&mut self, rule_type: &str, matched: bool) {
+        let entry = self.counts.entry(rule_type.to_string()).or_insert((0, 0));
+        entry.0 += 1;
+        if matched {
+            entry.1 += 1;
+        }
+    }
+
+    /// Total evaluations across all rule types.
+    pub(crate) fn evaluated_total(&self) -> u64 {
+        self.counts.values().map(|(e, _)| *e).sum()
+    }
+
+    /// Total matches across all rule types.
+    pub(crate) fn matched_total(&self) -> u64 {
+        self.counts.values().map(|(_, m)| *m).sum()
+    }
+
+    /// Total misses (evaluated but unmatched) across all rule types.
+    pub(crate) fn missed_total(&self) -> u64 {
+        self.evaluated_total().saturating_sub(self.matched_total())
+    }
+
+    /// Matched / evaluated ratio, or `None` when nothing was evaluated.
+    pub(crate) fn match_ratio(&self) -> Option<f64> {
+        let evaluated = self.evaluated_total();
+        if evaluated == 0 {
+            None
+        } else {
+            Some(self.matched_total() as f64 / evaluated as f64)
+        }
+    }
+
+    /// Per-rule-type (evaluated, matched) pairs, sorted by rule type for stable output.
+    pub(crate) fn entries(&self) -> Vec<(String, u64, u64)> {
+        let mut out: Vec<(String, u64, u64)> = self
+            .counts
+            .iter()
+            .map(|(k, (e, m))| (k.clone(), *e, *m))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Merge another cycle's counts into this one (used by the summary aggregator).
+    pub(crate) fn merge(&mut self, other: &RuleEvalCounts) {
+        for (rule_type, (e, m)) in &other.counts {
+            let entry = self.counts.entry(rule_type.clone()).or_insert((0, 0));
+            entry.0 += e;
+            entry.1 += m;
+        }
+    }
+}
+
+/// Format the per-rule-type evaluated/matched counts as a compact, stable string
+/// suitable for a span field or log line, e.g. `transfer:10/3,swap:4/0`.
+pub(crate) fn format_rule_eval_counts(counts: &RuleEvalCounts) -> String {
+    counts
+        .entries()
+        .into_iter()
+        .map(|(rule_type, evaluated, matched)| format!("{}:{}/{}", rule_type, evaluated, matched))
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
 // ── #543: per-contract alert rate limiting ────────────────────────────────────
 
 /// Token bucket rate limiter for a single contract's outbound alerts.
@@ -264,12 +347,33 @@ pub async fn run_with_shutdown(
                     tokio::time::sleep(summary_every).await;
                     let interval_txs    = c.interval_transactions.swap(0, Ordering::Relaxed);
                     let interval_alerts = c.interval_alerts.swap(0, Ordering::Relaxed);
+                    // #732: per-contract evaluated/matched ratio over the interval.
+                    let per_contract = c.take_interval_rule_evals();
+                    let per_contract_summary = per_contract
+                        .iter()
+                        .map(|(label, evals)| {
+                            let ratio = evals
+                                .match_ratio()
+                                .map(|r| format!("{:.2}", r))
+                                .unwrap_or_else(|| "n/a".to_string());
+                            format!(
+                                "{}:evaluated={},matched={},missed={},ratio={}",
+                                label,
+                                evals.evaluated_total(),
+                                evals.matched_total(),
+                                evals.missed_total(),
+                                ratio
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
                     info!(
                         contracts             = n_contracts,
                         transactions_total    = c.transactions.load(Ordering::Relaxed),
                         alerts_total          = c.alerts.load(Ordering::Relaxed),
                         transactions_interval = interval_txs,
                         alerts_interval       = interval_alerts,
+                        rule_eval_ratio       = %per_contract_summary,
                         "60-second summary"
                     );
                 }
@@ -397,6 +501,8 @@ pub(crate) async fn poll_contract_with_http_limited(
 
     let mut txs_processed: u64 = 0;
     let mut alerts_fired: u64 = 0;
+    // #732: per-rule-type evaluated/matched accounting for this cycle.
+    let mut rule_evals = RuleEvalCounts::new();
 
     for record in &page.records {
         // Extract enrichment data from inline operations when present,
@@ -431,6 +537,17 @@ pub(crate) async fn poll_contract_with_http_limited(
         let _ = extract_soroban_details(&enriched);
 
         let alerts = evaluate(&enriched, &contract.rules);
+        // #732: account for every configured rule type as evaluated, and mark
+        // the ones that produced an alert as matched. Rule types are bounded by
+        // the configured rule set, keeping span fields and metric labels bounded.
+        let matched_rule_types: std::collections::HashSet<&str> =
+            alerts.iter().map(|a| a.rule_type.as_str()).collect();
+        for rule in &contract.rules {
+            let matched = matched_rule_types.contains(rule.rule_type.as_str());
+            rule_evals.record(&rule.rule_type, matched);
+            #[cfg(feature = "metrics")]
+            crate::metrics::inc_rule_evaluations(&rule.rule_type, matched);
+        }
         for alert in alerts {
             counters.alerts.fetch_add(1, Ordering::Relaxed);
             if dry_run {
@@ -477,6 +594,29 @@ pub(crate) async fn poll_contract_with_http_limited(
     if let Some(entry) = cursors.get_mut(&contract.label) {
         entry.paging_token = page.next_cursor.clone();
     }
+
+    // #732: record per-rule-type evaluated/matched counts on the cycle span.
+    let rule_eval_fields = format_rule_eval_counts(&rule_evals);
+    let span = tracing::info_span!(
+        "poll_cycle",
+        contract = %contract.label,
+        rule_evaluations = %rule_eval_fields,
+        rule_evaluated_total = rule_evals.evaluated_total(),
+        rule_matched_total = rule_evals.matched_total(),
+        rule_missed_total = rule_evals.missed_total(),
+    );
+    let _entered = span.enter();
+    debug!(
+        contract = %contract.label,
+        rule_evaluations = %rule_eval_fields,
+        rule_evaluated_total = rule_evals.evaluated_total(),
+        rule_matched_total = rule_evals.matched_total(),
+        rule_missed_total = rule_evals.missed_total(),
+        "poll cycle rule evaluation summary"
+    );
+
+    // Feed the per-contract 60-second summary aggregator.
+    counters.record_rule_evals(&contract.label, &rule_evals);
 
     Ok(())
 }
@@ -618,5 +758,42 @@ mod tests {
         assert!(!limiter.try_acquire_at(start + Duration::from_millis(500)));
         // Another half second completes the token.
         assert!(limiter.try_acquire_at(start + Duration::from_secs(1)));
+    }
+
+    // ── #732: rule-miss accounting ───────────────────────────────────────────
+
+    #[test]
+    fn rule_eval_counts_track_evaluated_and_matched() {
+        let mut counts = RuleEvalCounts::new();
+        counts.record("transfer", true);
+        counts.record("transfer", false);
+        counts.record("swap", false);
+
+        assert_eq!(counts.evaluated_total(), 3);
+        assert_eq!(counts.matched_total(), 1);
+        assert_eq!(counts.missed_total(), 2);
+        assert_eq!(counts.match_ratio(), Some(1.0 / 3.0));
+        assert_eq!(format_rule_eval_counts(&counts), "swap:1/0,transfer:2/1");
+    }
+
+    #[test]
+    fn rule_eval_counts_ratio_is_none_when_idle() {
+        let counts = RuleEvalCounts::new();
+        assert_eq!(counts.evaluated_total(), 0);
+        assert_eq!(counts.match_ratio(), None);
+    }
+
+    #[test]
+    fn rule_eval_counts_merge_accumulates() {
+        let mut a = RuleEvalCounts::new();
+        a.record("transfer", true);
+        let mut b = RuleEvalCounts::new();
+        b.record("transfer", false);
+        b.record("swap", true);
+
+        a.merge(&b);
+        assert_eq!(a.evaluated_total(), 3);
+        assert_eq!(a.matched_total(), 2);
+        assert_eq!(a.missed_total(), 1);
     }
 }

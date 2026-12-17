@@ -268,6 +268,7 @@ All matching rules fire; there is no short-circuit.
 | `label`               | string      | yes            | Contract label from config               |
 | `contract_id`         | string      | yes            | Stellar C-address                        |
 | `network`             | string      | yes            | `mainnet` / `testnet` / `futurenet`      |
+| `network_passphrase`  | string      | yes            | Canonical Stellar network passphrase for the configured network (see below) |
 | `rule_type`           | string      | yes            | Stable machine-readable rule variant (see [Stable rule_type values](#stable-rule_type-values)) |
 | `rule_triggered`      | string      | yes            | Human-readable rule description          |
 | `transaction_hash`    | string      | yes            | Stellar transaction hash                 |
@@ -288,6 +289,22 @@ All matching rules fire; there is no short-circuit.
 | `explorer_link`       | string      | yes            | Stellar Expert explorer link for the transaction |
 
 > `horizon_link` and `explorer_link` are always present in every alert payload, even when `function_name` is `null` for a non-Soroban transaction.
+
+### `network_passphrase`
+
+`network_passphrase` carries the canonical Stellar chain identity string for the network the
+alert was produced on, sourced from the same `Network` mapping used for config validation.
+Receivers can use it to bind a payload to a chain identity (e.g. when re-deriving links or
+verifying transaction signatures) without maintaining their own network-name mapping.
+
+| `network`   | `network_passphrase` |
+|-------------|----------------------|
+| `mainnet`   | `Public Global Stellar Network ; September 2015` |
+| `testnet`   | `Test SDF Network ; September 2015` |
+| `futurenet` | `Test SDF Future Network ; October 2022` |
+
+The field is a plain string and is treated as optional-safe by consumers for forward
+compatibility with future networks.
 
 > **Canonical field list:** the root [`README.md`](../README.md#webhook-payload) "Webhook payload"
 > section is the single source of truth for the payload schema. The table above mirrors it; if the
