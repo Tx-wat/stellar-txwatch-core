@@ -392,9 +392,71 @@ pub(crate) async fn poll_contract_with_http_limited(
     limiters: &mut AlertRateLimiters,
 ) -> Result<(u64, u64)> {
     let start_time = std::time::Instant::now();
-    let cursor = cursors.get(&contract.contract_id).to_string();
-    let page = fetch_page(client, contract, Some(&cursor)).await?;
+    let mut txs_processed: u64 = 0;
+    let mut alerts_fired: u64 = 0;
 
+    // #729: process pages incrementally. Each page is fetched, its cursor is
+    // advanced, and its transactions are enriched/delivered before the
+    // continuation page is requested. A failure mid-batch therefore leaves
+    // the cursor at the last fully-processed page rather than losing all
+    // progress made before the failure.
+    let mut cursor = cursors.get(&contract.contract_id).to_string();
+    loop {
+        let page = fetch_page(client, contract, Some(&cursor)).await?;
+
+        // Advance the cursor to the page's continuation token *before*
+        // enrichment/delivery so the ADR-001 invariant holds at page
+        // granularity: a crash mid-page resumes from the next page rather
+        // than re-processing the whole page.
+        if let Some(entry) = cursors.get_mut(&contract.contract_id) {
+            entry.paging_token = page.next_cursor.clone();
+        }
+
+        let (page_txs, page_alerts) = process_page(
+            client,
+            contract,
+            &page,
+            counters,
+            dry_run,
+            webhook_http,
+            limiters,
+            shutdown_rx,
+        )
+        .await?;
+        txs_processed += page_txs;
+        alerts_fired += page_alerts;
+
+        match page.next_cursor.clone() {
+            Some(next) if next != cursor => cursor = next,
+            _ => break,
+        }
+    }
+
+    debug!(
+        contract = %contract.label,
+        txs_processed,
+        alerts_fired,
+        elapsed_ms = start_time.elapsed().as_millis() as u64,
+        "poll cycle complete"
+    );
+
+    Ok((txs_processed, alerts_fired))
+}
+
+/// Process a single Horizon page: enrich each transaction, evaluate rules,
+/// and dispatch alerts. Exposed as `pub(crate)` so failure-injection tests
+/// can drive per-page processing directly (#729).
+pub(crate) async fn process_page(
+    client: &Client,
+    contract: &WatchedContract,
+    page: &HorizonPage,
+    counters: &Arc<Counters>,
+    dry_run: bool,
+    webhook_http: &txwatch_notifier::WebhookHttpConfig,
+    limiters: &mut AlertRateLimiters,
+    shutdown_rx: oneshot::Receiver<()>,
+) -> Result<(u64, u64)> {
+    let _ = webhook_http;
     let mut txs_processed: u64 = 0;
     let mut alerts_fired: u64 = 0;
 
@@ -422,16 +484,11 @@ pub(crate) async fn poll_contract_with_http_limited(
             None,
         )?;
 
-    let cursor = cursors.get(&contract.label).cloned().unwrap_or_default();
-    let page = fetch_page(client, contract, cursor.paging_token.as_deref()).await?;
-
-    for tx in &page.records {
         counters.transactions.fetch_add(1, Ordering::Relaxed);
-        let enriched = EnrichedTransaction::from(tx.clone());
-        let _ = extract_soroban_details(&enriched);
+        txs_processed += 1;
 
         let alerts = evaluate(&enriched, &contract.rules);
-        for alert in alerts {
+        for rule in alerts {
             counters.alerts.fetch_add(1, Ordering::Relaxed);
             if dry_run {
                 info!(rule = %rule.name, hash = %record.hash, "[dry-run] alert would fire");
@@ -457,7 +514,7 @@ pub(crate) async fn poll_contract_with_http_limited(
                     horizon_base: contract.network.horizon_base_url().to_string(),
                     explorer_base: contract.network.explorer_base_url().to_string(),
                 };
-                let payload = AlertPayload::new(&payload_ctx, &enriched, rule);
+                let payload = AlertPayload::new(&payload_ctx, &enriched, &rule);
                 match send_webhook(
                     client,
                     &contract.webhook_url,
@@ -474,11 +531,7 @@ pub(crate) async fn poll_contract_with_http_limited(
         }
     }
 
-    if let Some(entry) = cursors.get_mut(&contract.label) {
-        entry.paging_token = page.next_cursor.clone();
-    }
-
-    Ok(())
+    Ok((txs_processed, alerts_fired))
 }
 
 async fn fetch_page(

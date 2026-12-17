@@ -16,6 +16,40 @@ use url::Url;
 
 const MAX_LARGE_TRANSFER_THRESHOLD_XLM: u64 = 1_000_000_000;
 
+/// Central message-composition helper for contract-scoped validation failures
+/// (Issue #741).
+///
+/// Every validation error that can be attributed to a specific contract must be
+/// composed through this helper so operators always see the same shape:
+///
+/// ```text
+/// contract '<label>': <field>: <constraint>
+/// ```
+///
+/// `field` is the dotted field path within the contract (e.g. `webhook_url`,
+/// `tls.client_cert`, `rules.LargeTransfer.threshold_xlm`, `tags.key`), and
+/// `constraint` is the human-readable explanation of what failed.
+///
+/// New validation sites should call this helper (or [`contract_validation_error`])
+/// rather than formatting `contract '{}': ...` by hand.
+pub fn contract_validation_message(
+    contract_label: &str,
+    field: &str,
+    constraint: impl fmt::Display,
+) -> String {
+    format!("contract '{}': {}: {}", contract_label, field, constraint)
+}
+
+/// Builds an [`anyhow::Error`] for a contract-scoped validation failure using
+/// [`contract_validation_message`].
+pub fn contract_validation_error(
+    contract_label: &str,
+    field: &str,
+    constraint: impl fmt::Display,
+) -> anyhow::Error {
+    anyhow!(contract_validation_message(contract_label, field, constraint))
+}
+
 /// Stroops per XLM (1 XLM = 10^7 stroops).
 pub const STROOPS_PER_XLM: u64 = 10_000_000;
 
@@ -218,73 +252,86 @@ impl AlertRule {
         match self {
             AlertRule::LargeTransfer { threshold_xlm, threshold_stroops } => {
                 match (*threshold_xlm, *threshold_stroops) {
-                    (Some(_), Some(_)) => bail!(
-                        "contract '{}': LargeTransfer: specify either threshold_stroops or \
-                         threshold_xlm, not both",
-                        contract_label
-                    ),
-                    (None, None) => bail!(
-                        "contract '{}': LargeTransfer requires threshold_xlm or threshold_stroops",
-                        contract_label
-                    ),
+                    (Some(_), Some(_)) => bail!(contract_validation_message(
+                        contract_label,
+                        "rules.LargeTransfer",
+                        "specify either threshold_stroops or threshold_xlm, not both"
+                    )),
+                    (None, None) => bail!(contract_validation_message(
+                        contract_label,
+                        "rules.LargeTransfer",
+                        "requires threshold_xlm or threshold_stroops"
+                    )),
                     (Some(xlm), None) => {
                         if xlm == 0 {
-                            bail!(
-                                "contract '{}': LargeTransfer threshold_xlm must be > 0",
-                                contract_label
-                            );
+                            bail!(contract_validation_message(
+                                contract_label,
+                                "rules.LargeTransfer.threshold_xlm",
+                                "must be > 0"
+                            ));
                         }
                         if xlm > MAX_LARGE_TRANSFER_THRESHOLD_XLM {
-                            bail!(
-                                "contract '{}': LargeTransfer threshold_xlm must be <= {}",
+                            bail!(contract_validation_message(
                                 contract_label,
-                                MAX_LARGE_TRANSFER_THRESHOLD_XLM
-                            );
+                                "rules.LargeTransfer.threshold_xlm",
+                                format!("must be <= {}", MAX_LARGE_TRANSFER_THRESHOLD_XLM)
+                            ));
                         }
                     }
                     (None, Some(stroops)) => {
                         if stroops == 0 {
-                            bail!(
-                                "contract '{}': LargeTransfer threshold_stroops must be > 0",
-                                contract_label
-                            );
+                            bail!(contract_validation_message(
+                                contract_label,
+                                "rules.LargeTransfer.threshold_stroops",
+                                "must be > 0"
+                            ));
                         }
                         if stroops > MAX_LARGE_TRANSFER_THRESHOLD_XLM * STROOPS_PER_XLM {
-                            bail!(
-                                "contract '{}': LargeTransfer threshold_stroops must be <= {}",
+                            bail!(contract_validation_message(
                                 contract_label,
-                                MAX_LARGE_TRANSFER_THRESHOLD_XLM * STROOPS_PER_XLM
-                            );
+                                "rules.LargeTransfer.threshold_stroops",
+                                format!(
+                                    "must be <= {}",
+                                    MAX_LARGE_TRANSFER_THRESHOLD_XLM * STROOPS_PER_XLM
+                                )
+                            ));
                         }
                     }
                 }
             }
             AlertRule::FunctionCalled { function_name } => {
                 if function_name.trim().is_empty() {
-                    bail!(
-                        "contract '{}': FunctionCalled function_name must not be empty",
-                        contract_label
-                    );
+                    bail!(contract_validation_message(
+                        contract_label,
+                        "rules.FunctionCalled.function_name",
+                        "must not be empty"
+                    ));
                 }
             }
             AlertRule::FunctionCallCount { function_name, min_count } => {
                 if function_name.trim().is_empty() || *min_count == 0 {
-                    bail!("contract '{}': FunctionCallCount requires a nonblank function_name and min_count > 0", contract_label);
+                    bail!(contract_validation_message(
+                        contract_label,
+                        "rules.FunctionCallCount",
+                        "requires a nonblank function_name and min_count > 0"
+                    ));
                 }
             }
             AlertRule::AdminFunctionCalled { function_names } => {
                 if function_names.is_empty() {
-                    bail!(
-                        "contract '{}': AdminFunctionCalled function_names must not be empty",
-                        contract_label
-                    );
+                    bail!(contract_validation_message(
+                        contract_label,
+                        "rules.AdminFunctionCalled.function_names",
+                        "must not be empty"
+                    ));
                 }
                 for name in function_names.iter_mut() {
                     if name.trim().is_empty() {
-                        bail!(
-                            "contract '{}': AdminFunctionCalled contains a blank function name",
-                            contract_label
-                        );
+                        bail!(contract_validation_message(
+                            contract_label,
+                            "rules.AdminFunctionCalled.function_names",
+                            "contains a blank function name"
+                        ));
                     }
                     *name = name.to_lowercase();
                 }
@@ -295,24 +342,27 @@ impl AlertRule {
             | AlertRule::SorobanInvocation => {}
             AlertRule::HighFee { threshold_stroops, threshold_xlm } => {
                 match (*threshold_xlm, *threshold_stroops) {
-                    (Some(_), s) if s > 0 => bail!(
-                        "contract '{}': HighFee: specify either threshold_stroops or \
-                         threshold_xlm, not both",
-                        contract_label
-                    ),
-                    (None, 0) => bail!(
-                        "contract '{}': HighFee threshold_stroops must be > 0",
-                        contract_label
-                    ),
-                    (Some(0), _) => bail!(
-                        "contract '{}': HighFee threshold_xlm must be > 0",
-                        contract_label
-                    ),
+                    (Some(_), s) if s > 0 => bail!(contract_validation_message(
+                        contract_label,
+                        "rules.HighFee",
+                        "specify either threshold_stroops or threshold_xlm, not both"
+                    )),
+                    (None, 0) => bail!(contract_validation_message(
+                        contract_label,
+                        "rules.HighFee.threshold_stroops",
+                        "must be > 0"
+                    )),
+                    (Some(0), _) => bail!(contract_validation_message(
+                        contract_label,
+                        "rules.HighFee.threshold_xlm",
+                        "must be > 0"
+                    )),
                     (Some(xlm), 0) => {
                         *threshold_stroops = xlm.checked_mul(10_000_000).with_context(|| {
-                            format!(
-                                "contract '{}': HighFee threshold_xlm overflow",
-                                contract_label
+                            contract_validation_message(
+                                contract_label,
+                                "rules.HighFee.threshold_xlm",
+                                "overflow",
                             )
                         })?;
                     }
@@ -321,12 +371,14 @@ impl AlertRule {
             }
             AlertRule::SourceAccountMatch { source_account } => {
                 if !is_valid_stellar_account_id(source_account) {
-                    bail!(
-                        "contract '{}': SourceAccountMatch source_account '{}' is not a valid \
-                         Stellar account address (must start with 'G' and be 56 characters)",
+                    bail!(contract_validation_message(
                         contract_label,
-                        source_account
-                    );
+                        "rules.SourceAccountMatch.source_account",
+                        format!(
+                            "'{}' is not a valid Stellar account address (must start with 'G' and be 56 characters)",
+                            source_account
+                        )
+                    ));
                 }
             }
             AlertRule::TimeWindow { hours_utc, weekdays, wrap_rule } => {
@@ -344,58 +396,86 @@ impl AlertRule {
                         "AnyTransaction",
                     ];
                     if !SUPPORTED_WRAP_RULES.contains(&wrapped.as_str()) {
-                        bail!(
-                            "contract '{}': TimeWindow wrap_rule '{}' is not supported: \
-                             wrap_rule only accepts rule types that need no parameters \
-                             ({}). Rule types such as FunctionCalled, AdminFunctionCalled, \
-                             HighFee and SourceAccountMatch require parameters that \
-                             wrap_rule cannot express; use them as standalone rules instead.",
+                        bail!(contract_validation_message(
                             contract_label,
-                            wrapped,
-                            SUPPORTED_WRAP_RULES.join(", ")
-                        );
+                            "rules.TimeWindow.wrap_rule",
+                            format!(
+                                "'{}' is not supported: wrap_rule only accepts rule types that need no parameters ({}). Rule types such as FunctionCalled, AdminFunctionCalled, HighFee and SourceAccountMatch require parameters that wrap_rule cannot express; use them as standalone rules instead.",
+                                wrapped,
+                                SUPPORTED_WRAP_RULES.join(", ")
+                            )
+                        ));
                     }
                 }
                 let parts: Vec<&str> = hours_utc.split('-').collect();
                 if parts.len() != 2 {
-                    bail!(
-                        "contract '{}': TimeWindow hours_utc must be formatted as 'HH:MM-HH:MM'",
-                        contract_label
-                    );
+                    bail!(contract_validation_message(
+                        contract_label,
+                        "rules.TimeWindow.hours_utc",
+                        "must be formatted as 'HH:MM-HH:MM'"
+                    ));
                 }
                 for part in parts {
                     let hm: Vec<&str> = part.split(':').collect();
                     if hm.len() != 2 {
-                        bail!("contract '{}': TimeWindow invalid time format '{}'", contract_label, part);
+                        bail!(contract_validation_message(
+                            contract_label,
+                            "rules.TimeWindow.hours_utc",
+                            format!("invalid time format '{}'", part)
+                        ));
                     }
-                    let h: u32 = hm[0].parse().map_err(|_| anyhow!("contract '{}': TimeWindow invalid hour in '{}'", contract_label, part))?;
-                    let m: u32 = hm[1].parse().map_err(|_| anyhow!("contract '{}': TimeWindow invalid minute in '{}'", contract_label, part))?;
+                    let h: u32 = hm[0].parse().map_err(|_| {
+                        contract_validation_error(
+                            contract_label,
+                            "rules.TimeWindow.hours_utc",
+                            format!("invalid hour in '{}'", part),
+                        )
+                    })?;
+                    let m: u32 = hm[1].parse().map_err(|_| {
+                        contract_validation_error(
+                            contract_label,
+                            "rules.TimeWindow.hours_utc",
+                            format!("invalid minute in '{}'", part),
+                        )
+                    })?;
                     if h > 23 || m > 59 {
-                        bail!("contract '{}': TimeWindow time '{}:{:02}' out of 24-hour range", contract_label, h, m);
+                        bail!(contract_validation_message(
+                            contract_label,
+                            "rules.TimeWindow.hours_utc",
+                            format!("time '{}:{:02}' out of 24-hour range", h, m)
+                        ));
                     }
                 }
                 let valid_days = ["mon", "tue", "wed", "thu", "fri", "sat", "sun"];
                 for day in weekdays {
                     if !valid_days.contains(&day.to_lowercase().as_str()) {
-                        bail!(
-                            "contract '{}': TimeWindow invalid weekday '{}' (expected Mon, Tue, Wed, Thu, Fri, Sat, Sun)",
+                        bail!(contract_validation_message(
                             contract_label,
-                            day
-                        );
+                            "rules.TimeWindow.weekdays",
+                            format!(
+                                "invalid weekday '{}' (expected Mon, Tue, Wed, Thu, Fri, Sat, Sun)",
+                                day
+                            )
+                        ));
                     }
                 }
             }
             AlertRule::LedgerSequenceRange { from, to } => {
                 if from > to {
-                    bail!(
-                        "contract '{}': LedgerSequenceRange: from ({}) must be <= to ({})",
-                        contract_label, from, to
-                    );
+                    bail!(contract_validation_message(
+                        contract_label,
+                        "rules.LedgerSequenceRange",
+                        format!("from ({}) must be <= to ({})", from, to)
+                    ));
                 }
             }
             AlertRule::MultiSigThreshold { min_signers } => {
                 if *min_signers == 0 {
-                    bail!("contract '{}': MultiSigThreshold min_signers must be > 0", contract_label);
+                    bail!(contract_validation_message(
+                        contract_label,
+                        "rules.MultiSigThreshold.min_signers",
+                        "must be > 0"
+                    ));
                 }
             }
         }
@@ -493,16 +573,20 @@ impl TlsConfig {
             paths.push(("ca_cert", ca));
         }
         for (field, path) in paths {
+            let field_path = format!("tls.{}", field);
             if path.trim().is_empty() {
-                bail!("contract '{}': tls.{} must not be empty", contract_label, field);
+                bail!(contract_validation_message(
+                    contract_label,
+                    &field_path,
+                    "must not be empty"
+                ));
             }
             if !Path::new(path).is_file() {
-                bail!(
-                    "contract '{}': tls.{} file '{}' does not exist or is not a file",
+                bail!(contract_validation_message(
                     contract_label,
-                    field,
-                    path
-                );
+                    &field_path,
+                    format!("file '{}' does not exist or is not a file", path)
+                ));
             }
         }
 
@@ -510,41 +594,46 @@ impl TlsConfig {
         // expired, or mismatched cert/key pairs instead of deferring the failure
         // to webhook delivery time. This mirrors `build_tls_client` in the notifier.
         let cert_bytes = fs::read(&self.client_cert).with_context(|| {
-            format!(
-                "contract '{}': tls.client_cert file '{}' cannot be read",
-                contract_label, self.client_cert
+            contract_validation_message(
+                contract_label,
+                "tls.client_cert",
+                format!("file '{}' cannot be read", self.client_cert),
             )
         })?;
         let key_bytes = fs::read(&self.client_key).with_context(|| {
-            format!(
-                "contract '{}': tls.client_key file '{}' cannot be read",
-                contract_label, self.client_key
+            contract_validation_message(
+                contract_label,
+                "tls.client_key",
+                format!("file '{}' cannot be read", self.client_key),
             )
         })?;
         reqwest::Identity::from_pkcs8_pem(&cert_bytes, &key_bytes).map_err(|e| {
-            anyhow!(
-                "contract '{}': tls.client_cert '{}' / tls.client_key '{}' are not a valid \
-                 PKCS#8 PEM certificate/key pair: {}",
+            contract_validation_error(
                 contract_label,
-                self.client_cert,
-                self.client_key,
-                e
+                "tls.client_cert",
+                format!(
+                    "'{}' / tls.client_key '{}' are not a valid PKCS#8 PEM certificate/key pair: {}",
+                    self.client_cert, self.client_key, e
+                ),
             )
         })?;
 
         if let Some(ca) = &self.ca_cert {
             let ca_bytes = fs::read(ca).with_context(|| {
-                format!(
-                    "contract '{}': tls.ca_cert file '{}' cannot be read",
-                    contract_label, ca
+                contract_validation_message(
+                    contract_label,
+                    "tls.ca_cert",
+                    format!("file '{}' cannot be read", ca),
                 )
             })?;
             reqwest::Certificate::from_pem(&ca_bytes).map_err(|e| {
-                anyhow!(
-                    "contract '{}': tls.ca_cert file '{}' is not a valid PEM-encoded certificate: {}",
+                contract_validation_error(
                     contract_label,
-                    ca,
-                    e
+                    "tls.ca_cert",
+                    format!(
+                        "file '{}' is not a valid PEM-encoded certificate: {}",
+                        ca, e
+                    ),
                 )
             })?;
         }
@@ -687,10 +776,28 @@ impl std::fmt::Debug for WatchedContract {
 
 /// Check HTTP field syntax and reserve headers owned by the delivery transport.
 pub fn validate_webhook_headers(headers: &HashMap<String, String>) -> Result<()> {
+    validate_webhook_headers_for(None, headers)
+}
+
+/// Contract-scoped variant of [`validate_webhook_headers`]: every failure message
+/// is composed through [`contract_validation_message`] so it names the contract
+/// label and the `webhook_headers` field path (Issue #741).
+fn validate_webhook_headers_for(
+    contract_label: Option<&str>,
+    headers: &HashMap<String, String>,
+) -> Result<()> {
     let mut seen = std::collections::HashSet::new();
     for (name, value) in headers {
+        let fail = |constraint: String| -> anyhow::Error {
+            match contract_label {
+                Some(label) => {
+                    contract_validation_error(label, "webhook_headers", constraint)
+                }
+                None => anyhow!(constraint),
+            }
+        };
         if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&b)) {
-            bail!("webhook header names must be valid HTTP tokens");
+            return Err(fail("webhook header names must be valid HTTP tokens".into()));
         }
         let canonical = name.to_ascii_lowercase();
         if canonical.starts_with("x-txwatch-") || matches!(canonical.as_str(),
@@ -698,13 +805,13 @@ pub fn validate_webhook_headers(headers: &HashMap<String, String>) -> Result<()>
             "connection" | "transfer-encoding" | "upgrade" | "trailer" | "te" |
             "keep-alive" | "proxy-connection" | "proxy-authorization" | "expect")
         {
-            bail!("webhook header '{}' is reserved", name);
+            return Err(fail(format!("webhook header '{}' is reserved", name)));
         }
         if !seen.insert(canonical) {
-            bail!("duplicate webhook header '{}'", name);
+            return Err(fail(format!("duplicate webhook header '{}'", name)));
         }
         if value.bytes().any(|b| b < 32 && b != b'\t' || b == 127) {
-            bail!("webhook header '{}' has an invalid value", name);
+            return Err(fail(format!("webhook header '{}' has an invalid value", name)));
         }
     }
     Ok(())
@@ -718,17 +825,23 @@ fn default_enabled() -> bool {
 const MAX_TAG_LEN: usize = 64;
 
 fn validate_tag_part(contract_label: &str, kind: &str, part: &str) -> Result<()> {
+    let field = format!("tags.{}", kind);
     if part.trim().is_empty() {
-        bail!("contract '{}': tag {} must not be empty", contract_label, kind);
+        bail!(contract_validation_message(
+            contract_label,
+            &field,
+            format!("tag {} must not be empty", kind)
+        ));
     }
     if part.chars().count() > MAX_TAG_LEN {
-        bail!(
-            "contract '{}': tag {} '{}' must be at most {} characters",
+        bail!(contract_validation_message(
             contract_label,
-            kind,
-            part,
-            MAX_TAG_LEN
-        );
+            &field,
+            format!(
+                "tag {} '{}' must be at most {} characters",
+                kind, part, MAX_TAG_LEN
+            )
+        ));
     }
     Ok(())
 }
@@ -752,39 +865,38 @@ impl WatchedContract {
             .bytes()
             .all(|b| matches!(b, b'A'..=b'Z' | b'2'..=b'7'));
         if self.contract_id.len() != 56 || !self.contract_id.starts_with('C') || !valid_charset {
-            bail!(
-                "contract '{}': contract_id '{}' is not a valid Stellar contract address \
-                 (must start with 'C', be 56 characters, and use only uppercase base32 \
-                 characters A-Z and 2-7)",
-                self.label,
-                self.contract_id
-            );
+            bail!(contract_validation_message(
+                &self.label,
+                "contract_id",
+                format!(
+                    "'{}' is not a valid Stellar contract address (must start with 'C', be 56 characters, and use only uppercase base32 characters A-Z and 2-7)",
+                    self.contract_id
+                )
+            ));
         }
 
-        validate_webhook_headers(&self.webhook_headers)
-            .with_context(|| format!("contract '{}': invalid webhook_headers", self.label))?;
+        validate_webhook_headers_for(Some(&self.label), &self.webhook_headers)?;
 
         let parsed_url = Url::parse(&self.webhook_url).map_err(|e| {
-            anyhow::anyhow!(
-                "contract '{}': webhook_url '{}' is not a valid URL: {}",
-                self.label,
-                self.webhook_url,
-                e
+            contract_validation_error(
+                &self.label,
+                "webhook_url",
+                format!("'{}' is not a valid URL: {}", self.webhook_url, e),
             )
         })?;
         if parsed_url.scheme() != "http" && parsed_url.scheme() != "https" {
-            bail!(
-                "contract '{}': webhook_url '{}' must use http or https scheme",
-                self.label,
-                self.webhook_url
-            );
+            bail!(contract_validation_message(
+                &self.label,
+                "webhook_url",
+                format!("'{}' must use http or https scheme", self.webhook_url)
+            ));
         }
         if parsed_url.host().is_none() {
-            bail!(
-                "contract '{}': webhook_url '{}' has no host",
-                self.label,
-                self.webhook_url
-            );
+            bail!(contract_validation_message(
+                &self.label,
+                "webhook_url",
+                format!("'{}' has no host", self.webhook_url)
+            ));
         }
 
         let allow_internal = self.allow_internal_webhook_urls.unwrap_or(false);
@@ -816,85 +928,97 @@ impl WatchedContract {
                 };
 
                 if is_internal {
-                    bail!(
-                        "contract '{}': webhook_url '{}' resolves to localhost or private IP range (SSRF prevention). Set allow_internal_webhook_urls = true to allow.",
-                        self.label,
-                        self.webhook_url
-                    );
+                    bail!(contract_validation_message(
+                        &self.label,
+                        "webhook_url",
+                        format!(
+                            "'{}' resolves to localhost or private IP range (SSRF prevention). Set allow_internal_webhook_urls = true to allow.",
+                            self.webhook_url
+                        )
+                    ));
                 }
             }
         }
 
         if self.max_alerts_per_cycle == Some(0) {
-            bail!(
-                "contract '{}': max_alerts_per_cycle must be >= 1 when set",
-                self.label
-            );
+            bail!(contract_validation_message(
+                &self.label,
+                "max_alerts_per_cycle",
+                "must be >= 1 when set"
+            ));
         }
 
         if self.alert_cooldown_secs == Some(0) {
-            bail!(
-                "contract '{}': alert_cooldown_secs must be >= 1 when set",
-                self.label
-            );
+            bail!(contract_validation_message(
+                &self.label,
+                "alert_cooldown_secs",
+                "must be >= 1 when set"
+            ));
         }
 
         if self.webhook_timeout_seconds == Some(0) {
-            bail!(
-                "contract '{}': webhook_timeout_seconds must be >= 1 when set",
-                self.label
-            );
+            bail!(contract_validation_message(
+                &self.label,
+                "webhook_timeout_seconds",
+                "must be >= 1 when set"
+            ));
         }
 
         if self.max_alerts_per_minute == Some(0) {
-            bail!(
-                "contract '{}': max_alerts_per_minute must be >= 1 when set",
-                self.label
-            );
+            bail!(contract_validation_message(
+                &self.label,
+                "max_alerts_per_minute",
+                "must be >= 1 when set"
+            ));
         }
 
         if let Some(alias) = &self.cursor_alias {
             if alias.trim().is_empty() {
-                bail!(
-                    "contract '{}': cursor_alias must not be empty when set",
-                    self.label
-                );
+                bail!(contract_validation_message(
+                    &self.label,
+                    "cursor_alias",
+                    "must not be empty when set"
+                ));
             }
             if alias == &self.label {
-                bail!(
-                    "contract '{}': cursor_alias must differ from the contract label",
-                    self.label
-                );
+                bail!(contract_validation_message(
+                    &self.label,
+                    "cursor_alias",
+                    "must differ from the contract label"
+                ));
             }
         }
 
         if let Some(horizon_url) = &self.horizon_url {
             let parsed_horizon = Url::parse(horizon_url).map_err(|e| {
-                anyhow!(
-                    "contract '{}': horizon_url '{}' is not a valid URL: {}",
-                    self.label,
-                    horizon_url,
-                    e
+                contract_validation_error(
+                    &self.label,
+                    "horizon_url",
+                    format!("'{}' is not a valid URL: {}", horizon_url, e),
                 )
             })?;
             if parsed_horizon.scheme() != "http" && parsed_horizon.scheme() != "https" {
-                bail!(
-                    "contract '{}': horizon_url '{}' must use http or https scheme",
-                    self.label,
-                    horizon_url
-                );
+                bail!(contract_validation_message(
+                    &self.label,
+                    "horizon_url",
+                    format!("'{}' must use http or https scheme", horizon_url)
+                ));
             }
             if parsed_horizon.host().is_none() {
-                bail!(
-                    "contract '{}': horizon_url '{}' has no host",
-                    self.label,
-                    horizon_url
-                );
+                bail!(contract_validation_message(
+                    &self.label,
+                    "horizon_url",
+                    format!("'{}' has no host", horizon_url)
+                ));
             }
         }
 
         if self.rules.is_empty() {
-            bail!("contract '{}': at least one rule is required", self.label);
+            bail!(contract_validation_message(
+                &self.label,
+                "rules",
+                "at least one rule is required"
+            ));
         }
 
         let label = self.label.clone();
