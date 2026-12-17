@@ -5,6 +5,13 @@ license = "Apache-2.0"
 edition = "2021"
 publish   = false
 
+[features]
+default = []
+# Schema generation must be feature-independent: `AppConfig::json_schema()`
+# must compile and emit byte-identical output with and without optional
+# features enabled. Keep schema-related dependencies unconditional.
+schema = []
+
 [dependencies]
 reqwest = { workspace = true, features = ["native-tls"] }
 serde   = { workspace = true }

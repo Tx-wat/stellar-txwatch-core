@@ -90,6 +90,27 @@ fn schema_output_is_deterministic() {
 }
 
 #[test]
+fn schema_output_matches_config_crate_across_feature_extremes() {
+    // The CLI binary is built with whatever feature set the current build uses.
+    // The schema it prints must be byte-identical to the schema produced by the
+    // config crate in this same build, so that full-feature CI artifacts and
+    // minimal release binaries never diverge.
+    let cli_stdout = assert_schema_output(txwatch_bin().arg("schema"));
+    let config_schema = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&AppConfig::json_schema())
+            .expect("config schema should serialize to JSON")
+    );
+    assert_eq!(
+        cli_stdout,
+        config_schema.as_bytes(),
+        "schema output diverged between the CLI and the config crate; \
+         gate schema generation identically across feature configurations \
+         (e.g. avoid #[cfg(feature = ...)] around schemars derives or fields)"
+    );
+}
+
+#[test]
 fn schema_command_is_documented_in_help() {
     let output = txwatch_bin()
         .arg("--help")

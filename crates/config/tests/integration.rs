@@ -237,3 +237,111 @@ fn watcher_debounces_rapid_writes() {
         "expected rapid writes to be debounced into a single reload event, got an extra event"
     );
 }
+
+#[test]
+fn rule_template_reference_matches_inline_duplication() {
+    let inline_toml = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+threshold_xlm = 100
+rules = [
+  { name = "admin-watch", rule_type = "admin_call", enabled = true },
+  { name = "large-transfer", rule_type = "large_transfer", threshold_xlm = 500.0, enabled = true },
+]
+"#;
+    let template_toml = r#"
+poll_interval_seconds = 10
+
+[rule_templates]
+admin-watch = { name = "admin-watch", rule_type = "admin_call", enabled = true }
+large-transfer = { name = "large-transfer", rule_type = "large_transfer", threshold_xlm = 500.0, enabled = true }
+
+[[contracts]]
+id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+threshold_xlm = 100
+rules = ["admin-watch", "large-transfer"]
+"#;
+
+    let inline_cfg = AppConfig::from_str(inline_toml).expect("inline config should parse");
+    let template_cfg = AppConfig::from_str(template_toml).expect("template config should parse");
+
+    assert_eq!(
+        template_cfg.contracts[0].rules, inline_cfg.contracts[0].rules,
+        "template reference should expand to identical validated rules as inline duplication"
+    );
+}
+
+#[test]
+fn rule_template_mixed_inline_and_reference() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[rule_templates]
+admin-watch = { name = "admin-watch", rule_type = "admin_call", enabled = true }
+
+[[contracts]]
+id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+threshold_xlm = 100
+rules = [
+  "admin-watch",
+  { name = "large-transfer", rule_type = "large_transfer", threshold_xlm = 500.0, enabled = true },
+]
+"#;
+    let cfg = AppConfig::from_str(toml).expect("mixed inline/template config should parse");
+    assert_eq!(
+        cfg.contracts[0].rules.len(),
+        2,
+        "mixed inline and template rules should both be present"
+    );
+    assert_eq!(cfg.contracts[0].rules[0].name, "admin-watch");
+    assert_eq!(cfg.contracts[0].rules[1].name, "large-transfer");
+}
+
+#[test]
+fn unknown_rule_template_reference_errors_naming_contract() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+threshold_xlm = 100
+rules = ["does-not-exist"]
+"#;
+    let err = AppConfig::from_str(toml).expect_err("unknown template reference should fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"),
+        "error should name the offending contract, got: {}",
+        msg
+    );
+    assert!(
+        msg.contains("does-not-exist"),
+        "error should name the unknown template, got: {}",
+        msg
+    );
+}
+
+#[test]
+fn duplicate_rule_template_names_rejected() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[rule_templates]
+admin-watch = { name = "admin-watch", rule_type = "admin_call", enabled = true }
+admin-watch = { name = "admin-watch", rule_type = "admin_call", enabled = false }
+
+[[contracts]]
+id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+threshold_xlm = 100
+rules = ["admin-watch"]
+"#;
+    let err = AppConfig::from_str(toml).expect_err("duplicate template names should fail");
+    let msg = err.to_string();
+    assert!(
+        msg.to_lowercase().contains("duplicate") || msg.contains("admin-watch"),
+        "error should be labelled for duplicate template names, got: {}",
+        msg
+    );
+}
