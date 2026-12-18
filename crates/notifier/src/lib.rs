@@ -46,6 +46,88 @@ fn observe_webhook_latency(elapsed: Duration) {
     webhook_latency_histogram().observe(elapsed.as_secs_f64() * 1_000.0);
 }
 
+// ── Delivery-outcome counters (Issue #747) ───────────────────────────────────
+
+/// Reason buckets exposed as the `reason` label of
+/// `txwatch_webhook_failures_total`. The set is fixed, so label cardinality is
+/// bounded at six series.
+#[cfg(feature = "metrics")]
+const WEBHOOK_FAILURE_REASONS: [&str; 6] =
+    ["connect", "timeout", "http_5xx", "http_4xx", "redirect", "unknown"];
+
+#[cfg(feature = "metrics")]
+fn webhook_retry_attempts_total() -> &'static prometheus::IntCounter {
+    use std::sync::OnceLock;
+
+    static COUNTER: OnceLock<prometheus::IntCounter> = OnceLock::new();
+    COUNTER.get_or_init(|| {
+        prometheus::register_int_counter!(
+            "txwatch_webhook_retry_attempts_total",
+            "Webhook delivery attempts that failed (each failed attempt is counted once; see issue #747)"
+        )
+        .expect("register txwatch_webhook_retry_attempts_total")
+    })
+}
+
+#[cfg(feature = "metrics")]
+fn webhook_failures_total() -> &'static prometheus::IntCounterVec {
+    use std::sync::OnceLock;
+
+    static COUNTER: OnceLock<prometheus::IntCounterVec> = OnceLock::new();
+    COUNTER.get_or_init(|| {
+        prometheus::register_int_counter_vec!(
+            "txwatch_webhook_failures_total",
+            "Permanent webhook delivery failures (after all retries) by reason bucket: connect, timeout, http_5xx, http_4xx, redirect, unknown (see issue #747)",
+            &["reason"]
+        )
+        .expect("register txwatch_webhook_failures_total")
+    })
+}
+
+/// Count one failed webhook attempt that is about to be retried or abandoned
+/// (Issue #747).
+#[cfg(feature = "metrics")]
+fn inc_webhook_retry_attempt() {
+    webhook_retry_attempts_total().inc();
+}
+
+/// Count one permanent webhook delivery failure, bucketed by `reason`
+/// (Issue #747). Unknown reasons fall back to the `unknown` bucket.
+#[cfg(feature = "metrics")]
+fn inc_webhook_failure(reason: &str) {
+    let bucket = WEBHOOK_FAILURE_REASONS
+        .iter()
+        .find(|candidate| *candidate == reason)
+        .copied()
+        .unwrap_or("unknown");
+    webhook_failures_total().with_label_values(&[bucket]).inc();
+}
+
+/// Bucket a transport-level request error into a failure-reason label.
+/// Timeouts are reported as `timeout`; every other transport error (DNS,
+/// connect refused, TLS) is reported as `connect`.
+fn transport_failure_reason(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "timeout"
+    } else {
+        "connect"
+    }
+}
+
+/// Bucket a non-success HTTP status into a failure-reason label. Redirects get
+/// their own bucket because they are never followed (Issue #455).
+fn status_failure_reason(status: u16) -> &'static str {
+    if status >= 500 {
+        "http_5xx"
+    } else if status >= 400 {
+        "http_4xx"
+    } else if status >= 300 {
+        "redirect"
+    } else {
+        "unknown"
+    }
+}
+
 /// Batched webhook body sent when `batch_alerts_per_tx` is enabled (Issue #557).
 ///
 /// When several rules fire on the same transaction, a single POST is sent whose
@@ -58,15 +140,36 @@ pub struct BatchedAlertPayload {
     pub rule_count: usize,
     /// The individual per-rule payloads.
     pub rules_triggered: Vec<AlertPayload>,
+    /// Counts of alerts suppressed since the last delivered payload, merged
+    /// from the per-rule payloads. Omitted when no rule carried an annotation
+    /// (Issue #745).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suppressed_since_last: Option<BTreeMap<String, u64>>,
 }
 
 impl BatchedAlertPayload {
     /// Build a batch from payloads that all share the same transaction hash.
     fn from_payloads(transaction_hash: String, rules_triggered: Vec<AlertPayload>) -> Self {
+        let mut suppressed_since_last = BTreeMap::new();
+        for payload in &rules_triggered {
+            if let Some(counts) = &payload.suppressed_since_last {
+                for (rule_type, count) in counts {
+                    *suppressed_since_last
+                        .entry(rule_type.clone())
+                        .or_insert(0) += *count;
+                }
+            }
+        }
+        let suppressed_since_last = if suppressed_since_last.is_empty() {
+            None
+        } else {
+            Some(suppressed_since_last)
+        };
         Self {
             transaction_hash,
             rule_count: rules_triggered.len(),
             rules_triggered,
+            suppressed_since_last,
         }
     }
 }
@@ -430,6 +533,9 @@ async fn send_webhook_with_backoff_opts(
         json_body.clone().into_bytes()
     };
     let mut last_err: Option<anyhow::Error> = None;
+    // #747: reason bucket of the most recent failed attempt, used to label the
+    // permanent-failure counter when the retries are exhausted.
+    let mut last_reason: Option<&'static str> = None;
 
     for attempt in 1..=MAX_RETRIES {
         let ts = SystemTime::now()
@@ -455,8 +561,10 @@ async fn send_webhook_with_backoff_opts(
         }
 
         if let Some(s) = secret {
-            let sig = sign_payload(s, json_body.as_bytes());
-            req = req.header("X-TxWatch-Signature", format!("sha256={}", sig));
+            // `sign_payload` already returns the `sha256=<hex>` form documented
+            // for receivers; the signature always covers the uncompressed JSON
+            // body (Issues #540, #728).
+            req = req.header("X-TxWatch-Signature", sign_payload(s, json_body.as_bytes()));
         }
 
         let request_started = Instant::now();
@@ -493,6 +601,7 @@ async fn send_webhook_with_backoff_opts(
                 span.record("status", status.as_u16());
                 if status.is_redirection() {
                     // Issue #455: never follow redirects — treat as a failure.
+                    last_reason = Some("redirect");
                     warn!(
                         timestamp = %ts,
                         attempt   = attempt,
@@ -502,6 +611,7 @@ async fn send_webhook_with_backoff_opts(
                     );
                     last_err = Some(anyhow!("HTTP {} (redirect not followed)", status));
                 } else {
+                    last_reason = Some(status_failure_reason(status.as_u16()));
                     warn!(
                         timestamp = %ts,
                         attempt   = attempt,
@@ -513,6 +623,7 @@ async fn send_webhook_with_backoff_opts(
                 }
             }
             Err(e) => {
+                last_reason = Some(transport_failure_reason(&e));
                 warn!(
                     timestamp = %ts,
                     attempt   = attempt,
@@ -523,6 +634,11 @@ async fn send_webhook_with_backoff_opts(
                 last_err = Some(e.into());
             }
         }
+
+        // Issue #747: every failed attempt is observable as a retry attempt,
+        // independently of whether a later attempt eventually succeeds.
+        #[cfg(feature = "metrics")]
+        inc_webhook_retry_attempt();
 
         if attempt < MAX_RETRIES {
             // #260: check for shutdown during backoff. If shutdown fires, abort
@@ -549,6 +665,10 @@ async fn send_webhook_with_backoff_opts(
     }
 
     let err = last_err.unwrap_or_else(|| anyhow!("webhook failed after {} retries", MAX_RETRIES));
+    // Issue #747: permanent failures are counted once, labelled with the reason
+    // bucket of the final failed attempt.
+    #[cfg(feature = "metrics")]
+    inc_webhook_failure(last_reason.unwrap_or("unknown"));
     error!(
         url  = %url,
         rule = %payload.rule_triggered,
@@ -610,6 +730,7 @@ async fn send_batched_webhook_with_backoff(
 
     let body = serde_json::to_string(batch)?;
     let mut last_err: Option<anyhow::Error> = None;
+    let mut last_reason: Option<&'static str> = None;
 
     for attempt in 1..=MAX_RETRIES {
         let ts = SystemTime::now()
@@ -628,11 +749,7 @@ async fn send_batched_webhook_with_backoff(
             .body(body.clone());
 
         if let Some(s) = secret {
-            let mut mac = Hmac::<Sha256>::new_from_slice(s.as_bytes())
-                .expect("HMAC accepts any key length");
-            mac.update(body.as_bytes());
-            let sig = hex::encode(mac.finalize().into_bytes());
-            req = req.header("X-TxWatch-Signature", format!("sha256={}", sig));
+            req = req.header("X-TxWatch-Signature", sign_payload(s, body.as_bytes()));
         }
 
         let request_started = Instant::now();
@@ -665,6 +782,7 @@ async fn send_batched_webhook_with_backoff(
             Ok(resp) => {
                 let status = resp.status();
                 span.record("status", status.as_u16());
+                last_reason = Some(status_failure_reason(status.as_u16()));
                 warn!(
                     timestamp = %ts,
                     attempt   = attempt,
@@ -675,6 +793,7 @@ async fn send_batched_webhook_with_backoff(
                 last_err = Some(anyhow!("HTTP {}", status));
             }
             Err(e) => {
+                last_reason = Some(transport_failure_reason(&e));
                 warn!(
                     timestamp = %ts,
                     attempt   = attempt,
@@ -685,6 +804,10 @@ async fn send_batched_webhook_with_backoff(
                 last_err = Some(e.into());
             }
         }
+
+        // Issue #747: count every failed batched attempt as a retry attempt.
+        #[cfg(feature = "metrics")]
+        inc_webhook_retry_attempt();
 
         if attempt < MAX_RETRIES {
             let backoff_duration = if backoff_base.is_zero() {
@@ -708,6 +831,9 @@ async fn send_batched_webhook_with_backoff(
     }
 
     let err = last_err.unwrap_or_else(|| anyhow!("webhook failed after {} retries", MAX_RETRIES));
+    // Issue #747: permanent batched failures share the labelled failure counter.
+    #[cfg(feature = "metrics")]
+    inc_webhook_failure(last_reason.unwrap_or("unknown"));
     error!(
         url = %url,
         tx  = %batch.transaction_hash,
@@ -781,6 +907,7 @@ pub fn test_payload_with_network(
         ledger_sequence:     None,
         source_account:      None,
         tags:                None,
+        suppressed_since_last: None,
     }
     .with_label(format!("{} (test-webhook to {})", label, webhook_url))
 }
@@ -1105,7 +1232,8 @@ mod tests {
         AlertPayload {
             label:               "Test Contract".into(),
             contract_id:         contract_id.into(),
-            contract_type:       ContractType::from_contract_id(contract_id),
+            contract_type:       ContractType::from_contract_id(contract_id)
+                .unwrap_or(ContractType::Soroban),
             network:             Network::Testnet,
             rule_type:           "AnyTransaction".into(),
             rule_triggered:      "AnyTransaction".into(),
@@ -1124,6 +1252,8 @@ mod tests {
             explorer_link:       "https://stellar.expert/explorer/testnet/tx/abc123".into(),
             ledger_sequence:     None,
             source_account:      None,
+            tags:                None,
+            suppressed_since_last: None,
         }
     }
 
@@ -1733,5 +1863,131 @@ mod tests {
             body.as_bytes(),
             sig.to_str().unwrap()
         ));
+    }
+
+    /// Reads a counter's current value from the default Prometheus registry.
+    #[cfg(feature = "metrics")]
+    fn counter_value(name: &str) -> f64 {
+        prometheus::gather()
+            .iter()
+            .find(|family| family.get_name() == name)
+            .and_then(|family| family.get_metric().first().map(|m| m.get_counter().get_value()))
+            .unwrap_or(0.0)
+    }
+
+    /// Issue #747: both new series register, and the failure counter carries the
+    /// documented `reason` label with bounded values.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn webhook_retry_and_failure_counters_register() {
+        inc_webhook_retry_attempt();
+        inc_webhook_failure("http_5xx");
+        inc_webhook_failure("not-a-bucket");
+
+        let families = prometheus::gather();
+        let retry = families
+            .iter()
+            .find(|family| family.get_name() == "txwatch_webhook_retry_attempts_total")
+            .expect("txwatch_webhook_retry_attempts_total should be registered");
+        assert!(retry.get_metric()[0].get_counter().get_value() >= 1.0);
+
+        let failures = families
+            .iter()
+            .find(|family| family.get_name() == "txwatch_webhook_failures_total")
+            .expect("txwatch_webhook_failures_total should be registered");
+        let labelled: Vec<&str> = failures
+            .get_metric()
+            .iter()
+            .filter(|metric| {
+                metric.get_label().iter().any(|label| label.get_name() == "reason")
+            })
+            .filter_map(|metric| {
+                metric
+                    .get_label()
+                    .iter()
+                    .find(|label| label.get_name() == "reason")
+                    .map(|label| label.get_value())
+            })
+            .collect();
+        assert!(labelled.contains(&"http_5xx"));
+        assert!(
+            labelled.contains(&"unknown"),
+            "unbucketed reasons must fall back to the `unknown` bucket"
+        );
+    }
+
+    /// Issue #747: a transient 500 followed by a 200 increments the retry
+    /// counter exactly once and the permanent-failure counter zero times.
+    #[cfg(feature = "metrics")]
+    #[tokio::test]
+    async fn transient_failure_then_success_counts_retry_but_not_failure() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let retries_before = counter_value("txwatch_webhook_retry_attempts_total");
+        let client = build_client().unwrap();
+        let url    = format!("{}/hook", server.uri());
+        let delivery = send_webhook_with_backoff_test(
+            &client, &url, &sample_payload(), None, Duration::ZERO,
+        )
+        .await
+        .expect("second attempt should succeed");
+        assert_eq!(delivery.attempts, 2);
+        assert_eq!(
+            counter_value("txwatch_webhook_retry_attempts_total"),
+            retries_before + 1.0
+        );
+
+        let failures = prometheus::gather()
+            .into_iter()
+            .find(|family| family.get_name() == "txwatch_webhook_failures_total");
+        assert!(
+            failures.is_none()
+                || failures
+                    .unwrap()
+                    .get_metric()
+                    .iter()
+                    .all(|metric| metric.get_counter().get_value() == 0.0),
+            "no permanent failure should be counted for a transient error"
+        );
+    }
+
+    /// Issue #747: HTTP status classes map to the documented reason buckets.
+    #[test]
+    fn status_failure_reason_buckets_status_classes() {
+        assert_eq!(status_failure_reason(500), "http_5xx");
+        assert_eq!(status_failure_reason(503), "http_5xx");
+        assert_eq!(status_failure_reason(404), "http_4xx");
+        assert_eq!(status_failure_reason(429), "http_4xx");
+        assert_eq!(status_failure_reason(301), "redirect");
+        assert_eq!(status_failure_reason(200), "unknown");
+    }
+
+    /// Issue #745: batch envelopes carry the suppression annotation only when a
+    /// grouped payload has one, so both golden shapes stay stable.
+    #[test]
+    fn batched_payload_carries_suppressed_annotation_only_when_present() {
+        let mut annotated = payload_with_rule("tx1", "RuleA");
+        let mut counts = BTreeMap::new();
+        counts.insert("RuleA".to_string(), 2);
+        annotated.suppressed_since_last = Some(counts);
+
+        let annotated_batch = group_by_transaction(&[annotated]);
+        let json = serde_json::to_value(&annotated_batch[0]).unwrap();
+        assert_eq!(json["suppressed_since_last"]["RuleA"], 2);
+
+        let plain_batch = group_by_transaction(&[payload_with_rule("tx2", "RuleB")]);
+        let plain = serde_json::to_value(&plain_batch[0]).unwrap();
+        assert!(plain.get("suppressed_since_last").is_none());
     }
 }

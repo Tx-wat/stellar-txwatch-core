@@ -1,6 +1,7 @@
 poll_interval_seconds = 10
 # webhook_timeout_seconds = 15   # optional: per-request webhook delivery timeout in seconds (default: 15)
 # batch_alerts_per_tx = true     # optional: group alerts by transaction hash and send a single webhook POST (default: false)
+# include_suppressed_annotations = true   # optional: annotate the first payload delivered after suppressed alerts with per-rule-type counts (default: true)
 
 [[contracts]]
 label       = "My Escrow Contract"

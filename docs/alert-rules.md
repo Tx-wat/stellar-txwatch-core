@@ -281,6 +281,7 @@ All matching rules fire; there is no short-circuit.
 | `ledger_sequence`     | u32/null    | no             | Ledger sequence the transaction was included in |
 | `source_account`      | string/null | no             | The `G...` account that signed/submitted the transaction |
 | `tags`                | object/null | no             | Per-contract tags from config (string→string map) for routing/filtering; omitted entirely when unset |
+| `suppressed_since_last` | object/null | no | Counts of alerts suppressed (per-cycle cap or rule cooldown) per rule type since the previous delivered payload for the contract; attached only to the first payload delivered after a suppression gap and omitted at all other times |
 | `fee_charged_stroops` | u64/null    | no             | Fee charged for the transaction in stroops |
 | `timestamp`           | i64         | yes            | Unix timestamp (seconds) of transaction  |
 | `timestamp_iso`       | string      | yes            | ISO 8601 timestamp of the transaction    |
@@ -339,6 +340,14 @@ event: alert
 data: {"label":"my-contract","contract_id":"C...","rule_type":"LargeTransfer",...}
 ```
 
+When the stream is started with a signing secret, every `alert` envelope is wrapped as
+`{"idempotency_key":...,"data":<payload string>,"signature":"sha256=<hmac>","signed_fields":[...]}`;
+`signature` is the HMAC-SHA256 (same scheme and secret semantics as webhook signatures)
+over the serialized unsigned envelope, and `signed_fields` lists the covered keys. Without
+a signing secret the envelope carries only `idempotency_key` and `data`, and the payload
+carries a `suppressed_since_last` object on the first delivery after suppressed alerts
+(see [Webhook payload fields](#webhook-payload-fields)).
+
 ### `delivery:success` / `delivery:failed`
 
 Emitted after the webhook delivery for an alert completes. Both events carry a
@@ -352,6 +361,7 @@ and `rule_type` so consumers can correlate the delivery with the originating `al
 | `rule_type`       | string | Stable rule variant that produced the alert (see above)        |
 | `attempts`        | u32    | Number of delivery attempts made (including retries)           |
 | `error`           | string/null | Failure reason; `null` on success                         |
+| `suppressed_since_last` | object/null | Counts of alerts suppressed per rule type since the previous delivered payload; present only on the first delivery event after a suppression gap |
 
 ```
 event: delivery:success

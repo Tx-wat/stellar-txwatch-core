@@ -1,19 +1,24 @@
 //! Prometheus metrics for TxWatch (enabled with the `metrics` feature flag).
 //!
-//! Exposes eight counters:
+//! Exposes counters:
 //! - `txwatch_transactions_total`       — total transactions processed
 //! - `txwatch_transactions_per_contract` — transactions processed, labelled by `contract`
 //! - `txwatch_alerts_total`             — total alert payloads sent (rules matched)
 //! - `txwatch_alerts_suppressed_total`  — total alerts suppressed by the per-cycle cap (labelled by `contract`)
-//! - `txwatch_webhook_failures_total`   — total permanent webhook delivery failures
+//! - `txwatch_webhook_failures_total`   — permanent webhook delivery failures, labelled by `reason`
+//!   (registered by `txwatch-notifier`, whose delivery loop classifies the failure)
+//! - `txwatch_webhook_retry_attempts_total` — failed webhook delivery attempts, including those later retried
+//!   successfully (registered by `txwatch-notifier`)
 //! - `txwatch_enrichment_errors_total`  — transactions skipped because enrichment failed
+//! - `txwatch_enrichment_fallback_total` — transactions enriched through the separate `/operations`
+//!   fetch fallback, labelled by `reason` (`no_inline_ops`, `empty_ops`)
 //! - `txwatch_poll_cycles_total`        — total poll cycles per contract (labelled by `contract`)
 //! - `txwatch_config_reload_errors_total` — config hot-reloads rejected (parse or validation failure)
 //! - `txwatch_cursor_save_failures_total` — total failed cursor-file persistence attempts
 //! - `txwatch_circuit_breaker_open_total` — total times a contract entered circuit-breaker state
 //! - `txwatch_horizon_errors_total`     — total Horizon HTTP errors (labelled by `status_code`)
 //!
-//! And one histogram:
+//! And histograms:
 //! - `txwatch_horizon_latency_seconds`  — Horizon API request duration, labelled by `endpoint`
 //! - `txwatch_webhook_latency_ms`       — webhook HTTP attempt latency in milliseconds
 //!
@@ -76,14 +81,15 @@ fn enrichment_errors_total() -> &'static IntCounter {
     })
 }
 
-fn webhook_failures_total() -> &'static IntCounter {
-    static C: OnceLock<IntCounter> = OnceLock::new();
+fn enrichment_fallback_total() -> &'static IntCounterVec {
+    static C: OnceLock<IntCounterVec> = OnceLock::new();
     C.get_or_init(|| {
-        register_int_counter!(
-            "txwatch_webhook_failures_total",
-            "Total permanent webhook delivery failures (after all retries)"
+        register_int_counter_vec!(
+            "txwatch_enrichment_fallback_total",
+            "Transactions enriched through the separate /operations fetch fallback instead of inline join=operations operations, by reason: no_inline_ops (Horizon returned no inline operations) or empty_ops (inline operations array was empty) (see issue #750)",
+            &["reason"]
         )
-        .expect("register txwatch_webhook_failures_total")
+        .expect("register txwatch_enrichment_fallback_total")
     })
 }
 
@@ -188,14 +194,22 @@ pub fn inc_alerts_suppressed(contract: &str, n: u64) {
         .inc_by(n);
 }
 
-/// Increment the `txwatch_webhook_failures_total` counter by 1.
-pub fn inc_webhook_failures() {
-    webhook_failures_total().inc();
-}
-
 /// Increment the `txwatch_enrichment_errors_total` counter by 1.
 pub fn inc_enrichment_errors() {
     enrichment_errors_total().inc();
+}
+
+/// Increment the `txwatch_enrichment_fallback_total` counter for `reason` by 1.
+///
+/// Call this at the enrichment fallback decision site, with `reason` being
+/// either `no_inline_ops` (Horizon returned no inline operations for the
+/// transaction) or `empty_ops` (the inline operations array was present but
+/// empty), so the Horizon-version/behaviour signal is observable without debug
+/// logging (issue #750).
+pub fn inc_enrichment_fallback(reason: &str) {
+    enrichment_fallback_total()
+        .with_label_values(&[reason])
+        .inc();
 }
 
 /// Increment the `txwatch_config_reload_total` counter by 1.
@@ -342,5 +356,31 @@ mod tests {
             .flat_map(|m| m.get_label().iter().map(|l| l.get_name().to_string()))
             .collect();
         assert!(labels.iter().any(|l| l == "status_code"));
+    }
+
+    /// Issue #750: the fallback counter registers with the documented
+    /// `reason` label values.
+    #[test]
+    fn enrichment_fallback_counter_registers_with_reason_label() {
+        inc_enrichment_fallback("no_inline_ops");
+        inc_enrichment_fallback("empty_ops");
+        let families = prometheus::gather();
+        let family = families
+            .iter()
+            .find(|f| f.get_name() == "txwatch_enrichment_fallback_total")
+            .expect("txwatch_enrichment_fallback_total should be registered");
+        let reasons: Vec<String> = family
+            .get_metric()
+            .iter()
+            .filter(|m| m.get_label().iter().any(|l| l.get_name() == "reason"))
+            .filter_map(|m| {
+                m.get_label()
+                    .iter()
+                    .find(|l| l.get_name() == "reason")
+                    .map(|l| l.get_value().to_string())
+            })
+            .collect();
+        assert!(reasons.iter().any(|r| r == "no_inline_ops"));
+        assert!(reasons.iter().any(|r| r == "empty_ops"));
     }
 }

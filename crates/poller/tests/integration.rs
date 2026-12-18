@@ -62,6 +62,7 @@ async fn run_polls_once_and_fires_webhook() {
     contract.test_horizon_base_url = Some(horizon.uri());
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![contract],
         cursor_file: None,
@@ -126,6 +127,7 @@ async fn poll_includes_fee_charged_and_fires_high_fee_rule() {
     contract.test_horizon_base_url = Some(horizon.uri());
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![contract],
         cursor_file: None,
@@ -163,6 +165,7 @@ async fn cursor_file_is_loaded_and_used_for_initial_cursor() {
     write!(f, "{}", mapping).unwrap();
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![contract],
         cursor_file: Some(tmp.to_string_lossy().to_string()),
@@ -594,6 +597,7 @@ async fn run_polls_once_and_skips_webhook_in_dry_run() {
     contract.test_horizon_base_url = Some(horizon.uri());
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         http_pool_max_idle_per_host: None,
         http_tcp_keepalive_secs: None,
@@ -656,6 +660,7 @@ async fn large_transfer_poll_fires_webhook_and_advances_cursor() {
     contract.test_horizon_base_url = Some(horizon.uri());
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         cursor_file: None,
         contracts: vec![contract],
@@ -729,6 +734,7 @@ async fn horizon_link_uses_canonical_url_not_mock_server() {
     let canonical_base = txwatch_config::Network::Testnet.horizon_base_url();
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![contract],
         cursor_file: None,
@@ -817,6 +823,7 @@ async fn contracts_polled_concurrently() {
     };
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![
             make_contract("A", &horizon1.uri()),
@@ -895,6 +902,7 @@ async fn cursor_file_is_written_after_poll_cycle() {
     let cursor_path_str = cursor_path.to_string_lossy().to_string();
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![contract],
         cursor_file: Some(cursor_path_str.clone()),
@@ -979,6 +987,7 @@ async fn cursor_is_read_back_by_contract_id_not_label() {
     let _ = std::fs::remove_file(&cursor_path);
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![contract],
         cursor_file: Some(cursor_path_str.clone()),
@@ -1054,6 +1063,7 @@ async fn circuit_breaker_skips_contract_after_consecutive_failures() {
     contract.test_horizon_base_url = Some(horizon.uri());
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![contract],
         cursor_file: None,
@@ -1118,6 +1128,7 @@ async fn per_contract_horizon_url_override_is_used() {
     contract.horizon_base_url_override = Some(horizon.uri());
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![contract],
         cursor_file: None,
@@ -1176,6 +1187,7 @@ async fn circuit_breaker_recovers_after_successful_response() {
     contract.test_horizon_base_url = Some(horizon.uri());
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![contract],
         cursor_file: None,
@@ -1264,6 +1276,7 @@ async fn rate_limit_suppresses_excess_alerts() {
     contract.max_alerts_per_minute = Some(2);
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![contract],
         cursor_file: None,
@@ -1320,6 +1333,7 @@ async fn cursor_alias_fallback_resumes_from_aliased_token() {
     write!(f, "{}", mapping).unwrap();
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![contract],
         cursor_file: Some(tmp.to_string_lossy().to_string()),
