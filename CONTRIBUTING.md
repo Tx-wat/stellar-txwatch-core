@@ -377,3 +377,55 @@ Copy this into your PR description and tick each item:
 - [ ] Added rule tests (matching and non-matching transactions)
 - [ ] Updated `config/example.toml` if the rule is worth demonstrating
 - [ ] `cargo test --workspace` and `cargo clippy -- -D warnings` pass
+
+---
+
+## Poller Module Ownership
+
+The `txwatch-poller` crate is split across several files with clear ownership boundaries
+to prevent merge conflicts and duplicated implementations (Issue #717).
+
+| File | Responsibility | Review Owner |
+|------|-----------------|--------------|
+| `lib.rs` | Core polling orchestration, main `run_poll` loop, error handling | @chriz-cloud |
+| `poller.rs` | Contract polling logic, Horizon API calls, transaction emission | @chriz-cloud |
+| `cursor.rs` | Cursor persistence, `CursorMap` semantics, ledger tracking | @chriz-cloud |
+| `counters.rs` | Failure reason counters, metric recording | @chriz-cloud |
+| `metrics.rs` | Prometheus histogram/gauge registration, metric exports | @chriz-cloud |
+| `horizon.rs` | Horizon HTTP client, response parsing, error classification | @chriz-cloud |
+| `enrichment.rs` | Transaction enrichment (contract type, amounts), payload building | @chriz-cloud |
+
+### Key responsibilities
+
+- **Single source of truth:** Each type (e.g., `CursorMap`, `run_poll_contract`) is defined in exactly one file and exported from one module to prevent duplication.
+- **Dispatch orchestration:** The polling loop in `lib.rs` dispatches to `poller.rs` for contract work, which calls `cursor.rs` for state updates.
+- **Cursor state:** Only `cursor.rs` reads/writes the cursor file or manages `CursorMap` semantics. No other module creates or updates cursors.
+
+### Pre-PR self-check
+
+Before opening a pull request, assert that your changes follow the ownership map:
+
+```bash
+# Check that run_poll_contract is defined only once:
+grep -r "fn run_poll_contract" crates/poller/src/
+
+# Check that CursorMap is defined only once:
+grep -r "pub struct CursorMap\|type CursorMap" crates/poller/src/
+
+# Check that cursor file I/O is in cursor.rs:
+grep -r "fs::read\|fs::write" crates/poller/src/ | grep -v "cursor.rs"
+
+# If the last command returns matches, the ownership is violated.
+```
+
+---
+
+## Checklist: Poller module changes
+
+Before submitting a pull request that modifies `txwatch-poller`:
+
+- [ ] Only one file defines `CursorMap` (should be `cursor.rs`)
+- [ ] Only one file defines `run_poll_contract` (should be `lib.rs`)
+- [ ] Only `cursor.rs` performs cursor file I/O (`fs::read`, `fs::write`)
+- [ ] All new types and functions are assigned to the correct file per the ownership table
+- [ ] No duplicated cursor-state logic or polling orchestration code

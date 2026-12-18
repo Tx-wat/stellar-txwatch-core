@@ -13,9 +13,7 @@ use reqwest::{Certificate, Client, Identity};
 use sha2::Sha256;
 use std::fs;
 use std::io::Write;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
-#[cfg(feature = "metrics")]
-use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH, Instant};
 use tokio::sync::oneshot;
 use tracing::{debug, error, info, span, warn, Level};
 use serde::Serialize;
@@ -157,6 +155,10 @@ pub async fn read_response_body_capped(mut resp: reqwest::Response) -> String {
 
 /// Backoff base for webhook retries: attempt `n` waits `RETRY_BASE_DELAY * 2^n`.
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
+
+/// Default webhook total delivery deadline across all retries (Issue #716).
+/// Individual per-attempt timeouts must not exceed this budget.
+pub const DEFAULT_WEBHOOK_TOTAL_DEADLINE_SECS: u64 = 60;
 
 /// Structured result returned by a successful `send_webhook` call.
 #[derive(Debug, PartialEq)]
@@ -403,6 +405,8 @@ fn gzip_compress(data: &[u8]) -> Result<Vec<u8>> {
 
 /// Core delivery loop. When `compress` is `true` the serialized payload is
 /// gzip-compressed and sent with `Content-Encoding: gzip` (Issue #540).
+/// Tracks cumulative elapsed time across all retry attempts; if the total
+/// delivery deadline expires, remaining attempts are skipped (Issue #716).
 async fn send_webhook_with_backoff_opts(
     client:        &Client,
     url:           &str,
@@ -431,7 +435,25 @@ async fn send_webhook_with_backoff_opts(
     };
     let mut last_err: Option<anyhow::Error> = None;
 
+    // Track total elapsed time across all retry attempts (Issue #716).
+    let delivery_start = Instant::now();
+    let total_deadline = Duration::from_secs(DEFAULT_WEBHOOK_TOTAL_DEADLINE_SECS);
+
     for attempt in 1..=MAX_RETRIES {
+        // Skip remaining attempts if the total delivery deadline has been exceeded.
+        if delivery_start.elapsed() > total_deadline {
+            warn!(
+                url  = %url,
+                rule = %payload.rule_triggered,
+                tx   = %payload.transaction_hash,
+                elapsed_secs = delivery_start.elapsed().as_secs(),
+                deadline_secs = total_deadline.as_secs(),
+                "webhook delivery deadline exceeded, aborting remaining attempts"
+            );
+            last_err = Some(anyhow!("delivery deadline exceeded after {} attempts", attempt - 1));
+            break;
+        }
+
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_else(|_| Duration::from_secs(0))
