@@ -16,6 +16,7 @@ pub fn contract(webhook_url: &str, rules: Vec<AlertRule>) -> WatchedContract {
         network: Network::Testnet,
         rules,
         webhook_url: webhook_url.to_string(),
+        webhook_urls: vec![webhook_url.to_string()],
         webhook_secret: None,
         webhook_headers: Default::default(),
         max_alerts_per_minute: None,
@@ -29,7 +30,7 @@ pub fn contract(webhook_url: &str, rules: Vec<AlertRule>) -> WatchedContract {
         test_horizon_base_url: None,
         max_alerts_per_cycle: None,
         alert_cooldown_secs: None,
-        tags: Vec::new(),
+        tags: None,
         tls: None,
         webhook_tls_cert_pem: None,
     }
