@@ -150,6 +150,12 @@ enum Command {
         #[arg(long, env = "TXWATCH_STREAM_TOKEN")]
         stream_token: Option<String>,
 
+        /// Optional HMAC-SHA256 secret that signs every SSE event envelope
+        /// (`signature` + `signed_fields` fields) using the same scheme as
+        /// webhook signatures. Unset keeps the stream unsigned (Issue #728).
+        #[arg(long, env = "TXWATCH_STREAM_SIGNING_SECRET")]
+        stream_signing_secret: Option<String>,
+
         /// Only watch contracts whose label matches one of these (comma-separated)
         #[arg(long, value_delimiter = ',')]
         contracts: Option<Vec<String>>,
@@ -545,6 +551,7 @@ async fn main() -> Result<()> {
             poll_once,
             stream_addr,
             stream_token,
+            stream_signing_secret,
             contracts,
         } => {
             let mut cfg = AppConfig::from_file(&cli.config)
@@ -560,7 +567,16 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
 
-            run_watch(cli.config, cfg, dry_run, from_beginning, stream_addr, stream_token).await
+            run_watch(
+                cli.config,
+                cfg,
+                dry_run,
+                from_beginning,
+                stream_addr,
+                stream_token,
+                stream_signing_secret,
+            )
+            .await
         }
     }
 }
@@ -595,6 +611,7 @@ async fn run_watch(
     from_beginning: bool,
     stream_addr: Option<std::net::SocketAddr>,
     stream_token: Option<String>,
+    stream_signing_secret: Option<String>,
 ) -> Result<()> {
     // The hot-reload watcher keeps its own copy (AppConfig is not Clone).
     let shared = Arc::new(RwLock::new(AppConfig::from_file(&config_path)?));
@@ -605,7 +622,7 @@ async fn run_watch(
     // Keep the sender alive for the lifetime of the watch loop.
     let (_alert_tx, alert_rx) = tokio::sync::broadcast::channel::<String>(256);
     if let Some(addr) = stream_addr {
-        stream::run_sse_server(addr, stream_token, alert_rx).await?;
+        stream::run_sse_server(addr, stream_token, stream_signing_secret, alert_rx).await?;
     }
 
     let poller = tokio::spawn(txwatch_poller::run_with_options(
