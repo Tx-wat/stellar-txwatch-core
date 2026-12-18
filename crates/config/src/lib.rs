@@ -616,7 +616,15 @@ pub struct WatchedContract {
     pub contract_id: String,
     pub network: Network,
     pub rules: Vec<AlertRule>,
+    /// Single webhook URL (deprecated in favor of webhook_urls). Automatically normalized
+    /// into webhook_urls on load; for backward compatibility, single-URL configs continue
+    /// to work.
+    #[serde(default)]
     pub webhook_url: String,
+    /// Multiple webhook endpoints per contract with per-endpoint outcome tracking (Issue #727).
+    /// If provided, overrides webhook_url. If neither is provided, error on validation.
+    #[serde(default)]
+    pub webhook_urls: Vec<String>,
     /// Optional secret sent as X-TxWatch-Secret header on every webhook POST.
     /// Supports `${ENV_VAR}` interpolation (e.g. `webhook_secret = "${MY_SECRET}"`).
     /// Wrapped in [`SecretString`] so `{:?}` formatting never prints the value.
@@ -764,63 +772,79 @@ impl WatchedContract {
         validate_webhook_headers(&self.webhook_headers)
             .with_context(|| format!("contract '{}': invalid webhook_headers", self.label))?;
 
-        let parsed_url = Url::parse(&self.webhook_url).map_err(|e| {
-            anyhow::anyhow!(
-                "contract '{}': webhook_url '{}' is not a valid URL: {}",
-                self.label,
-                self.webhook_url,
-                e
-            )
-        })?;
-        if parsed_url.scheme() != "http" && parsed_url.scheme() != "https" {
-            bail!(
-                "contract '{}': webhook_url '{}' must use http or https scheme",
-                self.label,
-                self.webhook_url
-            );
+        // Normalize webhook_urls: if webhook_url is set and webhook_urls is empty,
+        // move webhook_url into webhook_urls for consistent handling (Issue #727).
+        if !self.webhook_url.is_empty() && self.webhook_urls.is_empty() {
+            self.webhook_urls.push(self.webhook_url.clone());
         }
-        if parsed_url.host().is_none() {
-            bail!(
-                "contract '{}': webhook_url '{}' has no host",
-                self.label,
-                self.webhook_url
-            );
+        if self.webhook_urls.is_empty() {
+            bail!("contract '{}': at least one webhook URL is required (webhook_url or webhook_urls)", self.label);
         }
 
-        let allow_internal = self.allow_internal_webhook_urls.unwrap_or(false);
-        if !allow_internal {
-            if let Some(host_str) = parsed_url.host_str() {
-                let is_internal = if host_str == "localhost"
-                    || host_str.ends_with(".localhost")
-                    || host_str.ends_with(".local")
-                {
-                    true
-                } else if let Ok(ip) = host_str.parse::<std::net::IpAddr>() {
-                    match ip {
-                        std::net::IpAddr::V4(ipv4) => {
-                            ipv4.is_loopback()
-                                || ipv4.is_private()
-                                || ipv4.is_link_local()
-                                || ipv4.is_broadcast()
-                                || ipv4.is_unspecified()
+        // Validate all webhook URLs.
+        for (idx, url_str) in self.webhook_urls.iter().enumerate() {
+            let parsed_url = Url::parse(url_str).map_err(|e| {
+                anyhow::anyhow!(
+                    "contract '{}': webhook_urls[{}] '{}' is not a valid URL: {}",
+                    self.label,
+                    idx,
+                    url_str,
+                    e
+                )
+            })?;
+            if parsed_url.scheme() != "http" && parsed_url.scheme() != "https" {
+                bail!(
+                    "contract '{}': webhook_urls[{}] '{}' must use http or https scheme",
+                    self.label,
+                    idx,
+                    url_str
+                );
+            }
+            if parsed_url.host().is_none() {
+                bail!(
+                    "contract '{}': webhook_urls[{}] '{}' has no host",
+                    self.label,
+                    idx,
+                    url_str
+                );
+            }
+
+            let allow_internal = self.allow_internal_webhook_urls.unwrap_or(false);
+            if !allow_internal {
+                if let Some(host_str) = parsed_url.host_str() {
+                    let is_internal = if host_str == "localhost"
+                        || host_str.ends_with(".localhost")
+                        || host_str.ends_with(".local")
+                    {
+                        true
+                    } else if let Ok(ip) = host_str.parse::<std::net::IpAddr>() {
+                        match ip {
+                            std::net::IpAddr::V4(ipv4) => {
+                                ipv4.is_loopback()
+                                    || ipv4.is_private()
+                                    || ipv4.is_link_local()
+                                    || ipv4.is_broadcast()
+                                    || ipv4.is_unspecified()
+                            }
+                            std::net::IpAddr::V6(ipv6) => {
+                                ipv6.is_loopback()
+                                    || ipv6.is_unspecified()
+                                    || (ipv6.segments()[0] & 0xfe00) == 0xfc00
+                                    || (ipv6.segments()[0] & 0xffc0) == 0xfe80
+                            }
                         }
-                        std::net::IpAddr::V6(ipv6) => {
-                            ipv6.is_loopback()
-                                || ipv6.is_unspecified()
-                                || (ipv6.segments()[0] & 0xfe00) == 0xfc00
-                                || (ipv6.segments()[0] & 0xffc0) == 0xfe80
-                        }
+                    } else {
+                        false
+                    };
+
+                    if is_internal {
+                        bail!(
+                            "contract '{}': webhook_urls[{}] '{}' resolves to localhost or private IP range (SSRF prevention). Set allow_internal_webhook_urls = true to allow.",
+                            self.label,
+                            idx,
+                            url_str
+                        );
                     }
-                } else {
-                    false
-                };
-
-                if is_internal {
-                    bail!(
-                        "contract '{}': webhook_url '{}' resolves to localhost or private IP range (SSRF prevention). Set allow_internal_webhook_urls = true to allow.",
-                        self.label,
-                        self.webhook_url
-                    );
                 }
             }
         }
@@ -1019,6 +1043,10 @@ pub struct AppConfig {
     /// Warn-only: a failed probe never aborts the poller. Default: false.
     #[serde(default)]
     pub horizon_startup_check: bool,
+    /// Process transactions in bounded chunks during catch-up to manage memory (Issue #725).
+    /// Default: 500 transactions per chunk. Must be >= 1.
+    #[serde(default = "default_catchup_chunk_size")]
+    pub catchup_chunk_size: Option<u32>,
 }
 
 /// Default webhook delivery timeout in seconds (Issue #462).
@@ -1034,6 +1062,11 @@ fn default_http_pool_max_idle_per_host() -> Option<usize> {
 
 fn default_http_tcp_keepalive_secs() -> Option<u64> {
     None
+}
+
+fn default_catchup_chunk_size() -> Option<u32> {
+    Some(500)
+}
 }
 
 fn deserialize_toml_with_field_context<'de, T>(raw: &'de str) -> Result<T>
@@ -1180,6 +1213,9 @@ impl AppConfig {
         }
         if self.webhook_timeout_seconds == Some(0) {
             bail!("webhook_timeout_seconds must be >= 1 when set");
+        }
+        if let Some(0) = self.catchup_chunk_size {
+            bail!("catchup_chunk_size must be >= 1 when set");
         }
         if self.contracts.is_empty() {
             bail!("at least one [[contracts]] entry is required");
