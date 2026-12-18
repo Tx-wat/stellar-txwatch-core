@@ -5,3 +5,12 @@
 crates/notifier/src/lib.rs @chriz-cloud
 crates/config/src/lib.rs @chriz-cloud
 SECURITY.md @chriz-cloud
+
+# Poller module ownership (Issue #717)
+crates/poller/src/lib.rs @chriz-cloud
+crates/poller/src/poller.rs @chriz-cloud
+crates/poller/src/cursor.rs @chriz-cloud
+crates/poller/src/counters.rs @chriz-cloud
+crates/poller/src/metrics.rs @chriz-cloud
+crates/poller/src/horizon.rs @chriz-cloud
+crates/poller/src/enrichment.rs @chriz-cloud

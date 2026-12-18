@@ -159,7 +159,7 @@ pub async fn run_sse_server(
     alert_rx: broadcast::Receiver<String>,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr).await?;
-    info!(%addr, "SSE streaming server listening on GET /stream");
+    info!(%addr, "SSE streaming server listening on GET /stream and GET /stream/info");
 
     let expected_token = expected_token.map(Arc::new);
 
@@ -209,6 +209,28 @@ pub async fn run_sse_server(
                     return;
                 }
 
+                // Handle /stream/info endpoint (Issue #718)
+                if request_line.starts_with("GET /stream/info") {
+                    let info = serde_json::json!({
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "events": [
+                            "alert",
+                            "delivery:success",
+                            "delivery:failed"
+                        ],
+                        "replay": false,
+                        "keepalive_secs": 30
+                    });
+                    let body = serde_json::to_string(&info).unwrap_or_default();
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = writer.write_all(headers.as_bytes()).await;
+                    let _ = writer.write_all(body.as_bytes()).await;
+                    return;
+                }
+
                 if !request_line.starts_with("GET /stream") {
                     let _ = writer
                         .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found")
@@ -249,7 +271,7 @@ pub async fn run_sse_server_with_delivery(
     mut event_rx: broadcast::Receiver<SseEvent>,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr).await?;
-    info!(%addr, "SSE streaming server listening on GET /stream");
+    info!(%addr, "SSE streaming server listening on GET /stream and GET /stream/info");
 
     let expected_token = expected_token.map(Arc::new);
 
@@ -296,6 +318,28 @@ pub async fn run_sse_server_with_delivery(
                     let _ = writer
                         .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nUnauthorized")
                         .await;
+                    return;
+                }
+
+                // Handle /stream/info endpoint (Issue #718)
+                if request_line.starts_with("GET /stream/info") {
+                    let info = serde_json::json!({
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "events": [
+                            "alert",
+                            "delivery:success",
+                            "delivery:failed"
+                        ],
+                        "replay": false,
+                        "keepalive_secs": 30
+                    });
+                    let body = serde_json::to_string(&info).unwrap_or_default();
+                    let headers = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = writer.write_all(headers.as_bytes()).await;
+                    let _ = writer.write_all(body.as_bytes()).await;
                     return;
                 }
 
@@ -457,5 +501,36 @@ mod tests {
         assert!(resp.contains("\"delivery_status\":\"success\""));
         assert!(resp.contains("event: delivery:failed"));
         assert!(resp.contains("\"delivery_status\":\"failed\""));
+    }
+
+    #[tokio::test]
+    async fn stream_info_endpoint_returns_metadata() {
+        let (tx, rx) = broadcast::channel(16);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        run_sse_server(addr, None, rx).await.unwrap();
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /stream/info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 1024];
+        let n = client.read(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf[..n]);
+
+        assert!(resp.contains("200 OK"));
+        assert!(resp.contains("application/json"));
+        assert!(resp.contains("\"version\""));
+        assert!(resp.contains("\"events\""));
+        assert!(resp.contains("\"alert\""));
+        assert!(resp.contains("\"delivery:success\""));
+        assert!(resp.contains("\"delivery:failed\""));
+        assert!(resp.contains("\"replay\""));
+        assert!(resp.contains("false"));
+        assert!(resp.contains("\"keepalive_secs\""));
     }
 }
