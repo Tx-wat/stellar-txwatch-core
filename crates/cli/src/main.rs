@@ -236,10 +236,29 @@ fn validate_json(cfg: &AppConfig) -> serde_json::Value {
             })
         })
         .collect();
+    
+    let env_interpolations: Vec<_> = cfg
+        .collect_env_references()
+        .iter()
+        .map(|(contract_label, field, var_name)| {
+            let status = match AppConfig::resolve_env_reference(var_name) {
+                Ok(()) => "resolved",
+                Err(_) => "unresolved",
+            };
+            serde_json::json!({
+                "contract": contract_label,
+                "field": field,
+                "variable": var_name,
+                "status": status,
+            })
+        })
+        .collect();
+    
     serde_json::json!({
         "valid": true,
         "poll_interval_seconds": cfg.poll_interval_seconds,
         "contracts": contracts,
+        "env_interpolations": env_interpolations,
     })
 }
 
@@ -363,6 +382,21 @@ impl fmt::Display for ValidateSummary<'_> {
             )?;
             writeln!(f)?;
         }
+        
+        // Print environment variable interpolations
+        let refs = cfg.collect_env_references();
+        if !refs.is_empty() {
+            writeln!(f, "  env_interpolations    :")?;
+            for (contract_label, field, var_name) in &refs {
+                let status = match AppConfig::resolve_env_reference(var_name) {
+                    Ok(()) => "✓ resolved",
+                    Err(_) => "✗ unresolved",
+                };
+                writeln!(f, "    {} [{}] {} = {}", contract_label, field, var_name, status)?;
+            }
+            writeln!(f)?;
+        }
+        
         Ok(())
     }
 }
