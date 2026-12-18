@@ -1150,8 +1150,13 @@ impl AppConfig {
                 contract.webhook_secret = Some(SecretString::from(resolved));
             }
             for (name, value) in &mut contract.webhook_headers {
-                *value = resolve_env_interpolation(value).map_err(|_| {
-                    anyhow::anyhow!("contract '{}': could not resolve webhook header '{}'", contract.label, name)
+                *value = resolve_env_interpolation(value).map_err(|e| {
+                    anyhow::anyhow!(
+                        "contract '{}': could not resolve webhook header '{}': {}",
+                        contract.label,
+                        name,
+                        e
+                    )
                 })?;
             }
             contract.webhook_url = resolve_env_interpolation(&contract.webhook_url)?;
@@ -1436,6 +1441,76 @@ mod tests {
         for bad in ["$VAR", "${VAR:-default}", "prefix-${VAR}", "${}", "${VAR}-suffix"] {
             let err = resolve_env_interpolation(bad).unwrap_err().to_string();
             assert!(err.contains("unsupported env var interpolation"), "{bad}: {err}");
+        }
+    }
+
+    #[test]
+    fn env_interpolation_missing_var_names_variable_for_all_supported_fields() {
+        for var in [
+            "TXWATCH_TEST_MISSING_URL_VAR",
+            "TXWATCH_TEST_MISSING_SECRET_VAR",
+            "TXWATCH_TEST_MISSING_HEADER_VAR",
+        ] {
+            std::env::remove_var(var);
+        }
+
+        let mut url_contract = valid_contract();
+        url_contract.webhook_url = "${TXWATCH_TEST_MISSING_URL_VAR}".into();
+        let err = config_with(vec![url_contract])
+            .resolve_env_vars()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("TXWATCH_TEST_MISSING_URL_VAR"), "got: {err}");
+
+        let mut secret_contract = valid_contract();
+        secret_contract.webhook_secret = Some("${TXWATCH_TEST_MISSING_SECRET_VAR}".into());
+        let err = config_with(vec![secret_contract])
+            .resolve_env_vars()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("TXWATCH_TEST_MISSING_SECRET_VAR"), "got: {err}");
+
+        let mut header_contract = valid_contract();
+        header_contract
+            .webhook_headers
+            .insert("X-Api-Key".into(), "${TXWATCH_TEST_MISSING_HEADER_VAR}".into());
+        let err = config_with(vec![header_contract])
+            .resolve_env_vars()
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("TXWATCH_TEST_MISSING_HEADER_VAR"), "got: {err}");
+        assert!(err.contains("X-Api-Key"), "got: {err}");
+    }
+
+    #[test]
+    fn secret_string_debug_and_display_are_redacted() {
+        let secret = SecretString::from("super-secret-value");
+        assert_eq!(format!("{secret}"), "<redacted>");
+        assert_eq!(format!("{secret:?}"), "<redacted>");
+        assert_eq!(secret.expose_secret(), "super-secret-value");
+    }
+
+    #[test]
+    fn env_interpolation_docs_cover_every_supported_field() {
+        let docs = include_str!("../../../docs/environment-variables.md");
+        for field in [
+            "contracts[].webhook_url",
+            "contracts[].webhook_secret",
+            "contracts[].webhook_headers.<name>",
+        ] {
+            assert!(docs.contains(field), "environment-variables.md must document {field}");
+        }
+        for planned in [
+            "contracts[].horizon_url",
+            "contracts[].tls.client_cert",
+            "contracts[].tls.client_key",
+            "contracts[].tls.ca_cert",
+            "contracts[].webhook_tls_cert_pem",
+        ] {
+            assert!(
+                docs.contains(planned),
+                "environment-variables.md must note the not-yet-supported field {planned}"
+            );
         }
     }
 

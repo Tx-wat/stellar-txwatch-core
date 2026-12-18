@@ -583,7 +583,10 @@ fn eval_rule(
             .unwrap_or(false),
 
         AlertRule::TimeWindow { hours_utc, weekdays, wrap_rule } => {
-            eval_time_window(hours_utc, weekdays, wrap_rule.as_deref(), tx, chrono::Utc::now())?
+            // Evaluate against the transaction timestamp, never the wall clock:
+            // replay with `--from-beginning` must make the same decisions as a
+            // live poll for the same historical transaction (Issue #706).
+            eval_time_window(hours_utc, weekdays, wrap_rule.as_deref(), tx, tx.timestamp)?
         }
 
         AlertRule::LedgerSequenceRange { from, to } => {
@@ -1559,6 +1562,25 @@ mod tests {
             monday_evening,
         ).unwrap();
         assert!(!res, "outside business hours must not fire even if LargeTransfer matches");
+    }
+
+    #[test]
+    fn time_window_rule_uses_transaction_timestamp_not_wall_clock() {
+        let rule = AlertRule::TimeWindow {
+            hours_utc: "09:00-17:00".into(),
+            weekdays: vec!["Mon".into()],
+            wrap_rule: None,
+        };
+
+        // 2024-01-15 is a Monday and 2024-01-14 is a Sunday. If rule evaluation
+        // used the wall clock, both transactions would get the same result.
+        let mut monday = make_tx(true, &[], None);
+        monday.timestamp = "2024-01-15T10:00:00Z".parse().unwrap();
+        let mut sunday = make_tx(true, &[], None);
+        sunday.timestamp = "2024-01-14T10:00:00Z".parse().unwrap();
+
+        assert_eq!(run(std::slice::from_ref(&rule), &monday).len(), 1);
+        assert!(run(&[rule], &sunday).is_empty());
     }
 
     #[test]

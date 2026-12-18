@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Batched alert envelopes now echo `contract_id`, `network`, optional `tags`, and ordered `rule_names` for receiver-side routing (#707)
+- Environment variable reference documents every interpolable field, missing-variable behaviour, and secret redaction guarantees (#708)
+- Scripted replay test covers `--from-beginning` across cooldowns, per-cycle caps, TimeWindow decisions, and cursor-file preservation (#706)
 - JSON Schema export with `txwatch schema` and a CI check for configuration schema drift (#522)
 - Four additional alert rule types: `InsufficientFunds`, `SorobanInvocation`, `SourceAccountMatch`, `TimeWindow`
 - mTLS support for webhook delivery, including pinned-certificate verification
@@ -29,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Cursor-save failures are now escalated rather than silently ignored, preventing unnoticed polling gaps
+- Observed Horizon request rates are tracked and warned on, with fan-out-adjusted startup estimates and per-interval summary counts (#705)
+- TimeWindow rules evaluate against the transaction timestamp instead of the wall clock (#706)
+- Missing environment variables for webhook headers now produce an error that names the variable (#708)
 
 ## [0.1.0] - 2025-01-01
 

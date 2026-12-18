@@ -354,13 +354,15 @@ async fn run_internal(
         warn!(
             poll_interval_seconds = cfg.poll_interval_seconds,
             contracts = cfg.contracts.len(),
+            fanout = ASSUMED_HORIZON_REQUESTS_PER_CONTRACT_CYCLE,
             estimated_requests_per_minute = requests_per_minute,
-            "polling interval is below {}s: estimated {} requests/minute ({} contract(s) x 60 / {}s). \
+            "polling interval or estimated request rate exceeds the safe zone: estimated {} requests/minute \
+             ({} contract(s) x {} assumed Horizon requests/cycle x 60 / {}s). \
              Public Horizon enforces a per-IP request quota and answers with 429 Too Many Requests \
-             when it is exceeded; consider poll_interval_seconds >= {}",
-            MIN_RECOMMENDED_POLL_INTERVAL_SECS,
+             when it is exceeded; consider poll_interval_seconds >= {} or fewer contracts",
             requests_per_minute,
             cfg.contracts.len(),
+            ASSUMED_HORIZON_REQUESTS_PER_CONTRACT_CYCLE,
             cfg.poll_interval_seconds,
             MIN_RECOMMENDED_POLL_INTERVAL_SECS,
         );
@@ -378,6 +380,7 @@ async fn run_internal(
                     let interval_txs    = c.interval_transactions.swap(0, Ordering::Relaxed);
                     let interval_alerts = c.interval_alerts.swap(0, Ordering::Relaxed);
                     let interval_suppressed = c.interval_suppressed.swap(0, Ordering::Relaxed);
+                    let interval_horizon_requests = c.take_interval_horizon_requests();
                     info!(
                         contracts             = n_contracts,
                         transactions_total    = c.transactions.load(Ordering::Relaxed),
@@ -385,6 +388,7 @@ async fn run_internal(
                         transactions_interval = interval_txs,
                         alerts_interval       = interval_alerts,
                         alerts_suppressed_interval = interval_suppressed,
+                        horizon_requests_interval = interval_horizon_requests,
                         "60-second summary"
                     );
                     // One structured line per contract, so operators can tell
@@ -500,6 +504,7 @@ async fn poll_cycle(
                 &mut local,
                 &mut local_cooldowns,
                 dry_run,
+                &counters,
             )
             .await;
             match &result {
@@ -548,6 +553,8 @@ async fn poll_cycle(
             Err(e) => error!(error = ?e, "contract polling task panicked"),
         }
     }
+
+    warn_if_observed_rate_exceeded(counters);
 }
 
 /// Spawn the periodic summary logger. It holds only a `Weak<Counters>`, so once
@@ -569,12 +576,14 @@ fn spawn_summary_logger(
                     let Some(c) = weak.upgrade() else { break };
                     let interval_txs    = c.interval_transactions.swap(0, Ordering::Relaxed);
                     let interval_alerts = c.interval_alerts.swap(0, Ordering::Relaxed);
+                    let interval_horizon_requests = c.take_interval_horizon_requests();
                     info!(
                         contracts             = n_contracts,
                         transactions_total    = c.transactions.load(Ordering::Relaxed),
                         alerts_total          = c.alerts.load(Ordering::Relaxed),
                         transactions_interval = interval_txs,
                         alerts_interval       = interval_alerts,
+                        horizon_requests_interval = interval_horizon_requests,
                         "60-second summary"
                     );
                 }
@@ -688,14 +697,27 @@ impl HorizonClient for Client {
 pub async fn run_once(cfg: AppConfig, dry_run: bool) -> Result<usize> {
     let client = build_http_client(&cfg)?;
     let mut cursors = initial_cursors(&cfg);
+    let counters = Arc::new(Counters::default());
     let mut failed = 0;
 
     for contract in cfg.contracts.iter().filter(|c| c.enabled) {
-        if let Err(e) = poll_contract(&client, &client, contract, &mut cursors, dry_run).await {
+        let mut cooldowns = AlertCooldowns::default();
+        if let Err(e) = poll_contract_with_cooldowns(
+            &client,
+            &client,
+            contract,
+            &mut cursors,
+            &mut cooldowns,
+            dry_run,
+            &counters,
+        )
+        .await
+        {
             error!(contract = %contract.label, error = %e, "contract polling task failed");
             failed += 1;
         }
     }
+    warn_if_observed_rate_exceeded(&counters);
 
     Ok(failed)
 }
@@ -782,6 +804,7 @@ async fn poll_contract(
     cursors: &mut HashMap<String, String>,
     dry_run: bool,
 ) -> Result<(u64, u64, u64)> {
+    let counters = Counters::default();
     poll_contract_with_cooldowns(
         client,
         webhook_client,
@@ -789,6 +812,7 @@ async fn poll_contract(
         cursors,
         &mut AlertCooldowns::default(),
         dry_run,
+        &counters,
     )
     .await
 }
@@ -796,7 +820,7 @@ async fn poll_contract(
 /// Returns `(transactions_processed, alerts_fired, alerts_suppressed)`.
 /// Uses inline Horizon operations when available and applies per-rule cooldowns
 /// before dispatching matching alerts.
-#[tracing::instrument(skip(client, webhook_client, contract, cursors, cooldowns), fields(
+#[tracing::instrument(skip(client, webhook_client, contract, cursors, cooldowns, counters), fields(
     contract    = %contract.label,
     contract_id = %contract.contract_id,
     network     = %contract.network.as_str(),
@@ -812,6 +836,7 @@ async fn poll_contract_with_cooldowns(
     cursors:        &mut HashMap<String, String>,
     cooldowns:      &mut AlertCooldowns,
     dry_run:        bool,
+    counters:       &Counters,
 ) -> Result<(u64, u64, u64)> {
     let protected_client;
     let webhook_client = if contract.webhook_headers.is_empty() {
@@ -851,6 +876,7 @@ async fn poll_contract_with_cooldowns(
             poll_base, contract.contract_id, page_cursor
         );
 
+        counters.record_horizon_request();
         let response = client
             .get(&url)
             .send()
@@ -937,6 +963,8 @@ fn reset_idle_counter(contract_id: &str) {
     let mut tx_count    = 0u64;
     let mut alert_count = 0u64;
     let mut suppressed  = 0u64;
+    let mut suppressed_by_cap = 0u64;
+    let mut suppressed_by_cooldown = 0u64;
 
     for record in all_records {
         let paging_token = record.tx.paging_token.clone();
@@ -953,6 +981,7 @@ fn reset_idle_counter(contract_id: &str) {
             debug!(contract = %contract.label, tx = %tx_hash, "using inline operations (join=operations)");
             extract_soroban_details(record.operations)
         } else {
+            counters.record_horizon_request();
             match fetch_soroban_details(client, poll_base, &tx_hash).await {
                 Ok(details) => details,
                 Err(e) => {
@@ -1001,6 +1030,7 @@ fn reset_idle_counter(contract_id: &str) {
         for payload in payloads {
             if contract.max_alerts_per_cycle.is_some_and(|cap| alert_count >= cap) {
                 suppressed += 1;
+                suppressed_by_cap += 1;
                 continue;
             }
             let cooldown_now = Instant::now();
@@ -1008,6 +1038,7 @@ fn reset_idle_counter(contract_id: &str) {
                 cooldowns.is_active(&payload.rule_type, cooldown_secs, cooldown_now)
             }) {
                 suppressed += 1;
+                suppressed_by_cooldown += 1;
                 debug!(
                     contract = %contract.label,
                     rule_type = %payload.rule_type,
@@ -1055,8 +1086,13 @@ fn reset_idle_counter(contract_id: &str) {
             cap = ?contract.max_alerts_per_cycle,
             cooldown_secs = ?contract.alert_cooldown_secs,
             suppressed,
-            "{} alerts suppressed by the per-cycle cap or rule cooldown",
-            suppressed
+            suppressed_by_cap,
+            suppressed_by_cooldown,
+            "{} alerts suppressed by the per-cycle cap or rule cooldown \
+             (by_cap={}, by_cooldown={})",
+            suppressed,
+            suppressed_by_cap,
+            suppressed_by_cooldown
         );
     }
 
@@ -1141,13 +1177,65 @@ async fn fetch_soroban_details<H: HorizonClient>(
 /// Polling intervals below this many seconds trigger a startup rate-limit warning.
 const MIN_RECOMMENDED_POLL_INTERVAL_SECS: u64 = 10;
 
+/// Startup estimate fan-out constants for one contract's poll cycle.
+///
+/// The estimate assumes a busy contract needs up to
+/// [`ASSUMED_TRANSACTION_PAGES_PER_CYCLE`] transactions page requests (the first
+/// page plus one continuation) and up to
+/// [`ASSUMED_ENRICHMENT_FALLBACKS_PER_CYCLE`] `/operations` fallback requests
+/// when inline operations are missing. It is only a pre-first-cycle hint;
+/// warnings after startup use the observed request count instead.
+///
+/// Formula:
+/// `n_contracts * ASSUMED_HORIZON_REQUESTS_PER_CONTRACT_CYCLE * 60 / poll_interval_seconds`
+const ASSUMED_TRANSACTION_PAGES_PER_CYCLE: u64 = 2;
+const ASSUMED_ENRICHMENT_FALLBACKS_PER_CYCLE: u64 = 2;
+const ASSUMED_HORIZON_REQUESTS_PER_CONTRACT_CYCLE: u64 =
+    ASSUMED_TRANSACTION_PAGES_PER_CYCLE + ASSUMED_ENRICHMENT_FALLBACKS_PER_CYCLE;
+
+/// Warn when the observed Horizon request count in a 60-second interval exceeds
+/// this threshold (one request per second on average).
+const OBSERVED_HORIZON_REQUESTS_PER_MINUTE_WARN: u64 = 60;
+
 /// Returns the estimated Horizon requests per minute when the configured interval is
-/// below [`MIN_RECOMMENDED_POLL_INTERVAL_SECS`] (for any number of contracts), else `None`.
+/// below [`MIN_RECOMMENDED_POLL_INTERVAL_SECS`] or the fan-out-adjusted estimate
+/// exceeds [`OBSERVED_HORIZON_REQUESTS_PER_MINUTE_WARN`], else `None`.
 fn rate_limit_warning(poll_interval_seconds: u64, n_contracts: usize) -> Option<u64> {
-    if poll_interval_seconds >= MIN_RECOMMENDED_POLL_INTERVAL_SECS || poll_interval_seconds == 0 {
+    if poll_interval_seconds == 0 {
         return None;
     }
-    Some(n_contracts as u64 * 60 / poll_interval_seconds)
+    let estimated = (n_contracts as u64)
+        .saturating_mul(ASSUMED_HORIZON_REQUESTS_PER_CONTRACT_CYCLE)
+        .saturating_mul(60)
+        / poll_interval_seconds;
+    if poll_interval_seconds < MIN_RECOMMENDED_POLL_INTERVAL_SECS
+        || estimated > OBSERVED_HORIZON_REQUESTS_PER_MINUTE_WARN
+    {
+        Some(estimated)
+    } else {
+        None
+    }
+}
+
+/// Emit one warning per 60-second interval when the observed Horizon request
+/// count crosses [`OBSERVED_HORIZON_REQUESTS_PER_MINUTE_WARN`].
+fn warn_if_observed_rate_exceeded(counters: &Counters) {
+    let observed = counters.interval_horizon_requests.load(Ordering::Relaxed);
+    if observed <= OBSERVED_HORIZON_REQUESTS_PER_MINUTE_WARN {
+        return;
+    }
+    if counters.interval_horizon_rate_warned.swap(true, Ordering::Relaxed) {
+        return;
+    }
+    warn!(
+        horizon_requests_interval = observed,
+        threshold = OBSERVED_HORIZON_REQUESTS_PER_MINUTE_WARN,
+        "observed Horizon request rate crossed threshold: {} requests in the current 60-second interval \
+         (threshold {}); pagination and /operations fallbacks can amplify load — consider raising \
+         poll_interval_seconds or reducing contracts",
+        observed,
+        OBSERVED_HORIZON_REQUESTS_PER_MINUTE_WARN,
+    );
 }
 
 // ── Startup log field helpers (for testing) ──────────────────────────────────
@@ -1954,13 +2042,18 @@ mod tests {
 
     #[test]
     fn rate_limit_warning_fires_below_threshold_for_single_contract() {
-        assert_eq!(rate_limit_warning(5, 1), Some(12));
-        assert_eq!(rate_limit_warning(5, 6), Some(72));
+        assert_eq!(rate_limit_warning(5, 1), Some(48));
+        assert_eq!(rate_limit_warning(5, 6), Some(288));
+    }
+
+    #[test]
+    fn rate_limit_warning_fires_when_fanout_estimate_exceeds_safe_rate() {
+        assert_eq!(rate_limit_warning(10, 100), Some(2400));
     }
 
     #[test]
     fn rate_limit_warning_silent_at_or_above_threshold() {
-        assert_eq!(rate_limit_warning(10, 100), None);
+        assert_eq!(rate_limit_warning(10, 1), None);
         assert_eq!(rate_limit_warning(30, 1), None);
     }
 

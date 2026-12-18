@@ -293,6 +293,41 @@ All matching rules fire; there is no short-circuit.
 > section is the single source of truth for the payload schema. The table above mirrors it; if the
 > two ever disagree, trust the README.
 
+### Batched webhook payload (`batch_alerts_per_tx = true`)
+
+When batching is enabled, alerts for the same transaction are sent in one POST.
+The batch envelope repeats immutable routing metadata at the top level so a
+receiver can route the POST without parsing every member of `rules_triggered`.
+All envelope routing fields are copied from the batch members, which always
+belong to one contract, one network, and one transaction.
+
+| Envelope field | Type | Always present | Description |
+| --- | --- | --- | --- |
+| `transaction_hash` | string | yes | Transaction hash shared by every member payload. |
+| `contract_id` | string | yes | Contract ID shared by every member payload. |
+| `network` | string | yes | `mainnet`, `testnet`, or `futurenet`, shared by every member payload. |
+| `rule_count` | number | yes | Number of member payloads in `rules_triggered`. |
+| `tags` | object | no | Per-contract tags from config. Omitted entirely when the contract has no tags. |
+| `rule_names` | [string] | no | Member `rule_triggered` values in member order (deterministic order matching `rules_triggered`). Omitted when empty. |
+| `rules_triggered` | [object] | yes | The individual per-rule payloads, each using the fields in the table above. |
+
+Example:
+
+```json
+{
+  "transaction_hash": "abc123...",
+  "contract_id": "CAAA...",
+  "network": "testnet",
+  "rule_count": 2,
+  "tags": { "team": "payments" },
+  "rule_names": ["LargeTransfer(>=10000XLM)", "HighFee(>=50000 stroops)"],
+  "rules_triggered": [
+    { "rule_type": "LargeTransfer", "rule_triggered": "LargeTransfer(>=10000XLM)", "contract_id": "CAAA...", "network": "testnet", "tags": { "team": "payments" }, "...": "..." },
+    { "rule_type": "HighFee", "rule_triggered": "HighFee(>=50000 stroops)", "contract_id": "CAAA...", "network": "testnet", "tags": { "team": "payments" }, "...": "..." }
+  ]
+}
+```
+
 ## Stable rule_type values
 
 The webhook payload includes two rule-related fields:

@@ -46,16 +46,30 @@ fn observe_webhook_latency(elapsed: Duration) {
     webhook_latency_histogram().observe(elapsed.as_secs_f64() * 1_000.0);
 }
 
-/// Batched webhook body sent when `batch_alerts_per_tx` is enabled (Issue #557).
+/// Batched webhook body sent when `batch_alerts_per_tx` is enabled (Issues #557, #707).
 ///
 /// When several rules fire on the same transaction, a single POST is sent whose
 /// body contains a `rules_triggered` array of the individual rule payloads.
+/// Routing metadata is echoed at the top level so receivers can route a batch
+/// without parsing every member: `contract_id`, `network`, optional `tags`,
+/// `rule_names` (member `rule_triggered` values in member order), and
+/// `rule_count`.
 #[derive(Debug, Clone, Serialize)]
 pub struct BatchedAlertPayload {
     /// Transaction hash shared by every payload in `rules_triggered`.
     pub transaction_hash: String,
+    /// Contract id shared by every payload in `rules_triggered`.
+    pub contract_id: String,
+    /// Network shared by every payload in `rules_triggered`.
+    pub network: Network,
     /// Number of rules that fired on this transaction.
     pub rule_count: usize,
+    /// Per-contract tags, copied from the first member. Omitted when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<HashMap<String, String>>,
+    /// Human-readable rule names in member order. Omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rule_names: Vec<String>,
     /// The individual per-rule payloads.
     pub rules_triggered: Vec<AlertPayload>,
 }
@@ -63,9 +77,20 @@ pub struct BatchedAlertPayload {
 impl BatchedAlertPayload {
     /// Build a batch from payloads that all share the same transaction hash.
     fn from_payloads(transaction_hash: String, rules_triggered: Vec<AlertPayload>) -> Self {
+        let first = rules_triggered
+            .first()
+            .expect("batches always contain at least one payload");
+        let rule_names = rules_triggered
+            .iter()
+            .map(|payload| payload.rule_triggered.clone())
+            .collect();
         Self {
             transaction_hash,
+            contract_id: first.contract_id.clone(),
+            network: first.network.clone(),
             rule_count: rules_triggered.len(),
+            tags: first.tags.clone(),
+            rule_names,
             rules_triggered,
         }
     }
@@ -1124,6 +1149,7 @@ mod tests {
             explorer_link:       "https://stellar.expert/explorer/testnet/tx/abc123".into(),
             ledger_sequence:     None,
             source_account:      None,
+            tags:                None,
         }
     }
 
@@ -1641,6 +1667,83 @@ mod tests {
         assert_eq!(batches[0].rules_triggered[1].rule_triggered, "RuleC");
         assert_eq!(batches[1].transaction_hash, "tx2");
         assert_eq!(batches[1].rule_count, 1);
+    }
+
+    #[test]
+    fn batch_envelope_echoes_routing_metadata_and_rule_names_in_member_order() {
+        let tags = HashMap::from([
+            ("team".to_string(), "payments".to_string()),
+            ("env".to_string(), "prod".to_string()),
+        ]);
+        let mut first = payload_with_rule("tx1", "RuleA");
+        first.tags = Some(tags.clone());
+        let mut second = payload_with_rule("tx1", "RuleB");
+        second.tags = Some(tags.clone());
+
+        let batches = group_by_transaction(&[first.clone(), second.clone()]);
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+
+        for member in &batch.rules_triggered {
+            assert_eq!(batch.contract_id, member.contract_id);
+            assert_eq!(batch.network, member.network);
+            assert_eq!(batch.tags, member.tags);
+        }
+        assert_eq!(batch.contract_id, first.contract_id);
+        assert_eq!(batch.network, first.network);
+        assert_eq!(batch.tags, Some(tags));
+        assert_eq!(batch.rule_names, vec!["RuleA", "RuleB"]);
+    }
+
+    #[tokio::test]
+    async fn batched_json_envelope_contains_routing_fields() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tags = HashMap::from([("team".to_string(), "payments".to_string())]);
+        let mut first = payload_with_rule("tx1", "RuleA");
+        first.tags = Some(tags.clone());
+        let mut second = payload_with_rule("tx1", "RuleB");
+        second.tags = Some(tags.clone());
+
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let results = dispatch_alerts(
+            &client,
+            &url,
+            &[first.clone(), second.clone()],
+            None,
+            true,
+            dummy_shutdown(),
+        )
+        .await;
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_ok());
+
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["contract_id"], first.contract_id);
+        assert_eq!(body["network"], "testnet");
+        assert_eq!(body["tags"]["team"], "payments");
+        assert_eq!(body["rule_names"], serde_json::json!(["RuleA", "RuleB"]));
+        assert_eq!(body["rule_count"], 2);
+    }
+
+    #[test]
+    fn batch_envelope_omits_tags_when_members_have_none() {
+        let payloads = vec![
+            payload_with_rule("tx1", "RuleA"),
+            payload_with_rule("tx1", "RuleB"),
+        ];
+        let batches = group_by_transaction(&payloads);
+        let body = serde_json::to_value(&batches[0]).unwrap();
+        assert!(body.get("tags").is_none());
+        assert_eq!(body["rule_names"], serde_json::json!(["RuleA", "RuleB"]));
     }
 
     #[tokio::test]
