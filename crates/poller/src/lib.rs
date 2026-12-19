@@ -2533,3 +2533,226 @@ mod tests {
         assert_eq!(resp.status(), 200);
     }
 }
+
+// ── Concurrency stress test: cursor/cooldown isolation across parallel polls ──
+//
+// Issue #689: `poll_cycle` spawns one task per contract into a `JoinSet` and
+// merges each task's locally-scoped `cursors`/`cooldowns` maps back into the
+// shared maps only after every task has finished (see the `local` / `local
+// _cooldowns` handling above). This module stress-tests that merge: with many
+// contracts polled concurrently, each contract's cursor and alert-cooldown
+// state must end up exactly as if it had been polled alone — never adopting
+// another contract's cursor value, and never tripping another contract's
+// cooldown.
+//
+// Deliberately self-contained (its own helpers, not the `mod tests` above)
+// so it does not depend on `crate::cursor` / `crate::poller` / `crate::horizon`
+// / `crate::enrichment`, which `mod tests` above imports but which are not
+// currently wired up as declared modules in this crate (orphaned from an
+// in-flight refactor) — this module avoids that broken import surface
+// entirely and only touches private items defined directly in this file.
+#[cfg(test)]
+mod concurrency_stress_tests {
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    use wiremock::matchers::{method, path_regex};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    use txwatch_config::{AlertRule, Network, WatchedContract};
+
+    use super::{poll_cycle, AlertCooldowns, CircuitBreaker, Counters};
+
+    fn contract_for(label: &str, contract_id: &str, horizon_base: String) -> WatchedContract {
+        WatchedContract {
+            label: label.to_string(),
+            contract_id: contract_id.to_string(),
+            network: Network::Testnet,
+            rules: vec![AlertRule::AnyTransaction],
+            webhook_url: "https://example.invalid/webhook".to_string(),
+            webhook_secret: None,
+            webhook_headers: HashMap::new(),
+            test_horizon_base_url: Some(horizon_base),
+            horizon_url: None,
+            max_alerts_per_cycle: None,
+            alert_cooldown_secs: Some(3600),
+            max_alerts_per_minute: None,
+            cursor_alias: None,
+            webhook_timeout_seconds: None,
+            allow_internal_webhook_urls: None,
+            tags: None,
+            tls: None,
+            webhook_tls_cert_pem: None,
+            webhook_rule_filter: Vec::new(),
+            webhook_compress: false,
+            enabled: true,
+        }
+    }
+
+    /// One page of a single transaction with the given hash/paging token, so
+    /// each contract advances its cursor to a distinct, verifiable value.
+    fn single_tx_page(hash: &str, paging_token: &str) -> serde_json::Value {
+        serde_json::json!({
+            "_embedded": {
+                "records": [{
+                    "hash": hash,
+                    "created_at": "2024-06-01T10:00:00Z",
+                    "successful": true,
+                    "paging_token": paging_token,
+                    "fee_charged": "100",
+                    "operation_count": 1,
+                    "envelope_xdr": null,
+                    "result_xdr": null,
+                    "memo_type": "none",
+                    "memo": null,
+                    "operations": []
+                }]
+            }
+        })
+    }
+
+    fn empty_page() -> serde_json::Value {
+        serde_json::json!({ "_embedded": { "records": [] } })
+    }
+
+    /// Dozens of contracts polled in one `poll_cycle`, each returning exactly
+    /// one distinct transaction. After the cycle, every contract's cursor
+    /// must equal its *own* transaction's paging token and nothing else —
+    /// proving the per-task `local` cursor map never leaks into another
+    /// contract's entry during the post-join merge.
+    #[tokio::test]
+    async fn cursors_stay_isolated_across_many_concurrent_contracts() {
+        const N: usize = 24;
+        let client = reqwest::Client::new();
+        let counters = Arc::new(Counters::default());
+        let mut cursors: HashMap<String, String> = HashMap::new();
+        let mut breakers: HashMap<String, CircuitBreaker> = HashMap::new();
+        let mut alert_cooldowns: HashMap<String, AlertCooldowns> = HashMap::new();
+
+        let mut servers = Vec::with_capacity(N);
+        let mut contracts = Vec::with_capacity(N);
+        for i in 0..N {
+            let server = MockServer::start().await;
+            let contract_id = format!("CONTRACT_{:03}", i);
+            let tx_hash = format!("HASH_{:03}", i);
+            let paging_token = format!("TOKEN_{:03}", i);
+
+            Mock::given(method("GET"))
+                .and(path_regex(format!("^/accounts/{}/transactions$", contract_id)))
+                .respond_with(move |req: &wiremock::Request| {
+                    // First page returns the one transaction; any later page
+                    // (cursor already advanced) returns empty so the poll
+                    // loop for this contract terminates.
+                    let query = req.url.query().unwrap_or("");
+                    if query.contains(&format!("cursor=TOKEN_{:03}", i)) {
+                        ResponseTemplate::new(200).set_body_json(empty_page())
+                    } else {
+                        ResponseTemplate::new(200)
+                            .set_body_json(single_tx_page(&tx_hash, &paging_token))
+                    }
+                })
+                .mount(&server)
+                .await;
+
+            contracts.push(contract_for(&format!("Contract {}", i), &contract_id, server.uri()));
+            servers.push(server);
+        }
+
+        super::poll_cycle(
+            &client,
+            &contracts,
+            &mut cursors,
+            /* dry_run */ true,
+            &counters,
+            /* max_concurrent */ N,
+            &mut breakers,
+            &mut alert_cooldowns,
+        )
+        .await;
+
+        for (i, contract) in contracts.iter().enumerate() {
+            let expected_token = format!("TOKEN_{:03}", i);
+            let actual = cursors.get(&contract.contract_id);
+            assert_eq!(
+                actual,
+                Some(&expected_token),
+                "contract {} ended up with cursor {:?}, expected its own token {:?} \
+                 (cross-contamination from another contract's poll task)",
+                contract.contract_id,
+                actual,
+                expected_token
+            );
+        }
+
+        // Every contract's cursor value must be unique — if the post-join
+        // merge ever overwrote one contract's entry with another's, two
+        // contracts would collide on the same cursor string.
+        let distinct: std::collections::HashSet<&String> = cursors.values().collect();
+        assert_eq!(distinct.len(), N, "expected {} distinct cursors, found {}", N, distinct.len());
+    }
+
+    /// Two contracts share the same `AlertRule::AnyTransaction` rule type and
+    /// the same cooldown window, but only one of them actually receives a
+    /// transaction in the cycle (and so should record a cooldown entry). The
+    /// other must remain unaffected — proving cooldown state is merged back
+    /// keyed by contract id, not shared/aliased across concurrently-running
+    /// tasks.
+    #[tokio::test]
+    async fn cooldowns_stay_isolated_across_concurrent_contracts() {
+        let client = reqwest::Client::new();
+        let counters = Arc::new(Counters::default());
+        let mut cursors: HashMap<String, String> = HashMap::new();
+        let mut breakers: HashMap<String, CircuitBreaker> = HashMap::new();
+        let mut alert_cooldowns: HashMap<String, AlertCooldowns> = HashMap::new();
+
+        let server_a = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex("^/accounts/CONTRACT_A/transactions$"))
+            .respond_with(|req: &wiremock::Request| {
+                if req.url.query().unwrap_or("").contains("cursor=TOKEN_A") {
+                    ResponseTemplate::new(200).set_body_json(empty_page())
+                } else {
+                    ResponseTemplate::new(200).set_body_json(single_tx_page("HASH_A", "TOKEN_A"))
+                }
+            })
+            .mount(&server_a)
+            .await;
+
+        let server_b = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path_regex("^/accounts/CONTRACT_B/transactions$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(empty_page()))
+            .mount(&server_b)
+            .await;
+
+        let contracts = vec![
+            contract_for("A", "CONTRACT_A", server_a.uri()),
+            contract_for("B", "CONTRACT_B", server_b.uri()),
+        ];
+
+        super::poll_cycle(
+            &client,
+            &contracts,
+            &mut cursors,
+            true,
+            &counters,
+            2,
+            &mut breakers,
+            &mut alert_cooldowns,
+        )
+        .await;
+
+        let now = std::time::Instant::now();
+        let cooldown_a = alert_cooldowns.get("CONTRACT_A");
+        let cooldown_b = alert_cooldowns.get("CONTRACT_B");
+
+        assert!(
+            cooldown_a.is_some_and(|c| c.is_active("AnyTransaction", 3600, now)),
+            "contract A received a transaction and should have an active AnyTransaction cooldown"
+        );
+        assert!(
+            cooldown_b.map_or(true, |c| !c.is_active("AnyTransaction", 3600, now)),
+            "contract B received no transaction and must not inherit contract A's cooldown"
+        );
+    }
+}
