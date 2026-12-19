@@ -22,6 +22,29 @@ use txwatch_config::{AlertRule, ContractType, Network};
 /// amount, since 500 trillion is well below u64::MAX (18.4 quintillion).
 pub const MAX_XLM_SUPPLY_STROOPS: u64 = 500_000_000_000_000_000;
 
+// ── Network passphrase mapping ────────────────────────────────────────────────
+
+/// Canonical Stellar network passphrases, used as the chain identity string for
+/// receiver-side verification (transaction parsing, signature scoping).
+///
+/// This mirrors the passphrase mapping used by config validation (#525) so that
+/// payloads and config agree on the authoritative chain identity.
+pub const MAINNET_PASSPHRASE: &str = "Public Global Stellar Network ; September 2015";
+pub const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
+pub const FUTURENET_PASSPHRASE: &str = "Test SDF Future Network ; October 2022";
+
+/// Return the canonical passphrase for a [`Network`].
+///
+/// Kept as a free function so it can be reused by payload construction and by
+/// tests without depending on any config-side helper being public.
+pub fn network_passphrase(network: &Network) -> String {
+    match network {
+        Network::Mainnet => MAINNET_PASSPHRASE.to_string(),
+        Network::Testnet => TESTNET_PASSPHRASE.to_string(),
+        Network::Futurenet => FUTURENET_PASSPHRASE.to_string(),
+    }
+}
+
 // ── Horizon operation shape ───────────────────────────────────────────────────
 
 /// A single Horizon operation record.
@@ -311,6 +334,11 @@ pub struct AlertPayload {
     /// Serialises as the lowercase name (`"mainnet"`, `"testnet"`, `"futurenet"`),
     /// so the webhook wire format is unchanged from the old `String` field.
     pub network: Network,
+    /// Canonical Stellar network passphrase for the `network` above, so receivers
+    /// can bind a payload to a chain identity string without their own mapping.
+    /// Optional-safe: defaults to the empty string when absent from older payloads.
+    #[serde(default)]
+    pub network_passphrase: String,
     /// Stable machine-readable rule variant (e.g. `"LargeTransfer"`).
     pub rule_type: String,
     pub rule_triggered: String,
@@ -442,6 +470,7 @@ pub fn evaluate_with_tracker(
     let explorer_link = format!("{}/tx/{}", explorer_base, tx.hash);
     let timestamp = tx.timestamp.timestamp();
     let timestamp_iso = tx.timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let passphrase = network_passphrase(network);
 
     rules
         .iter()
@@ -452,6 +481,7 @@ pub fn evaluate_with_tracker(
                 contract_type: ContractType::from_contract_id(contract_id)
                     .unwrap_or(ContractType::Soroban),
                 network: network.clone(),
+                network_passphrase: passphrase.clone(),
                 rule_type: rule.rule_type(),
                 rule_triggered: rule.label(),
                 transaction_hash: tx.hash.clone(),
@@ -661,6 +691,7 @@ impl AlertPayload {
             contract_type: ContractType::from_contract_id(ctx.contract_id)
                 .unwrap_or(ContractType::Soroban),
             network: ctx.network.clone(),
+            network_passphrase: network_passphrase(ctx.network),
             rule_type: rule.rule_type(),
             rule_triggered: rule.label(),
             transaction_hash: tx.hash.clone(),
@@ -1922,6 +1953,140 @@ mod tests {
             payloads.is_empty(),
             "HighFee(threshold_xlm=1) should not fire at 9_999_999 stroops"
         );
+    }
+
+    // ── Issue #734: HighFee threshold conversion boundary suite ──────────────
+
+    /// HighFee uses `>=` equality semantics (consistent with LargeTransfer):
+    /// a fee exactly equal to the threshold fires, one stroop below is silent.
+    /// Pinned for both `threshold_stroops` and `threshold_xlm` (converted) forms.
+    #[test]
+    fn high_fee_boundary_equality_semantics_stroops_and_xlm() {
+        const STROOPS_PER_XLM: u64 = 10_000_000;
+
+        // (rule, threshold in stroops)
+        let cases = [
+            (
+                AlertRule::HighFee { threshold_stroops: 10_000, threshold_xlm: None },
+                10_000u64,
+            ),
+            (
+                AlertRule::HighFee { threshold_stroops: 0, threshold_xlm: Some(1) },
+                STROOPS_PER_XLM,
+            ),
+            (
+                AlertRule::HighFee { threshold_stroops: 0, threshold_xlm: Some(10_000) },
+                10_000 * STROOPS_PER_XLM,
+            ),
+        ];
+
+        for (rule, threshold) in cases {
+            // fee == threshold → fires (>= semantics)
+            let mut tx = make_tx(true, &[], None);
+            tx.fee_charged_stroops = Some(threshold);
+            let payloads = run(std::slice::from_ref(&rule), &tx);
+            assert_eq!(
+                payloads.len(),
+                1,
+                "HighFee should fire when fee == threshold ({} stroops)",
+                threshold
+            );
+            assert!(payloads[0].rule_triggered.contains("HighFee"));
+
+            // fee == threshold - 1 → silent
+            let mut tx = make_tx(true, &[], None);
+            tx.fee_charged_stroops = Some(threshold - 1);
+            let payloads = run(std::slice::from_ref(&rule), &tx);
+            assert!(
+                payloads.is_empty(),
+                "HighFee should be silent when fee == threshold - 1 ({} stroops)",
+                threshold
+            );
+        }
+    }
+
+    /// `threshold_xlm` and the equivalent `threshold_stroops` must produce
+    /// identical evaluation outcomes at and around the boundary.
+    #[test]
+    fn high_fee_xlm_and_stroops_thresholds_are_equivalent() {
+        const STROOPS_PER_XLM: u64 = 10_000_000;
+        let xlm_rule = AlertRule::HighFee { threshold_stroops: 0, threshold_xlm: Some(2) };
+        let stroops_rule = AlertRule::HighFee {
+            threshold_stroops: 2 * STROOPS_PER_XLM,
+            threshold_xlm: None,
+        };
+
+        for fee in [
+            2 * STROOPS_PER_XLM - 1,
+            2 * STROOPS_PER_XLM,
+            2 * STROOPS_PER_XLM + 1,
+        ] {
+            let mut tx = make_tx(true, &[], None);
+            tx.fee_charged_stroops = Some(fee);
+            let via_xlm = run(std::slice::from_ref(&xlm_rule), &tx).len();
+            let via_stroops = run(std::slice::from_ref(&stroops_rule), &tx).len();
+            assert_eq!(
+                via_xlm, via_stroops,
+                "xlm and stroops thresholds must agree at fee {}",
+                fee
+            );
+        }
+    }
+
+    /// `threshold_xlm * 10^7` overflow is classified as an eval-time error:
+    /// `eval_rule` returns `Err`, and `evaluate` logs and skips the rule
+    /// (no payload, no panic) — mirroring the LargeTransfer overflow class.
+    #[test]
+    fn high_fee_threshold_xlm_overflow_is_eval_time_error_and_skipped() {
+        // u64::MAX / 10^7 + 1 overflows when multiplied by 10^7.
+        let overflowing_xlm = u64::MAX / 10_000_000 + 1;
+        assert!(overflowing_xlm.checked_mul(10_000_000).is_none());
+
+        let mut tx = make_tx(true, &[], None);
+        tx.fee_charged_stroops = Some(u64::MAX);
+
+        let rule = AlertRule::HighFee {
+            threshold_stroops: 0,
+            threshold_xlm: Some(overflowing_xlm),
+        };
+
+        // Direct eval_rule call surfaces the overflow as an Err.
+        let mut tracker = SuccessRateTracker::new();
+        let err = eval_rule(&rule, &tx, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", &mut tracker)
+            .expect_err("overflowing threshold_xlm must be an eval-time error");
+        assert!(
+            err.to_string().contains("overflow"),
+            "error should mention overflow, got: {}",
+            err
+        );
+
+        // evaluate() classifies the error as skip: no payload, no panic.
+        let payloads = run(std::slice::from_ref(&rule), &tx);
+        assert!(
+            payloads.is_empty(),
+            "overflowing HighFee threshold must be skipped, not fire"
+        );
+    }
+
+    /// A `threshold_xlm` that is large but still converts without overflow
+    /// evaluates normally (no spurious error).
+    #[test]
+    fn high_fee_threshold_xlm_at_max_convertible_value_is_not_an_error() {
+        let max_xlm = u64::MAX / 10_000_000;
+        let threshold = max_xlm * 10_000_000;
+
+        let rule = AlertRule::HighFee {
+            threshold_stroops: 0,
+            threshold_xlm: Some(max_xlm),
+        };
+
+        let mut tx = make_tx(true, &[], None);
+        tx.fee_charged_stroops = Some(threshold);
+        assert_eq!(run(std::slice::from_ref(&rule), &tx).len(), 1);
+
+        let mut tx = make_tx(true, &[], None);
+        tx.fee_charged_stroops = Some(threshold - 1);
+        assert!(run(std::slice::from_ref(&rule), &tx).is_empty());
     }
 
     // ── SourceAccountMatch (issue #303) ───────────────────────────────────────
