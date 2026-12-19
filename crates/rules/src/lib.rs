@@ -98,6 +98,20 @@ pub fn extract_soroban_details(ops: Vec<HorizonOperation>) -> (Vec<String>, Opti
     (function_names, if has_payment { Some(total_stroops) } else { None })
 }
 
+/// Build a histogram of operation-type counts (e.g. `{"payment": 2,
+/// "invoke_host_function": 1}`) from a transaction's operations (Issue #684).
+///
+/// This is surfaced on [`AlertPayload::op_type_histogram`] so downstream
+/// analytics consumers can aggregate operation-shape distribution per alert
+/// without re-deriving it from raw Horizon data themselves.
+pub fn build_op_type_histogram(ops: &[HorizonOperation]) -> HashMap<String, u32> {
+    let mut histogram: HashMap<String, u32> = HashMap::new();
+    for op in ops {
+        *histogram.entry(op.op_type.clone()).or_insert(0) += 1;
+    }
+    histogram
+}
+
 /// Parse a decimal XLM amount string into an exact stroop count.
 ///
 /// Uses integer/fixed-point arithmetic (never `f64`) so that amounts with up to
@@ -249,9 +263,21 @@ pub struct EnrichedTransaction {
     pub source_account: Option<String>,
     /// Ledger sequence number this transaction was included in.
     pub ledger_sequence: Option<u32>,
+    /// Count of operations by Horizon operation type (e.g. `"payment"`,
+    /// `"invoke_host_function"`) for this transaction (Issue #684). Empty
+    /// when the poller could not obtain per-operation type data.
+    #[serde(default)]
+    pub op_type_histogram: HashMap<String, u32>,
 }
 
 impl EnrichedTransaction {
+    /// Attach an operation-type histogram computed from the transaction's raw
+    /// operations (Issue #684). Call sites that only have reduced
+    /// `function_names`/`amount_stroops` (not raw ops) leave this empty.
+    pub fn with_op_type_histogram(mut self, histogram: HashMap<String, u32>) -> Self {
+        self.op_type_histogram = histogram;
+        self
+    }
     /// Build from a raw Horizon record plus optional Soroban operation details.
     ///
     /// # Fee precedence
@@ -293,6 +319,7 @@ impl EnrichedTransaction {
             result_code,
             source_account: tx.source_account,
             ledger_sequence: tx.ledger,
+            op_type_histogram: HashMap::new(),
         })
     }
 }
@@ -395,6 +422,11 @@ pub struct AlertPayload {
     /// and filtering. Omitted from the wire format when absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<HashMap<String, String>>,
+    /// Operation-type histogram for the triggering transaction (Issue #684),
+    /// e.g. `{"payment": 2, "invoke_host_function": 1}`, for downstream
+    /// analytics on alert composition without re-fetching operations.
+    #[serde(default)]
+    pub op_type_histogram: HashMap<String, u32>,
 }
 
 // ── Rolling success-rate window ───────────────────────────────────────────────
@@ -519,6 +551,7 @@ pub fn evaluate_with_tracker(
                 ledger_sequence: tx.ledger_sequence,
                 source_account: tx.source_account.clone(),
                 tags: tags.cloned(),
+                op_type_histogram: tx.op_type_histogram.clone(),
             }),
             Ok(false) => None,
             Err(e) => {
@@ -730,6 +763,7 @@ impl AlertPayload {
             ledger_sequence: tx.ledger_sequence,
             source_account: tx.source_account.clone(),
             tags: ctx.tags.cloned(),
+            op_type_histogram: tx.op_type_histogram.clone(),
         }
     }
 
@@ -772,6 +806,7 @@ impl AlertPayload {
             ledger_sequence: None,
             source_account: None,
             tags: None,
+            op_type_histogram: HashMap::new(),
         }
     }
 }
@@ -800,10 +835,15 @@ pub struct AlertPayloadBuilder {
     ledger_sequence: Option<u32>,
     source_account: Option<String>,
     tags: Option<HashMap<String, String>>,
+    op_type_histogram: HashMap<String, u32>,
 }
 
 #[cfg(test)]
 impl AlertPayloadBuilder {
+    pub fn op_type_histogram(mut self, histogram: HashMap<String, u32>) -> Self {
+        self.op_type_histogram = histogram;
+        self
+    }
     pub fn function_name(mut self, name: impl Into<String>) -> Self {
         let n = name.into();
         self.function_name = Some(n.clone());
@@ -894,6 +934,7 @@ impl AlertPayloadBuilder {
             ledger_sequence: self.ledger_sequence,
             source_account: self.source_account,
             tags: self.tags,
+            op_type_histogram: self.op_type_histogram,
         }
     }
 }
@@ -1090,6 +1131,7 @@ mod tests {
             result_code: None,
             source_account: None,
             signer_count: None,
+            op_type_histogram: std::collections::HashMap::new(),
         }
     }
 
@@ -1139,6 +1181,7 @@ mod tests {
             "explorer_link",
             "ledger_sequence",
             "source_account",
+            "op_type_histogram",
         ];
         for field in documented {
             assert!(object.contains_key(field), "missing documented field: {}", field);
@@ -1292,6 +1335,7 @@ mod tests {
             "explorer_link",
             "ledger_sequence",
             "source_account",
+            "op_type_histogram",
         ];
         for field in documented {
             assert!(object.contains_key(field), "missing documented field: {}", field);
@@ -1831,6 +1875,7 @@ mod tests {
                 result_code: None,
                 source_account: None,
                 signer_count: None,
+                op_type_histogram: std::collections::HashMap::new(),
             };
             let mut payloads = evaluate(
                 "L", "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
