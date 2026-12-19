@@ -366,3 +366,49 @@ contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 network     = "testnet"
 webhook_url = "https://hooks.example.com/my-webhook"
 ```
+
+## Per-field default values (Issue #691)
+
+This table lists every optional field's default, matching the `#[serde(default...)]`
+annotations in `crates/config/src/lib.rs`, so operators don't have to read the
+source to know what an omitted field resolves to.
+
+### Top-level (`AppConfig`) fields
+
+| Field | Default when omitted |
+| --- | --- |
+| `rule_templates` | `{}` (empty — no named templates) |
+| `cursor_file` | unset — cursors are not persisted across restarts, start at Horizon `now` |
+| `http_pool_max_idle_per_host` | `10` |
+| `http_tcp_keepalive_secs` | `30` |
+| `http_connection_verbose` | `false` |
+| `max_alerts_per_cycle` | unset (unlimited; a contract's own `max_alerts_per_cycle` still takes precedence) |
+| `http_user_agent` | `txwatch/<version>` |
+| `webhook_timeout_seconds` | `15` |
+| `allow_internal_webhook_urls` | `false` (SSRF protection stays on) |
+| `horizon_startup_check` | `false` |
+
+Note: `poll_interval_seconds` and `contracts` have no field default — both are
+required and `AppConfig` fails to deserialize without them.
+
+### `[[contracts]]` (`WatchedContract`) fields
+
+| Field | Default when omitted |
+| --- | --- |
+| `webhook_headers` | `{}` (no extra headers) |
+| `horizon_url` | unset — falls back to the global `horizon_url` / public Horizon endpoint |
+| `max_alerts_per_cycle` | unset — falls back to the global `max_alerts_per_cycle`, then unlimited |
+| `alert_cooldown_secs` | unset — cooldown suppression disabled |
+| `max_alerts_per_minute` | unset — no per-minute cap |
+| `cursor_alias` | unset — cursor state keyed by the contract's own `label` |
+| `webhook_timeout_seconds` | unset — falls back to the global `webhook_timeout_seconds` (default `15`) |
+| `allow_internal_webhook_urls` | unset — falls back to the global setting (default `false`) |
+| `tags` | unset — no tags attached |
+| `tls` | unset — no per-contract mTLS override |
+| `webhook_tls_cert_pem` | unset |
+| `webhook_rule_filter` | `[]` (empty — every rule type's alerts are delivered) |
+| `webhook_compress` | `false` |
+| `enabled` | `true` — the contract is actively polled; `MAX_CONTRACTS` (100) is enforced against the count of contracts with `enabled = true`, not the total `[[contracts]]` entries |
+
+Fields with no row above (`label`, `contract_id`, `network`, `rules`,
+`webhook_url`) are required and have no default.
