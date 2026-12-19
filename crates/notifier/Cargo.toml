@@ -38,3 +38,8 @@ rustls-pemfile = "2"
 hmac          = { workspace = true }
 sha2          = { workspace = true }
 hex           = { workspace = true }
+criterion     = "0.5"
+
+[[bench]]
+name = "batched_payload_benchmark"
+harness = false
