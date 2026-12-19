@@ -88,7 +88,10 @@ affected contract and time range.
 1. Edit a copy of the active TOML and run `txwatch --config /path/to/copy.toml validate`.
    Run it with the same environment variables as the service.
 2. Replace the active file atomically in the same directory. TxWatch watches
-   the directory and reloads after the change.
+   the directory and reloads after the change. If `contracts_dir` is set, the
+   fragment directory is watched as well: adding, editing or removing any
+   `*.toml` fragment triggers a debounced aggregate reload, and fragments are
+   applied in sorted order after the main file's inline contracts.
 3. Look for `config reloaded` or inspect `txwatch_config_reload_total`. If the
    reload fails, TxWatch logs the error and keeps the previous config.
 4. Fix the candidate file and repeat. If the file watcher is disabled, restart
@@ -109,3 +112,28 @@ are case-insensitive. For a rule that fires when a function occurs at least
 three times in one transaction, configure
 `{ type = "FunctionCallCount", function_name = "transfer", min_count = 3 }`.
 Function names match case exactly.
+
+## HTTPS-only webhook delivery
+
+Plain-HTTP webhook URLs send alert contents and the HMAC signature over the
+wire in cleartext. Production deployments should enable TLS-only delivery:
+
+```toml
+require_https_webhooks = true
+```
+
+- **Default.** `require_https_webhooks` is off, so `http://` webhook URLs are
+  accepted unless you opt in. Enable it for any deployment carrying signed
+  payloads, and especially for mainnet contracts.
+- **Per-contract override.** A contract block may set
+  `webhook_require_https = true` or `webhook_require_https = false`. The
+  per-contract value takes precedence over the global flag in both directions:
+  `false` permits an `http://` URL on that contract even when the global flag
+  is on, and `true` rejects one even when the global flag is off.
+- **Remediation.** Validation fails with an error naming the contract and the
+  offending scheme. Point the contract's `webhook_url` at an `https://`
+  endpoint with a trusted certificate, or terminate TLS at a local reverse
+  proxy and use its `https://` address. Only use the per-contract `false`
+  override as a documented, temporary exception for a receiver that cannot
+  serve TLS yet. After changing the config, validate a copy and reload as
+  described in "Config reload" above.

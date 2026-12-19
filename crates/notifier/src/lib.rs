@@ -14,6 +14,7 @@ use sha2::Sha256;
 use std::fs;
 use std::io::Write;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 #[cfg(feature = "metrics")]
 use std::time::Instant;
 use tokio::sync::oneshot;
@@ -362,8 +363,12 @@ pub fn build_tls_client_with_settings(
 ) -> Result<Client> {
     let cert = fs::read(&tls.client_cert)
         .map_err(|e| anyhow!("cannot read tls.client_cert '{}': {}", tls.client_cert, e))?;
-    let key = fs::read(&tls.client_key)
-        .map_err(|e| anyhow!("cannot read tls.client_key '{}': {}", tls.client_key, e))?;
+    // Issue #658: read the private key through a zeroizing buffer so the raw
+    // key bytes are wiped from memory as soon as the identity is constructed.
+    let key = Zeroizing::new(
+        fs::read(&tls.client_key)
+            .map_err(|e| anyhow!("cannot read tls.client_key '{}': {}", tls.client_key, e))?,
+    );
     let identity = Identity::from_pkcs8_pem(&cert, &key).map_err(|e| {
         anyhow!(
             "invalid mTLS identity (client_cert '{}', client_key '{}'): {}",
@@ -372,6 +377,8 @@ pub fn build_tls_client_with_settings(
             e
         )
     })?;
+    // Explicitly drop the zeroizing key buffer once the identity owns its copy.
+    drop(key);
 
     let mut builder = settings.apply(Client::builder()).identity(identity);
     if let Some(ca_path) = &tls.ca_cert {
@@ -1983,6 +1990,30 @@ mod tests {
         }
         let deltas = schedule.deltas_ms();
         assert_eq!(deltas.len(), MAX_ATTEMPT_DELTAS_LOGGED);
+    }
+
+    /// Issue #658: `Debug` output of delivery/config types must never contain
+    /// private key material.
+    #[test]
+    fn debug_output_never_contains_key_material() {
+        let canary = "CANARY-PRIVATE-KEY-MATERIAL-658";
+        let tls = TlsConfig {
+            client_cert: "/tmp/client.crt".into(),
+            client_key: format!("/tmp/{}", canary),
+            ca_cert: Some("/tmp/ca.crt".into()),
+        };
+        let snap = DeliveryConfigSnapshot::new(
+            "https://example.com/hook",
+            None,
+            Some(&tls),
+            Some(canary),
+        );
+        let debug = format!("{:?}", snap);
+        assert!(
+            !debug.contains(canary),
+            "Debug output must not contain key material: {}",
+            debug
+        );
     }
 
     /// Issue #362 / #466: `build_pinned_cert_client` trusts the pinned CA and
