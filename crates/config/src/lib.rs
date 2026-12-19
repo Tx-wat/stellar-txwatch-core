@@ -200,7 +200,7 @@ impl FromStr for Network {
 
 // ── AlertRule ─────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "type")]
 pub enum AlertRule {
     AnyTransaction,
@@ -841,6 +841,60 @@ fn default_enabled() -> bool {
     true
 }
 
+/// Normalizes a `LargeTransfer`/`HighFee`-style threshold pair (XLM xor stroops) to
+/// stroops, returning `None` when neither variant is set (matches the "unset" shape
+/// rejected separately by `AlertRule::validate`).
+fn normalized_threshold(threshold_xlm: Option<u64>, threshold_stroops: Option<u64>) -> Option<u64> {
+    match (threshold_xlm, threshold_stroops) {
+        (Some(xlm), _) => xlm.checked_mul(STROOPS_PER_XLM),
+        (None, Some(stroops)) if stroops > 0 => Some(stroops),
+        _ => None,
+    }
+}
+
+/// Detects a dominated pair of same-type threshold rules (Issue #676): when two
+/// `LargeTransfer` or `HighFee` rules in the same contract differ only by threshold,
+/// the lower threshold always fires whenever the higher one would, so the higher
+/// threshold rule never contributes an alert of its own.
+fn dominated_threshold_pair(
+    contract_label: &str,
+    i: usize,
+    a: &AlertRule,
+    j: usize,
+    b: &AlertRule,
+) -> Option<String> {
+    let (av, bv) = match (a, b) {
+        (
+            AlertRule::LargeTransfer { threshold_xlm: ax, threshold_stroops: asd },
+            AlertRule::LargeTransfer { threshold_xlm: bx, threshold_stroops: bsd },
+        ) => (
+            normalized_threshold(*ax, *asd)?,
+            normalized_threshold(*bx, *bsd)?,
+        ),
+        (
+            AlertRule::HighFee { threshold_xlm: ax, threshold_stroops: asd },
+            AlertRule::HighFee { threshold_xlm: bx, threshold_stroops: bsd },
+        ) => (
+            normalized_threshold(*ax, Some(*asd))?,
+            normalized_threshold(*bx, Some(*bsd))?,
+        ),
+        _ => return None,
+    };
+    if av == bv {
+        return None;
+    }
+    let (lower_idx, lower_rule, higher_idx, higher_rule) =
+        if av < bv { (i, a, j, b) } else { (j, b, i, a) };
+    Some(format!(
+        "contract '{}': rules[{}] ({}) always fires whenever rules[{}] ({}) does; the lower threshold makes the higher one redundant",
+        contract_label,
+        higher_idx,
+        higher_rule.label(),
+        lower_idx,
+        lower_rule.label()
+    ))
+}
+
 /// Maximum length, in characters, of a tag key or value.
 const MAX_TAG_LEN: usize = 64;
 
@@ -1092,6 +1146,58 @@ impl WatchedContract {
         Ok(())
     }
 
+    /// Cross-rule lint pass for a single contract's effective rule set (Issue #676).
+    ///
+    /// `AlertRule::validate` only checks each rule in isolation; it cannot see that,
+    /// e.g., two rules are exact duplicates, or that one threshold rule is always
+    /// implied by another with a lower threshold, or that `AnyTransaction` makes every
+    /// other rule in the list redundant. These combinations are not malformed on their
+    /// own, but they can never add independent signal -- they are always dominated by
+    /// another rule in the same list. This returns one human-readable finding per
+    /// problem, each naming the contract and the offending rule indices; callers decide
+    /// whether to only warn or (via `strict_rule_lints`) treat findings as errors.
+    ///
+    /// Call only after rule templates have been expanded: `RuleEntry::Template` entries
+    /// are skipped since they carry no rule to compare.
+    pub fn lint_rule_set(&self) -> Vec<String> {
+        let rules: Vec<&AlertRule> = self
+            .rules
+            .iter()
+            .filter_map(|entry| match entry {
+                RuleEntry::Inline(rule) => Some(rule),
+                RuleEntry::Template(_) => None,
+            })
+            .collect();
+
+        let mut findings = Vec::new();
+
+        for i in 0..rules.len() {
+            for j in (i + 1)..rules.len() {
+                if rules[i] == rules[j] {
+                    findings.push(format!(
+                        "contract '{}': rules[{}] and rules[{}] are exact duplicates ({}); they always co-fire together and the second adds no signal",
+                        self.label,
+                        i,
+                        j,
+                        rules[i].label()
+                    ));
+                } else if let Some(msg) = dominated_threshold_pair(&self.label, i, rules[i], j, rules[j]) {
+                    findings.push(msg);
+                }
+            }
+        }
+
+        if rules.len() > 1 && rules.iter().any(|r| matches!(r, AlertRule::AnyTransaction)) {
+            findings.push(format!(
+                "contract '{}': AnyTransaction is combined with {} other rule(s); AnyTransaction fires on every transaction, so the other rules never fire on their own",
+                self.label,
+                rules.len() - 1
+            ));
+        }
+
+        findings
+    }
+
     /// Returns `true` when alerts for `rule_type` should be delivered to this
     /// contract's webhook (Issue #553). An empty filter delivers everything.
     pub fn webhook_accepts_rule_type(&self, rule_type: &str) -> bool {
@@ -1175,6 +1281,11 @@ pub struct AppConfig {
     /// Warn-only: a failed probe never aborts the poller. Default: false.
     #[serde(default)]
     pub horizon_startup_check: bool,
+    /// Escalate cross-rule lint findings (Issue #676) from warnings to a hard
+    /// validation error. Default `false`: findings are logged via `tracing::warn!`
+    /// but configs still pass validation.
+    #[serde(default)]
+    pub strict_rule_lints: bool,
 }
 
 /// Default webhook delivery timeout in seconds (Issue #462).
@@ -1428,6 +1539,20 @@ impl AppConfig {
         for contract in &mut self.contracts {
             contract.validate()?;
         }
+        // Cross-rule lints (Issue #676): rule combinations that are individually
+        // valid but can never add independent signal within the same contract
+        // (exact duplicates, dominated thresholds, AnyTransaction shadowing).
+        let lint_findings = self.rule_lint_findings();
+        for finding in &lint_findings {
+            tracing::warn!(target: "txwatch::rule_lint", "{}", finding);
+        }
+        if self.strict_rule_lints && !lint_findings.is_empty() {
+            bail!(
+                "strict_rule_lints is enabled and {} rule-set lint finding(s) were raised: {}",
+                lint_findings.len(),
+                lint_findings.join("; ")
+            );
+        }
         if let Some(path) = &self.cursor_file {
             validate_cursor_file(path)?;
         }
@@ -1451,6 +1576,16 @@ impl AppConfig {
             }
         }
         Ok(())
+    }
+
+    /// Aggregates [`WatchedContract::lint_rule_set`] findings across every contract
+    /// (Issue #676). Intended for both the `validate()` warn/strict path and the CLI
+    /// `validate` subcommand's text/JSON output.
+    pub fn rule_lint_findings(&self) -> Vec<String> {
+        self.contracts
+            .iter()
+            .flat_map(|c| c.lint_rule_set())
+            .collect()
     }
 }
 
@@ -1782,6 +1917,7 @@ webhook_url = "https://example.com/hook"
             max_alerts_per_cycle: None,
             allow_internal_webhook_urls: Some(true),
             horizon_startup_check: false,
+            strict_rule_lints: false,
         };
         cfg.validate().unwrap();
 
@@ -1958,6 +2094,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            strict_rule_lints: false,
         };
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("max_alerts_per_cycle must be >= 1"), "got: {}", err);
@@ -2016,6 +2153,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: Some(0),
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            strict_rule_lints: false,
         };
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("webhook_timeout_seconds must be >= 1"), "got: {}", err);
@@ -2567,6 +2705,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            strict_rule_lints: false,
         }
     }
 
@@ -2847,6 +2986,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            strict_rule_lints: false,
         };
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("duplicate contract label"));
@@ -2866,6 +3006,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            strict_rule_lints: false,
         }
     }
 
@@ -2918,6 +3059,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            strict_rule_lints: false,
         };
         let err = cfg.validate().unwrap_err();
         assert!(
@@ -3085,6 +3227,7 @@ webhook_url = "https://example.com/hook"
                 webhook_timeout_seconds: None,
                 allow_internal_webhook_urls: None,
                 horizon_startup_check: false,
+                strict_rule_lints: false,
             };
             let err = cfg.validate().unwrap_err();
             assert!(
@@ -3216,6 +3359,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            strict_rule_lints: false,
         }
     }
 
