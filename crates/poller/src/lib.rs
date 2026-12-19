@@ -529,6 +529,28 @@ async fn run_internal(
         "TxWatch polling engine started"
     );
 
+    // Issue #680: optional one-shot Horizon connectivity preflight, run once
+    // per distinct configured network at startup (not per contract — many
+    // contracts typically share the same network/Horizon base URL). Warn-only:
+    // a failed probe is logged but never aborts startup, since Horizon may be
+    // transiently unreachable while the regular poll loop's own retry/backoff
+    // and circuit breaker handle sustained failures.
+    if cfg.horizon_startup_check {
+        for (network, base_url) in &horizon_urls {
+            match client.get(*base_url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    info!(network = %network, horizon_url = %base_url, status = %resp.status(), "Horizon startup preflight succeeded");
+                }
+                Ok(resp) => {
+                    warn!(network = %network, horizon_url = %base_url, status = %resp.status(), "Horizon startup preflight returned a non-success status");
+                }
+                Err(e) => {
+                    warn!(network = %network, horizon_url = %base_url, error = %e, "Horizon startup preflight failed");
+                }
+            }
+        }
+    }
+
     #[cfg(feature = "metrics")]
     metrics::inc_config_reload();
 
