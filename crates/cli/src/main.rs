@@ -74,7 +74,14 @@ fn spawn_config_watcher(
                     match AppConfig::from_file(&path) {
                         Ok(new_cfg) => {
                             let mut guard = shared.write().await;
+                            // Issue #687: snapshot a (contract_id -> rules fingerprint) map
+                            // from the config being replaced, then diff it against the
+                            // incoming one so operators can see exactly what a hot-reload
+                            // changed without having to diff the TOML themselves.
+                            let old_fingerprint = config_fingerprint(&guard);
+                            let new_fingerprint = config_fingerprint(&new_cfg);
                             *guard = new_cfg;
+                            log_config_diff(&old_fingerprint, &new_fingerprint);
                             info!(path = %path.display(), "config reloaded");
                         }
                         Err(e) => {
@@ -87,6 +94,67 @@ fn spawn_config_watcher(
             }
         }
     });
+}
+
+/// Per-contract fingerprint used to diff config reloads (Issue #687):
+/// `contract_id -> (label, serialized rules)`. The rules are serialized to
+/// JSON so a change in the effective rule set is detected without requiring
+/// `AlertRule`/`RuleEntry` to implement `PartialEq`.
+fn config_fingerprint(cfg: &AppConfig) -> std::collections::HashMap<String, (String, String)> {
+    cfg.contracts
+        .iter()
+        .map(|c| {
+            let rules_json = serde_json::to_string(&c.rules).unwrap_or_default();
+            (c.contract_id.clone(), (c.label.clone(), rules_json))
+        })
+        .collect()
+}
+
+/// Logs the difference between two config fingerprints produced by
+/// [`config_fingerprint`]: contracts added, contracts removed, and contracts
+/// whose rule set changed (Issue #687). A no-op reload (identical fingerprints)
+/// logs nothing beyond the usual "config reloaded" line.
+fn log_config_diff(
+    old: &std::collections::HashMap<String, (String, String)>,
+    new: &std::collections::HashMap<String, (String, String)>,
+) {
+    let mut added: Vec<&str> = new
+        .keys()
+        .filter(|id| !old.contains_key(id.as_str()))
+        .map(|s| s.as_str())
+        .collect();
+    added.sort();
+
+    let mut removed: Vec<&str> = old
+        .keys()
+        .filter(|id| !new.contains_key(id.as_str()))
+        .map(|s| s.as_str())
+        .collect();
+    removed.sort();
+
+    let mut changed_rules: Vec<String> = old
+        .iter()
+        .filter_map(|(id, (_, old_rules))| {
+            new.get(id).and_then(|(label, new_rules)| {
+                if new_rules != old_rules {
+                    Some(format!("{} ({})", label, id))
+                } else {
+                    None
+                }
+            })
+        })
+        .collect();
+    changed_rules.sort();
+
+    if !added.is_empty() {
+        info!(contracts = ?added, "config reload: contracts added");
+    }
+    if !removed.is_empty() {
+        info!(contracts = ?removed, "config reload: contracts removed");
+    }
+    if !changed_rules.is_empty() {
+        info!(contracts = ?changed_rules, "config reload: rule sets changed");
+    }
 }
 
 // ── CLI definition ────────────────────────────────────────────────────────────
