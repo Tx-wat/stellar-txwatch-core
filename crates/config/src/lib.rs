@@ -2256,6 +2256,91 @@ webhook_url = "https://example.com/hook"
         assert!(err.to_string().contains("must use http or https"), "got: {}", err);
     }
 
+    // ── Issue #738: strict horizon_url override validation ───────────────────
+
+    #[test]
+    fn rejects_horizon_url_with_ws_scheme() {
+        let mut c = valid_contract();
+        c.horizon_url = Some("ws://horizon.example.com".into());
+        let err = c.validate().unwrap_err();
+        assert!(err.to_string().contains("horizon_url"), "got: {}", err);
+        assert!(err.to_string().contains("must use http or https"), "got: {}", err);
+    }
+
+    #[test]
+    fn rejects_horizon_url_with_path_prefix() {
+        let mut c = valid_contract();
+        c.horizon_url = Some("https://horizon.example.com/api/v1".into());
+        let err = c.validate().unwrap_err();
+        assert!(err.to_string().contains("horizon_url"), "got: {}", err);
+        assert!(err.to_string().contains("must not include a path"), "got: {}", err);
+    }
+
+    #[test]
+    fn rejects_horizon_url_with_query_string() {
+        let mut c = valid_contract();
+        c.horizon_url = Some("https://horizon.example.com?foo=bar".into());
+        let err = c.validate().unwrap_err();
+        assert!(err.to_string().contains("horizon_url"), "got: {}", err);
+        assert!(err.to_string().contains("must not include a query"), "got: {}", err);
+    }
+
+    #[test]
+    fn rejects_horizon_url_with_fragment() {
+        let mut c = valid_contract();
+        c.horizon_url = Some("https://horizon.example.com#frag".into());
+        let err = c.validate().unwrap_err();
+        assert!(err.to_string().contains("horizon_url"), "got: {}", err);
+        assert!(err.to_string().contains("must not include a fragment"), "got: {}", err);
+    }
+
+    #[test]
+    fn rejects_horizon_url_with_empty_host() {
+        let mut c = valid_contract();
+        c.horizon_url = Some("https://".into());
+        let err = c.validate().unwrap_err();
+        assert!(err.to_string().contains("horizon_url"), "got: {}", err);
+    }
+
+    #[test]
+    fn accepts_horizon_url_with_trailing_slash_and_port() {
+        let mut c = valid_contract();
+        c.horizon_url = Some("https://horizon.example.com:8443/".into());
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
+    fn divergent_horizon_host_emits_warning() {
+        let buf = BufWriter::default();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish();
+        let mut c = valid_contract();
+        c.horizon_url = Some("https://my-private-horizon.example.com".into());
+        tracing::subscriber::with_default(sub, || c.validate().unwrap());
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(out.contains("horizon_url override host differs"), "got: {out}");
+        assert!(out.contains("my-private-horizon.example.com"), "got: {out}");
+        assert!(out.contains("horizon-testnet.stellar.org"), "got: {out}");
+    }
+
+    #[test]
+    fn official_horizon_host_emits_no_warning() {
+        let buf = BufWriter::default();
+        let sub = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(buf.clone())
+            .finish();
+        let mut c = valid_contract();
+        c.horizon_url = Some(Network::Testnet.horizon_base_url().into());
+        tracing::subscriber::with_default(sub, || c.validate().unwrap());
+        let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
+        assert!(!out.contains("horizon_url override host differs"), "got: {out}");
+    }
+
     #[test]
     fn rejects_short_contract_id() {
         let mut c = valid_contract();

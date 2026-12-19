@@ -634,10 +634,14 @@ Counters registered:
 | `txwatch_transactions_total` | Total Stellar transactions processed across all watched contracts |
 | `txwatch_transactions_per_contract` | Transactions processed, labelled by `contract`. Use it to find high-activity contracts. |
 | `txwatch_alerts_total` | Total alert payloads sent (rules matched) |
+| `txwatch_alerts_suppressed_total` | Total alerts suppressed, labelled by `reason`: `cooldown` (suppressed by the per-rule cooldown window), `cap` (suppressed because the per-cycle alert cap was hit), or `filter` (excluded by a rule filter). |
 | `txwatch_webhook_failures_total` | Total permanent webhook delivery failures (after all retries) |
 | `txwatch_enrichment_errors_total` | Transactions skipped because enrichment failed (e.g. an unparseable `created_at`). The cursor still advances past them, so they are not retried. |
 | `txwatch_config_reload_total` | Total config loads and reloads (starts at 1 at startup; hot-reload support #227) |
 | `txwatch_config_reload_errors_total` | Total hot-reloads rejected because the new config failed to parse or validate (previous config stays active) |
+| `txwatch_sse_clients_connected` | Gauge of currently connected SSE `/stream` clients; rises on connect and falls on disconnect. |
+| `txwatch_sse_events_sent_total` | Total SSE events pushed to clients, labelled by `event` (e.g. `alert`). |
+| `txwatch_sse_replayed_events_total` | Total SSE events replayed from the replay buffer in response to a client's `Last-Event-ID` header. |
 
 The `txwatch_webhook_latency_ms` histogram records each regular or batched HTTP attempt
 from request send until response headers arrive (or a transport error occurs). Retries are

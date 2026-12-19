@@ -5,6 +5,59 @@ use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tracing::{error, info};
 
+/// Records an SSE client connection (gauge increment).
+#[cfg(feature = "metrics")]
+fn record_sse_client_connected() {
+    metrics::gauge!("txwatch_sse_clients_connected").increment(1.0);
+}
+
+/// Records an SSE client disconnection (gauge decrement).
+#[cfg(feature = "metrics")]
+fn record_sse_client_disconnected() {
+    metrics::gauge!("txwatch_sse_clients_connected").decrement(1.0);
+}
+
+/// Records an SSE event pushed to a client, labelled by event name.
+#[cfg(feature = "metrics")]
+fn record_sse_event_sent(event_name: &str) {
+    metrics::counter!("txwatch_sse_events_sent_total", "event" => event_name.to_string())
+        .increment(1);
+}
+
+/// Records a replayed SSE event served from the replay buffer.
+#[cfg(feature = "metrics")]
+fn record_sse_replayed_event() {
+    metrics::counter!("txwatch_sse_replayed_events_total").increment(1);
+}
+
+#[cfg(not(feature = "metrics"))]
+fn record_sse_client_connected() {}
+
+#[cfg(not(feature = "metrics"))]
+fn record_sse_client_disconnected() {}
+
+#[cfg(not(feature = "metrics"))]
+fn record_sse_event_sent(_event_name: &str) {}
+
+#[cfg(not(feature = "metrics"))]
+fn record_sse_replayed_event() {}
+
+/// RAII guard that keeps the connected-clients gauge balanced for a client.
+struct SseClientGuard;
+
+impl SseClientGuard {
+    fn new() -> Self {
+        record_sse_client_connected();
+        SseClientGuard
+    }
+}
+
+impl Drop for SseClientGuard {
+    fn drop(&mut self) {
+        record_sse_client_disconnected();
+    }
+}
+
 /// Webhook delivery status carried on the SSE stream (Issue #545).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeliveryStatus {
@@ -61,6 +114,16 @@ impl SseEvent {
             delivery_status: DeliveryStatus::Failed,
             webhook_id,
             detail,
+        }
+    }
+
+    /// Returns the SSE event name used for metrics labelling.
+    pub fn event_name(&self) -> &'static str {
+        match self {
+            SseEvent::Alert(_) => "alert",
+            SseEvent::Delivery {
+                delivery_status, ..
+            } => delivery_status.event_name(),
         }
     }
 
@@ -222,6 +285,8 @@ pub async fn run_sse_server(
                 }
                 let _ = writer.flush().await;
 
+                let _client_guard = SseClientGuard::new();
+
                 while let Ok(msg) = client_rx.recv().await {
                     let sse_msg = build_sse_event(&msg);
                     if writer.write_all(sse_msg.as_bytes()).await.is_err() {
@@ -230,6 +295,7 @@ pub async fn run_sse_server(
                     if writer.flush().await.is_err() {
                         break;
                     }
+                    record_sse_event_sent("alert");
                 }
             });
         }
@@ -312,6 +378,8 @@ pub async fn run_sse_server_with_delivery(
                 }
                 let _ = writer.flush().await;
 
+                let _client_guard = SseClientGuard::new();
+
                 while let Ok(event) = client_rx.recv().await {
                     let sse_msg = event.to_sse_frame();
                     if writer.write_all(sse_msg.as_bytes()).await.is_err() {
@@ -320,6 +388,7 @@ pub async fn run_sse_server_with_delivery(
                     if writer.flush().await.is_err() {
                         break;
                     }
+                    record_sse_event_sent(event.event_name());
                 }
             });
         }
