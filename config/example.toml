@@ -2,6 +2,35 @@ poll_interval_seconds = 10
 # webhook_timeout_seconds = 15   # optional: per-request webhook delivery timeout in seconds (default: 15)
 # batch_alerts_per_tx = true     # optional: group alerts by transaction hash and send a single webhook POST (default: false)
 
+# ---------------------------------------------------------------------------
+# Rule templates (optional)
+# ---------------------------------------------------------------------------
+# Named, reusable rule sets. Define a template once under [rule_templates] and
+# reference it by name from any contract's `rules` list instead of duplicating
+# the same [[contracts.rules]] blocks across many contracts.
+#
+# Template names must be unique. Each template holds a list of rules using the
+# exact same shape as inline [[contracts.rules]] entries. References are
+# expanded before per-rule validation, so a template reference resolves to the
+# identical validated rules as writing them inline. Referencing an unknown
+# template name is a validation error that names the offending contract.
+#
+# A contract's `rules` list may contain template names (strings) and inline
+# rule tables mixed together; the effective rules list is the concatenation of
+# the expanded templates and the inline rules, in the order written.
+
+[rule_templates]
+# Reusable admin-watch rule set: alert on privileged function calls.
+admin-watch = [
+  { type = "AdminFunctionCalled", function_names = ["set_admin", "upgrade", "initialize"] },
+]
+
+# Reusable baseline rule set: alert on failed transactions and large transfers.
+baseline = [
+  { type = "TransactionFailed" },
+  { type = "LargeTransfer", threshold_xlm = 10000 },
+]
+
 [[contracts]]
 label       = "My Escrow Contract"
 # Replace with your actual Soroban contract address (56 characters, starts with 'C')
@@ -13,16 +42,10 @@ webhook_url = "https://hooks.example.com/my-webhook"
 # webhook_rule_filter = ["LargeTransfer", "TransactionFailed"]   # optional: only deliver alerts whose rule_type is in this list; empty list (default) delivers all rule types
 # alert_cooldown_secs = 300   # optional: suppress repeated alerts of the same rule type for 5 minutes
 
-  [[contracts.rules]]
-  type          = "LargeTransfer"
-  threshold_xlm = 10000
-
-  [[contracts.rules]]
-  type           = "AdminFunctionCalled"
-  function_names = ["set_admin", "upgrade", "initialize"]
-
-  [[contracts.rules]]
-  type = "TransactionFailed"
+  # Mixed template reference + inline rule: "baseline" expands to the
+  # TransactionFailed and LargeTransfer rules defined above, and the inline
+  # SuccessRateThreshold rule is appended after them.
+  rules = ["baseline"]
 
   [[contracts.rules]]
   type            = "SuccessRateThreshold"
@@ -37,6 +60,10 @@ network     = "mainnet"
 webhook_url = "https://hooks.example.com/vault-webhook"
 # horizon_url = "https://my-private-horizon.example.com"   # optional: per-contract Horizon URL override
 # webhook_rule_filter = []   # optional: empty list delivers all rule types (default)
+
+  # Template reference only: expands to the rules defined in [rule_templates].
+  # Equivalent to writing the AdminFunctionCalled rule inline.
+  rules = ["admin-watch"]
 
   [[contracts.rules]]
   type = "AnyTransaction"
@@ -113,3 +140,14 @@ webhook_url = "https://hooks.example.com/bridge-webhook"
 #    Fix:    use only valid rule types, e.g. LargeTransfer, AdminFunctionCalled,
 #            TransactionFailed, AnyTransaction, FunctionCalled, HighFee
 #            (an empty list delivers all rule types)
+#
+# 6) Unknown rule template reference
+#    Wrong:  rules = ["admin-watch", "does-not-exist"]
+#    Error:  unknown rule template "does-not-exist" referenced by contract
+#            "My Escrow Contract"
+#    Fix:    define the template under [rule_templates] or fix the name.
+#
+# 7) Duplicate rule template names
+#    Wrong:  two entries named `admin-watch` under [rule_templates]
+#    Error:  duplicate rule template name "admin-watch"
+#    Fix:    give every template a unique name.

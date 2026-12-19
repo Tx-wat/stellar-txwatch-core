@@ -398,6 +398,14 @@ async fn main() -> Result<()> {
     }
 
     match cli.command {
+        Command::Schema => {
+            // Schema generation must be feature-independent: always emit the
+            // same AppConfig::json_schema() document regardless of which
+            // optional features are compiled in, and keep stdout free of logs.
+            let schema = AppConfig::json_schema();
+            println!("{}", serde_json::to_string_pretty(&schema)?);
+            Ok(())
+        }
         Command::Validate { check_webhooks, check_contracts, output } => {
             let cfg = AppConfig::from_file(&cli.config)
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;

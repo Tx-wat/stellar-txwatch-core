@@ -561,7 +561,7 @@ impl TlsConfig {
 /// through `{:?}` / `{}` formatting in logs, panics or error contexts. Use
 /// [`SecretString::expose_secret`] (or deref to `&str`) at the single point
 /// where the raw value is actually needed, e.g. HMAC signing.
-#[derive(Clone, PartialEq, Eq, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Deserialize, JsonSchema)]
 #[serde(transparent)]
 pub struct SecretString(String);
 
@@ -609,13 +609,33 @@ impl fmt::Display for SecretString {
 
 // ── WatchedContract ───────────────────────────────────────────────────────────
 
+/// A single entry in a contract's `rules` list: either an inline rule
+/// definition or a reference to a named template in `[rule_templates]`.
+///
+/// In TOML, a template reference is written as a plain string, e.g.
+/// `rules = ["admin-watch"]`, while an inline rule is a table, e.g.
+/// `rules = [{ type = "AnyTransaction" }]`. Both forms may be mixed in the
+/// same list. During validation, references are expanded into the effective
+/// `rules` list before per-rule validation.
+#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[serde(untagged)]
+pub enum RuleEntry {
+    /// Name of a template defined in `[rule_templates]`.
+    Template(String),
+    /// Inline rule definition.
+    Inline(AlertRule),
+}
+
 #[derive(Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct WatchedContract {
     pub label: String,
     pub contract_id: String,
     pub network: Network,
-    pub rules: Vec<AlertRule>,
+    /// Rules for this contract. Each entry is either an inline rule definition
+    /// or a template name reference (e.g. `"admin-watch"`). Template references
+    /// are expanded into the effective `rules` list during validation.
+    pub rules: Vec<RuleEntry>,
     pub webhook_url: String,
     /// Optional secret sent as X-TxWatch-Secret header on every webhook POST.
     /// Supports `${ENV_VAR}` interpolation (e.g. `webhook_secret = "${MY_SECRET}"`).
@@ -898,8 +918,15 @@ impl WatchedContract {
         }
 
         let label = self.label.clone();
-        for rule in &mut self.rules {
-            rule.validate(&label)?;
+        for entry in &mut self.rules {
+            match entry {
+                RuleEntry::Inline(rule) => rule.validate(&label)?,
+                RuleEntry::Template(name) => bail!(
+                    "contract '{}': rule template '{}' was not expanded before validation",
+                    label,
+                    name
+                ),
+            }
         }
 
         if let Some(tags) = &self.tags {
@@ -976,6 +1003,11 @@ pub const MAX_CONTRACTS: usize = 100;
 pub struct AppConfig {
     pub poll_interval_seconds: u64,
     pub contracts: Vec<WatchedContract>,
+    /// Reusable named rule sets (Issue #735). Contracts reference these by name
+    /// in their `rules` list (e.g. `rules = ["admin-watch"]`). References are
+    /// expanded into each contract's effective `rules` list during validation.
+    #[serde(default)]
+    pub rule_templates: HashMap<String, Vec<AlertRule>>,
     /// Optional path to a JSON file used to persist the cursor map across restarts.
     /// When set, the poller will load cursors from this file on startup and write
     /// the updated cursor map after each poll cycle. If absent, cursors default
@@ -1171,10 +1203,66 @@ impl AppConfig {
         Ok(cfg)
     }
 
+    /// Expands template references in every contract's `rules` list into the
+    /// effective inline rules, validating template names and definitions.
+    ///
+    /// The expanded list becomes the runtime truth: after this runs, every
+    /// contract's `rules` contains only `RuleEntry::Inline` entries.
+    fn expand_rule_templates(&mut self) -> Result<()> {
+        // Validate template names and definitions up front so errors are
+        // labelled and reported even if no contract references them.
+        let mut template_names: Vec<String> = self.rule_templates.keys().cloned().collect();
+        template_names.sort();
+        for name in &template_names {
+            if name.trim().is_empty() {
+                bail!("rule_templates: template name must not be empty");
+            }
+            let rules = self
+                .rule_templates
+                .get(name)
+                .cloned()
+                .unwrap_or_default();
+            if rules.is_empty() {
+                bail!(
+                    "rule_templates: template '{}' must define at least one rule",
+                    name
+                );
+            }
+            for mut rule in rules {
+                rule.validate(&format!("rule_templates.{}", name))?;
+            }
+        }
+
+        for contract in &mut self.contracts {
+            let mut expanded: Vec<RuleEntry> = Vec::with_capacity(contract.rules.len());
+            for entry in std::mem::take(&mut contract.rules) {
+                match entry {
+                    RuleEntry::Inline(rule) => expanded.push(RuleEntry::Inline(rule)),
+                    RuleEntry::Template(name) => {
+                        let template = self.rule_templates.get(&name).ok_or_else(|| {
+                            anyhow!(
+                                "contract '{}': unknown rule template '{}' (no such entry in \
+                                 [rule_templates])",
+                                contract.label,
+                                name
+                            )
+                        })?;
+                        for rule in template {
+                            expanded.push(RuleEntry::Inline(rule.clone()));
+                        }
+                    }
+                }
+            }
+            contract.rules = expanded;
+        }
+        Ok(())
+    }
+
     pub fn validate(&mut self) -> Result<()> {
         if self.poll_interval_seconds < 5 {
             bail!("poll_interval_seconds must be >= 5");
         }
+        self.expand_rule_templates()?;
         if self.poll_interval_seconds > 3600 {
             bail!("poll_interval_seconds must be <= 3600 (1 hour)");
         }
@@ -1444,7 +1532,7 @@ mod tests {
             label: "Test".into(),
             contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
             network: Network::Testnet,
-            rules: vec![AlertRule::AnyTransaction],
+            rules: vec![RuleEntry::Inline(AlertRule::AnyTransaction)],
             webhook_url: "https://example.com/hook".into(),
             webhook_secret: None,
             webhook_headers: Default::default(),
@@ -1562,6 +1650,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             poll_interval_seconds: 10,
             contracts: vec![unset, explicit_false, explicit_true],
+            rule_templates: HashMap::new(),
             cursor_file: None,
             http_pool_max_idle_per_host: None,
             http_tcp_keepalive_secs: None,
@@ -1736,6 +1825,7 @@ webhook_url = "https://example.com/hook"
             http_user_agent: None,
             poll_interval_seconds: 10,
             contracts: vec![valid_contract()],
+            rule_templates: HashMap::new(),
             cursor_file: None,
             http_pool_max_idle_per_host: None,
             http_tcp_keepalive_secs: None,
@@ -1793,6 +1883,7 @@ webhook_url = "https://example.com/hook"
             http_user_agent: None,
             poll_interval_seconds: 10,
             contracts: vec![valid_contract()],
+            rule_templates: HashMap::new(),
             cursor_file: None,
             http_pool_max_idle_per_host: None,
             http_tcp_keepalive_secs: None,
@@ -1987,12 +2078,20 @@ webhook_url = "https://example.com/hook"
     fn webhook_rule_filter_matches_rule_type_labels() {
         let mut c = valid_contract();
         c.rules = vec![
-            AlertRule::LargeTransfer { threshold_xlm: Some(100), threshold_stroops: None },
-            AlertRule::HighFee { threshold_stroops: 100, threshold_xlm: None },
+            RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(100), threshold_stroops: None }),
+            RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: 100, threshold_xlm: None }),
         ];
-        c.webhook_rule_filter = vec![c.rules[1].rule_type()];
-        assert!(!c.webhook_accepts_rule_type(&c.rules[0].rule_type()));
-        assert!(c.webhook_accepts_rule_type(&c.rules[1].rule_type()));
+        let rule_types: Vec<String> = c
+            .rules
+            .iter()
+            .map(|entry| match entry {
+                RuleEntry::Inline(rule) => rule.rule_type(),
+                RuleEntry::Template(name) => name.clone(),
+            })
+            .collect();
+        c.webhook_rule_filter = vec![rule_types[1].clone()];
+        assert!(!c.webhook_accepts_rule_type(&rule_types[0]));
+        assert!(c.webhook_accepts_rule_type(&rule_types[1]));
     }
 
     #[test]
@@ -2251,6 +2350,7 @@ webhook_url = "https://example.com/hook"
             max_alerts_per_cycle: None,
             poll_interval_seconds: 10,
             contracts: vec![valid_contract()],
+            rule_templates: HashMap::new(),
             cursor_file: Some(cursor_file),
             http_pool_max_idle_per_host: None,
             http_tcp_keepalive_secs: None,
@@ -2373,7 +2473,7 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn multi_sig_threshold_rejects_zero_min_signers() {
         let mut contract = valid_contract();
-        contract.rules = vec![AlertRule::MultiSigThreshold { min_signers: 0 }];
+        contract.rules = vec![RuleEntry::Inline(AlertRule::MultiSigThreshold { min_signers: 0 })];
         let error = contract.validate().unwrap_err();
         assert!(error.to_string().contains("min_signers must be > 0"));
     }
@@ -2388,14 +2488,14 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn rejects_zero_threshold() {
         let mut c = valid_contract();
-        c.rules = vec![AlertRule::LargeTransfer { threshold_xlm: Some(0), threshold_stroops: None }];
+        c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(0), threshold_stroops: None })];
         assert!(c.validate().is_err());
     }
 
     #[test]
     fn rejects_too_large_large_transfer_threshold() {
         let mut c = valid_contract();
-        c.rules = vec![AlertRule::LargeTransfer { threshold_xlm: Some(MAX_LARGE_TRANSFER_THRESHOLD_XLM + 1), threshold_stroops: None }];
+        c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(MAX_LARGE_TRANSFER_THRESHOLD_XLM + 1), threshold_stroops: None })];
         let err = c.validate().unwrap_err();
         assert!(err
             .to_string()
@@ -2405,18 +2505,18 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn rejects_empty_function_name() {
         let mut c = valid_contract();
-        c.rules = vec![AlertRule::FunctionCalled {
+        c.rules = vec![RuleEntry::Inline(AlertRule::FunctionCalled {
             function_name: "  ".into(),
-        }];
+        })];
         assert!(c.validate().is_err());
     }
 
     #[test]
     fn rejects_empty_admin_function_names() {
         let mut c = valid_contract();
-        c.rules = vec![AlertRule::AdminFunctionCalled {
+        c.rules = vec![RuleEntry::Inline(AlertRule::AdminFunctionCalled {
             function_names: vec![],
-        }];
+        })];
         assert!(c.validate().is_err());
     }
 
@@ -2424,9 +2524,9 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn rejects_blank_entry_in_admin_function_names() {
         let mut c = valid_contract();
-        c.rules = vec![AlertRule::AdminFunctionCalled {
+        c.rules = vec![RuleEntry::Inline(AlertRule::AdminFunctionCalled {
             function_names: vec!["set_admin".into(), " ".into()],
-        }];
+        })];
         let err = c.validate().unwrap_err();
         assert!(err.to_string().contains("blank"), "expected 'blank' in error, got: {}", err);
     }
@@ -2435,20 +2535,20 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn accepts_single_valid_admin_function_name() {
         let mut c = valid_contract();
-        c.rules = vec![AlertRule::AdminFunctionCalled {
+        c.rules = vec![RuleEntry::Inline(AlertRule::AdminFunctionCalled {
             function_names: vec!["set_admin".into()],
-        }];
+        })];
         assert!(c.validate().is_ok());
     }
 
     #[test]
     fn admin_function_names_normalised_to_lowercase() {
         let mut c = valid_contract();
-        c.rules = vec![AlertRule::AdminFunctionCalled {
+        c.rules = vec![RuleEntry::Inline(AlertRule::AdminFunctionCalled {
             function_names: vec!["Set_Admin".into(), "UPGRADE".into()],
-        }];
+        })];
         c.validate().unwrap();
-        if let AlertRule::AdminFunctionCalled { function_names } = &c.rules[0] {
+        if let RuleEntry::Inline(AlertRule::AdminFunctionCalled { function_names }) = &c.rules[0] {
             assert_eq!(function_names, &["set_admin", "upgrade"]);
         } else {
             panic!("expected AdminFunctionCalled");
@@ -2549,6 +2649,7 @@ webhook_url = "https://example.com/hook"
             max_alerts_per_cycle: None,
             poll_interval_seconds: 10,
             contracts,
+            rule_templates: HashMap::new(),
             cursor_file: None,
             http_pool_max_idle_per_host: None,
             http_tcp_keepalive_secs: None,
@@ -2599,6 +2700,7 @@ webhook_url = "https://example.com/hook"
             http_user_agent: None,
             poll_interval_seconds: 10,
             contracts: vec![],
+            rule_templates: HashMap::new(),
             http_pool_max_idle_per_host: None,
             http_tcp_keepalive_secs: None,
             http_connection_verbose: None,
@@ -2619,9 +2721,9 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn high_fee_threshold_xlm_normalises_to_stroops() {
         let mut c = valid_contract();
-        c.rules = vec![AlertRule::HighFee { threshold_stroops: 0, threshold_xlm: Some(1) }];
+        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: 0, threshold_xlm: Some(1) })];
         c.validate().unwrap();
-        if let AlertRule::HighFee { threshold_stroops, .. } = &c.rules[0] {
+        if let RuleEntry::Inline(AlertRule::HighFee { threshold_stroops, .. }) = &c.rules[0] {
             assert_eq!(*threshold_stroops, 10_000_000, "1 XLM should become 10_000_000 stroops");
         } else {
             panic!("expected HighFee");
@@ -2631,14 +2733,14 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn high_fee_threshold_xlm_zero_is_rejected() {
         let mut c = valid_contract();
-        c.rules = vec![AlertRule::HighFee { threshold_stroops: 0, threshold_xlm: Some(0) }];
+        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: 0, threshold_xlm: Some(0) })];
         assert!(c.validate().is_err());
     }
 
     #[test]
     fn high_fee_both_thresholds_is_rejected() {
         let mut c = valid_contract();
-        c.rules = vec![AlertRule::HighFee { threshold_stroops: 100, threshold_xlm: Some(1) }];
+        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: 100, threshold_xlm: Some(1) })];
         let err = c.validate().unwrap_err();
         assert!(err.to_string().contains("not both"));
     }
@@ -2646,25 +2748,25 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn high_fee_neither_threshold_is_rejected() {
         let mut c = valid_contract();
-        c.rules = vec![AlertRule::HighFee { threshold_stroops: 0, threshold_xlm: None }];
+        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: 0, threshold_xlm: None })];
         assert!(c.validate().is_err());
     }
 
     #[test]
     fn source_account_match_accepts_valid_g_address() {
         let mut c = valid_contract();
-        c.rules = vec![AlertRule::SourceAccountMatch {
+        c.rules = vec![RuleEntry::Inline(AlertRule::SourceAccountMatch {
             source_account: "G".to_string() + &"A".repeat(55),
-        }];
+        })];
         assert!(c.validate().is_ok());
     }
 
     #[test]
     fn source_account_match_rejects_wrong_length() {
         let mut c = valid_contract();
-        c.rules = vec![AlertRule::SourceAccountMatch {
+        c.rules = vec![RuleEntry::Inline(AlertRule::SourceAccountMatch {
             source_account: "G".to_string() + &"A".repeat(54),
-        }];
+        })];
         let err = c.validate().unwrap_err();
         assert!(err.to_string().contains("SourceAccountMatch"));
     }
@@ -2672,9 +2774,9 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn source_account_match_rejects_wrong_prefix() {
         let mut c = valid_contract();
-        c.rules = vec![AlertRule::SourceAccountMatch {
+        c.rules = vec![RuleEntry::Inline(AlertRule::SourceAccountMatch {
             source_account: "C".to_string() + &"A".repeat(55),
-        }];
+        })];
         assert!(c.validate().is_err());
     }
 
@@ -2764,6 +2866,7 @@ webhook_url = "https://example.com/hook"
             let mut cfg = AppConfig {
                 poll_interval_seconds: val,
                 contracts: vec![],
+                rule_templates: HashMap::new(),
                 cursor_file: None,
                 http_pool_max_idle_per_host: None,
                 http_tcp_keepalive_secs: None,
@@ -2869,7 +2972,7 @@ webhook_url = "https://example.com/hook"
                     label: format!("Contract {}", i),
                     contract_id,
                     network: Network::Testnet,
-                    rules: vec![AlertRule::AnyTransaction],
+                    rules: vec![RuleEntry::Inline(AlertRule::AnyTransaction)],
                     webhook_url: "https://example.com/hook".into(),
                     webhook_secret: None,
                     webhook_headers: Default::default(),
@@ -2895,6 +2998,7 @@ webhook_url = "https://example.com/hook"
             http_user_agent: None,
             poll_interval_seconds: 10,
             contracts,
+            rule_templates: HashMap::new(),
             cursor_file: None,
             http_pool_max_idle_per_host: None,
             http_tcp_keepalive_secs: None,
@@ -3102,6 +3206,91 @@ mod issue_regressions {
         assert!(AlertRule::FunctionCallCount {
             function_name: "transfer".into(), min_count: 2,
         }.validate("example").is_ok());
+    }
+
+    #[test]
+    fn rule_templates_expand_to_identical_validated_rules_as_inline() {
+        let raw = r#"
+            poll_interval_seconds = 10
+
+            [rule_templates]
+            admin-watch = [
+                { type = "AdminFunctionCalled", function_names = ["set_admin"] },
+                { type = "LargeTransfer", threshold_xlm = 100 },
+            ]
+
+            [[contracts]]
+            label = "Templated"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            rules = ["admin-watch", { type = "AnyTransaction" }]
+
+            [[contracts]]
+            label = "Inline"
+            contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            rules = [
+                { type = "AdminFunctionCalled", function_names = ["set_admin"] },
+                { type = "LargeTransfer", threshold_xlm = 100 },
+                { type = "AnyTransaction" },
+            ]
+        "#;
+        let mut cfg: AppConfig = toml::from_str(raw).unwrap();
+        cfg.validate().unwrap();
+
+        let templated = &cfg.contracts[0].rules;
+        let inline = &cfg.contracts[1].rules;
+        assert_eq!(templated.len(), 3);
+        assert_eq!(inline.len(), 3);
+        for (a, b) in templated.iter().zip(inline.iter()) {
+            match (a, b) {
+                (RuleEntry::Inline(ra), RuleEntry::Inline(rb)) => {
+                    assert_eq!(ra.label(), rb.label());
+                    assert_eq!(ra.rule_type(), rb.rule_type());
+                }
+                _ => panic!("expected expanded inline rules after validation"),
+            }
+        }
+    }
+
+    #[test]
+    fn unknown_rule_template_reference_names_contract() {
+        let raw = r#"
+            poll_interval_seconds = 10
+
+            [[contracts]]
+            label = "MyContract"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            rules = ["does-not-exist"]
+        "#;
+        let mut cfg: AppConfig = toml::from_str(raw).unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("MyContract"), "got: {err}");
+        assert!(err.contains("does-not-exist"), "got: {err}");
+    }
+
+    #[test]
+    fn duplicate_rule_template_names_are_rejected_with_label() {
+        let raw = r#"
+            poll_interval_seconds = 10
+
+            [rule_templates]
+            admin-watch = [{ type = "AnyTransaction" }]
+            admin-watch = [{ type = "TransactionFailed" }]
+
+            [[contracts]]
+            label = "MyContract"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            rules = ["admin-watch"]
+        "#;
+        let err = toml::from_str::<AppConfig>(raw).unwrap_err().to_string();
+        assert!(err.contains("admin-watch"), "got: {err}");
     }
 
     #[test]

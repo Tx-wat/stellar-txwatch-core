@@ -45,6 +45,62 @@ To watch a different contract or change alert rules:
 docker compose down
 ```
 
+### Signed + gzip receiver profile (HMAC verification)
+
+To rehearse the full webhook delivery contract locally — HMAC-SHA256 signature
+verification and gzip-compressed bodies — start the stack with the `signed`
+profile:
+
+```bash
+WEBHOOK_SECRET=dev-secret docker compose --profile signed up
+```
+
+This starts the same **txwatch** service plus a verifying receiver variant
+(the Node example receiver) that:
+
+- reads the shared secret from the `WEBHOOK_SECRET` environment variable,
+- verifies the `X-TxWatch-Signature` HMAC header on every delivery, and
+- decompresses gzip bodies when `webhook_compress = true`.
+
+The profile's config block mirrors the documented contract:
+
+```toml
+webhook_url      = "http://receiver:8081/webhook"
+webhook_secret   = "${WEBHOOK_SECRET}"
+webhook_compress = true
+```
+
+#### Smoke run
+
+1. Start the profile (see command above) and wait for the receiver to log
+   `receiver listening on :8081`.
+2. Trigger a delivery — either wait for the next matching transaction on the
+   watched contract, or send a test payload:
+
+   ```bash
+   curl -X POST http://localhost:8081/webhook \
+     -H "Content-Type: application/json" \
+     -H "Content-Encoding: gzip" \
+     --data-binary @<(printf '{"test":"payload"}' | gzip)
+   ```
+
+3. Confirm the receiver logs a verified delivery, e.g.:
+
+   ```
+   receiver | signature verified (HMAC-SHA256) — decompressed 42 bytes
+   receiver | {"timestamp":"...","method":"POST","url":"/webhook","body":{...}}
+   ```
+
+A delivery that fails signature verification is logged as
+`signature mismatch — rejected` and returns HTTP 401, so a green smoke run
+proves both the compression and signing paths end to end.
+
+Stop the profile with:
+
+```bash
+docker compose --profile signed down
+```
+
 ---
 
 ## Sister repos

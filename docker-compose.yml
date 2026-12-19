@@ -7,6 +7,7 @@ services:
     volumes:
       - ./config/example.toml:/config.toml
       - ./config/docker-compose.toml:/config.docker-compose.toml
+      - ./config/docker-compose.signed.toml:/config.docker-compose.signed.toml:ro
     environment:
       RUST_LOG: debug
     command: --config /config.docker-compose.toml watch
@@ -21,6 +22,34 @@ services:
     networks:
       - txwatch
 
+  # Signed-and-gzip smoke variant of txwatch, enabled with `--profile signed`.
+  # Uses config/docker-compose.signed.toml, which sets:
+  #   webhook_secret = "${WEBHOOK_SECRET}"
+  #   webhook_compress = true
+  # and points the webhook at the signed receiver below.
+  txwatch-signed:
+    build: .
+    container_name: txwatch-signed
+    profiles:
+      - signed
+    volumes:
+      - ./config/example.toml:/config.toml
+      - ./config/docker-compose.signed.toml:/config.docker-compose.signed.toml:ro
+    environment:
+      RUST_LOG: debug
+      WEBHOOK_SECRET: "${WEBHOOK_SECRET:-local-dev-secret}"
+    command: --config /config.docker-compose.signed.toml watch
+    healthcheck:
+      test: ["CMD", "txwatch", "healthcheck"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    depends_on:
+      - webhook-receiver-signed
+    networks:
+      - txwatch
+
   webhook-receiver:
     image: node:20-alpine
     container_name: webhook-receiver
@@ -32,6 +61,28 @@ services:
       - "3000:3000"
     environment:
       PORT: "3000"
+    networks:
+      - txwatch
+
+  # Verifying receiver for the `signed` profile: checks HMAC signatures and
+  # decompresses gzip bodies. Reuses the Node example receiver with the
+  # secret injected via environment.
+  webhook-receiver-signed:
+    image: node:20-alpine
+    container_name: webhook-receiver-signed
+    profiles:
+      - signed
+    working_dir: /app
+    volumes:
+      - ./examples/webhook-receiver:/app
+    command: node receiver.js
+    ports:
+      - "3001:3000"
+    environment:
+      PORT: "3000"
+      WEBHOOK_SECRET: "${WEBHOOK_SECRET:-local-dev-secret}"
+      VERIFY_SIGNATURE: "true"
+      HANDLE_GZIP: "true"
     networks:
       - txwatch
 
