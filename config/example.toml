@@ -43,7 +43,7 @@ label       = "My Escrow Contract"
 contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 network     = "testnet"
 webhook_url = "https://hooks.example.com/my-webhook"
-# webhook_secret = "my-secret-token"   # optional: HMAC-SHA256 signature sent as X-TxWatch-Signature header
+# webhook_secret = "${TXWATCH_WEBHOOK_SECRET}"   # optional: HMAC-SHA256 signature sent as X-TxWatch-Signature header (load secrets via ${VAR} interpolation, never inline literals)
 # horizon_url = "https://horizon-testnet.stellar.org"   # optional: per-contract Horizon URL override (defaults to the network's public Horizon)
 # webhook_rule_filter = ["LargeTransfer", "TransactionFailed"]   # optional: only deliver alerts whose rule_type is in this list; empty list (default) delivers all rule types
 # alert_cooldown_secs = 300   # optional: suppress repeated alerts of the same rule type for 5 minutes
@@ -93,7 +93,7 @@ contract_id = "CDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
 network     = "mainnet"
 # webhook_url can differ per contract — this allows routing alerts to different endpoints
 webhook_url = "https://hooks.example.com/bridge-webhook"
-# webhook_secret = "another-secret-token"
+# webhook_secret = "${TXWATCH_BRIDGE_WEBHOOK_SECRET}"   # optional: load secrets via ${VAR} interpolation, never inline literals
 # horizon_url = "https://horizon.stellar.org"   # optional: per-contract Horizon URL override
 # webhook_rule_filter = ["HighFee"]   # optional: only deliver HighFee alerts to this webhook
 

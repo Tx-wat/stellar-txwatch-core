@@ -88,6 +88,7 @@ not exercising the intended path.
 | `poll_interval_seconds` | integer | How often the poller checks for new transactions. |
 | `horizon_url` | string (optional) | Base URL of the Horizon server to poll. Defaults to the public Horizon endpoint for the network. Must be an `http://` or `https://` URL with a bare host (optional port) and no path, query, or fragment. See [Horizon URL overrides](#horizon-url-overrides). |
 | `horizon_startup_check` | boolean (optional) | When `true`, probe Horizon connectivity once at startup. The check is warn-only: failures are logged and never abort startup (default: `false`). |
+| `horizon_max_requests_per_minute` | integer (optional) | Shared client-side request budget for all Horizon requests, in requests per minute. Must be at least `60` (the minimum sane floor). When unset, no shared budget is applied. See [Horizon request budget](#horizon-request-budget). |
 | `http_user_agent` | string (optional) | Custom HTTP User-Agent header for Horizon requests (default: `txwatch/<version>`). |
 | `webhook_timeout_seconds` | integer (optional) | Timeout for each webhook delivery attempt, in seconds (default: `15`). Applies to all webhook deliveries, including contracts using TLS or pinned-certificate clients. |
 | `max_alerts_per_cycle` | integer (optional) | Upper bound on the number of alerts dispatched per polling cycle (default: `100`). |
@@ -95,6 +96,32 @@ not exercising the intended path.
 | `allow_internal_webhook_urls` | boolean (optional) | Global opt-out of SSRF protection for webhook URLs, allowing internal/private addresses. Can be overridden per contract (default: `false`). |
 | `tls` | table (optional) | TLS settings for the webhook HTTP client. See [TLS settings](#tls-settings). |
 | `webhook_tls_cert_pem` | string (optional) | Path to a PEM-encoded client certificate (or CA bundle) used for webhook TLS connections. |
+
+### Horizon request budget
+
+Per-contract polling is capped by a concurrency semaphore, but total request
+volume is otherwise unbounded. Set `horizon_max_requests_per_minute` to share a
+single token bucket across every contract, so a burst cycle cannot fan out one
+request per contract at once:
+
+```toml
+horizon_max_requests_per_minute = 120
+```
+
+Behavior:
+
+- Every Horizon request (across all contracts and networks) consumes one token
+  from a shared bucket that refills at the configured rate. A small burst
+  allowance lets short cycles proceed without waiting.
+- The value is validated at `validate` time; values below the floor of `60`
+  requests per minute are rejected.
+- When Horizon answers `429 Too Many Requests`, TxWatch stretches the global
+  polling cycle interval multiplicatively (bounded by an upper limit) and
+  temporarily shrinks the token bucket capacity, then recovers gradually as
+  Horizon answers `200` again. Once requests succeed, the interval returns to
+  the configured `poll_interval_seconds`.
+- Stretched intervals are logged, and each rate-limited response is counted in
+  the `txwatch_horizon_rate_limits_total` metric.
 
 ### TLS settings
 

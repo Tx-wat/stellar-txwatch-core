@@ -140,6 +140,361 @@ url = "{receiver}"
     );
 }
 
+fn scripted_tx(account: &str, hash: &str, paging_token: &str) -> serde_json::Value {
+    serde_json::json!({
+        "_links": {},
+        "id": hash,
+        "paging_token": paging_token,
+        "successful": true,
+        "hash": hash,
+        "ledger": 1,
+        "created_at": "2024-01-01T00:00:00Z",
+        "source_account": account,
+        "source_account_sequence": "1",
+        "fee_account": account,
+        "fee_charged": "100",
+        "max_fee": "100",
+        "operation_count": 1,
+        "envelope_xdr": "",
+        "result_xdr": "",
+        "result_meta_xdr": "",
+        "fee_meta_xdr": "",
+        "memo_type": "none",
+        "signatures": [],
+        "valid_after": null,
+        "valid_before": null,
+        "fee_bump_transaction": null,
+        "inner_transaction": null,
+        "preconditions": null
+    })
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_once_dry_run_text_report_lists_contracts_rules_and_counts() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let account_a = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+    let account_b = "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+
+    // Scripted Horizon double: account_a has two transactions, account_b has one.
+    let horizon = MockServer::start().await;
+    let page_a = serde_json::json!({
+        "_links": {},
+        "_embedded": { "records": [
+            scripted_tx(account_a, "aaaa000000000000000000000000000000000000000000000000000000000001", "1"),
+            scripted_tx(account_a, "aaaa000000000000000000000000000000000000000000000000000000000002", "2"),
+        ] }
+    });
+    let page_b = serde_json::json!({
+        "_links": {},
+        "_embedded": { "records": [
+            scripted_tx(account_b, "bbbb000000000000000000000000000000000000000000000000000000000001", "1"),
+        ] }
+    });
+    Mock::given(method("GET"))
+        .and(path(format!("/accounts/{}/transactions", account_a)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(page_a))
+        .mount(&horizon)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/accounts/{}/transactions", account_b)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(page_b))
+        .mount(&horizon)
+        .await;
+
+    let receiver = MockServer::start().await;
+
+    let config_path = env::temp_dir().join(format!(
+        "txwatch_dry_run_report_text_{}.toml",
+        std::process::id()
+    ));
+    let config = format!(
+        r#"
+horizon_url = "{horizon}"
+poll_interval_seconds = 1
+
+[[rules]]
+name = "rule-a"
+account = "{account_a}"
+
+[[rules]]
+name = "rule-b"
+account = "{account_b}"
+
+[[notifiers]]
+name = "receiver"
+type = "webhook"
+url = "{receiver}"
+"#,
+        horizon = horizon.uri(),
+        account_a = account_a,
+        account_b = account_b,
+        receiver = receiver.uri(),
+    );
+    fs::write(&config_path, &config).unwrap();
+
+    let output = txwatch_bin()
+        .arg("--config")
+        .arg(&config_path)
+        .args(["watch", "--poll-once", "--dry-run", "--report", "text"])
+        .output()
+        .expect("failed to run txwatch");
+    let _ = fs::remove_file(&config_path);
+
+    assert!(
+        output.status.success(),
+        "dry-run report should succeed, stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("rule-a"), "text report should list rule-a:\n{}", stdout);
+    assert!(stdout.contains("rule-b"), "text report should list rule-b:\n{}", stdout);
+    assert!(stdout.contains(account_a), "text report should list contract a:\n{}", stdout);
+    assert!(stdout.contains(account_b), "text report should list contract b:\n{}", stdout);
+
+    // Per-contract transaction counts and per-rule match counts.
+    let line_a = stdout
+        .lines()
+        .find(|line| line.contains("rule-a"))
+        .unwrap_or_else(|| panic!("no line for rule-a in report:\n{}", stdout));
+    assert!(
+        line_a.contains('2'),
+        "rule-a should report 2 matched transactions, got: {}",
+        line_a
+    );
+    let line_b = stdout
+        .lines()
+        .find(|line| line.contains("rule-b"))
+        .unwrap_or_else(|| panic!("no line for rule-b in report:\n{}", stdout));
+    assert!(
+        line_b.contains('1'),
+        "rule-b should report 1 matched transaction, got: {}",
+        line_b
+    );
+
+    let receiver_requests = receiver.received_requests().await.unwrap_or_default();
+    assert!(
+        receiver_requests.is_empty(),
+        "dry-run report must send zero receiver requests, got {}",
+        receiver_requests.len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_once_dry_run_json_report_is_schema_stable() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let account_a = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+    let account_b = "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+
+    let horizon = MockServer::start().await;
+    let page_a = serde_json::json!({
+        "_links": {},
+        "_embedded": { "records": [
+            scripted_tx(account_a, "aaaa000000000000000000000000000000000000000000000000000000000001", "1"),
+            scripted_tx(account_a, "aaaa000000000000000000000000000000000000000000000000000000000002", "2"),
+        ] }
+    });
+    let page_b = serde_json::json!({
+        "_links": {},
+        "_embedded": { "records": [
+            scripted_tx(account_b, "bbbb000000000000000000000000000000000000000000000000000000000001", "1"),
+        ] }
+    });
+    Mock::given(method("GET"))
+        .and(path(format!("/accounts/{}/transactions", account_a)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(page_a))
+        .mount(&horizon)
+        .await;
+    Mock::given(method("GET"))
+        .and(path(format!("/accounts/{}/transactions", account_b)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(page_b))
+        .mount(&horizon)
+        .await;
+
+    let receiver = MockServer::start().await;
+
+    let config_path = env::temp_dir().join(format!(
+        "txwatch_dry_run_report_json_{}.toml",
+        std::process::id()
+    ));
+    let config = format!(
+        r#"
+horizon_url = "{horizon}"
+poll_interval_seconds = 1
+
+[[rules]]
+name = "rule-a"
+account = "{account_a}"
+
+[[rules]]
+name = "rule-b"
+account = "{account_b}"
+
+[[notifiers]]
+name = "receiver"
+type = "webhook"
+url = "{receiver}"
+"#,
+        horizon = horizon.uri(),
+        account_a = account_a,
+        account_b = account_b,
+        receiver = receiver.uri(),
+    );
+    fs::write(&config_path, &config).unwrap();
+
+    let output = txwatch_bin()
+        .arg("--config")
+        .arg(&config_path)
+        .args(["watch", "--poll-once", "--dry-run", "--report", "json"])
+        .output()
+        .expect("failed to run txwatch");
+    let _ = fs::remove_file(&config_path);
+
+    assert!(
+        output.status.success(),
+        "dry-run json report should succeed, stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|err| panic!("stdout should be valid JSON ({}):\n{}", err, stdout));
+
+    // Documented stable top-level fields.
+    assert!(report.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false), "report.dry_run should be true:\n{}", stdout);
+    assert!(report.get("contracts").and_then(|v| v.as_array()).is_some(), "report.contracts should be an array:\n{}", stdout);
+    assert!(report.get("failed_contracts").and_then(|v| v.as_u64()).is_some(), "report.failed_contracts should be a number:\n{}", stdout);
+
+    let contracts = report["contracts"].as_array().unwrap();
+    assert_eq!(contracts.len(), 2, "expected two contracts in report:\n{}", stdout);
+
+    let find_contract = |name: &str| {
+        contracts
+            .iter()
+            .find(|c| c.get("name").and_then(|v| v.as_str()) == Some(name))
+            .unwrap_or_else(|| panic!("contract '{}' missing from report:\n{}", name, stdout))
+    };
+
+    let contract_a = find_contract("rule-a");
+    assert_eq!(contract_a["account"].as_str(), Some(account_a));
+    assert_eq!(contract_a["transactions"].as_u64(), Some(2), "contract a should report 2 transactions:\n{}", stdout);
+    assert_eq!(contract_a["failed"].as_bool(), Some(false));
+    let rules_a = contract_a["rules"].as_array().expect("contract a rules array");
+    assert_eq!(rules_a.len(), 1);
+    assert_eq!(rules_a[0]["name"].as_str(), Some("rule-a"));
+    assert_eq!(rules_a[0]["matches"].as_u64(), Some(2), "rule-a should report 2 matches:\n{}", stdout);
+
+    let contract_b = find_contract("rule-b");
+    assert_eq!(contract_b["account"].as_str(), Some(account_b));
+    assert_eq!(contract_b["transactions"].as_u64(), Some(1), "contract b should report 1 transaction:\n{}", stdout);
+    assert_eq!(contract_b["failed"].as_bool(), Some(false));
+    let rules_b = contract_b["rules"].as_array().expect("contract b rules array");
+    assert_eq!(rules_b.len(), 1);
+    assert_eq!(rules_b[0]["name"].as_str(), Some("rule-b"));
+    assert_eq!(rules_b[0]["matches"].as_u64(), Some(1), "rule-b should report 1 match:\n{}", stdout);
+
+    assert_eq!(report["failed_contracts"].as_u64(), Some(0));
+
+    let receiver_requests = receiver.received_requests().await.unwrap_or_default();
+    assert!(
+        receiver_requests.is_empty(),
+        "dry-run json report must send zero receiver requests, got {}",
+        receiver_requests.len()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_once_dry_run_report_exit_code_stays_keyed_to_failures() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let account_ok = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+    let account_bad = "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+
+    let horizon_ok = MockServer::start().await;
+    let page_ok = serde_json::json!({
+        "_links": {},
+        "_embedded": { "records": [
+            scripted_tx(account_ok, "cccc000000000000000000000000000000000000000000000000000000000001", "1"),
+        ] }
+    });
+    Mock::given(method("GET"))
+        .and(path(format!("/accounts/{}/transactions", account_ok)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(page_ok))
+        .mount(&horizon_ok)
+        .await;
+
+    let horizon_bad = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path(format!("/accounts/{}/transactions", account_bad)))
+        .respond_with(ResponseTemplate::new(500))
+        .mount(&horizon_bad)
+        .await;
+
+    let config_path = env::temp_dir().join(format!(
+        "txwatch_dry_run_report_partial_{}.toml",
+        std::process::id()
+    ));
+    let config = format!(
+        r#"
+horizon_url = "{ok}"
+
+[[rules]]
+name = "ok"
+account = "{account_ok}"
+
+[[rules]]
+name = "bad"
+account = "{account_bad}"
+test_horizon_base_url = "{bad}"
+"#,
+        ok = horizon_ok.uri(),
+        bad = horizon_bad.uri(),
+        account_ok = account_ok,
+        account_bad = account_bad,
+    );
+    fs::write(&config_path, &config).unwrap();
+
+    let output = txwatch_bin()
+        .arg("--config")
+        .arg(&config_path)
+        .args(["watch", "--poll-once", "--dry-run", "--report", "json"])
+        .output()
+        .expect("failed to run txwatch");
+    let _ = fs::remove_file(&config_path);
+
+    let code = output.status.code();
+    assert!(
+        code.is_some() && code != Some(0),
+        "expected non-zero exit on partial failure, got {:?}\nstderr:\n{}",
+        code,
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let report: serde_json::Value = serde_json::from_str(&stdout)
+        .unwrap_or_else(|err| panic!("stdout should be valid JSON ({}):\n{}", err, stdout));
+    assert_eq!(report["failed_contracts"].as_u64(), Some(1), "report should count one failed contract:\n{}", stdout);
+
+    let contracts = report["contracts"].as_array().unwrap();
+    let ok_contract = contracts
+        .iter()
+        .find(|c| c.get("name").and_then(|v| v.as_str()) == Some("ok"))
+        .expect("ok contract present");
+    assert_eq!(ok_contract["transactions"].as_u64(), Some(1));
+    assert_eq!(ok_contract["failed"].as_bool(), Some(false));
+
+    let bad_contract = contracts
+        .iter()
+        .find(|c| c.get("name").and_then(|v| v.as_str()) == Some("bad"))
+        .expect("bad contract present");
+    assert_eq!(bad_contract["failed"].as_bool(), Some(true));
+}
+
 #[test]
 fn poll_once_still_validates_config_and_exits_one_when_invalid() {
     let path = env::temp_dir().join("txwatch_poll_once_invalid_config.toml");
