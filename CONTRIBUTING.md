@@ -252,6 +252,31 @@ Run the command tests when the CLI builds:
 cargo test --locked -p txwatch --test schema
 ```
 
+## Generated documentation
+
+The alert-rule tables and payload field lists in `README.md` and
+`docs/alert-rules.md` are **generated**, not hand-maintained. They are produced
+from the `list-rules` catalogue command output and the payload golden fixtures.
+Do not edit these tables by hand — any manual edit will be overwritten and will
+fail CI.
+
+Regenerate the documentation snippets from the repository root:
+
+```bash
+make docs
+```
+
+Verify that the committed snippets match the regenerated output (this is what
+CI runs):
+
+```bash
+make docs-check
+```
+
+If `make docs-check` fails, run `make docs` and commit the updated files
+together with your change. CI fails on drift between the committed snippets and
+the regenerated output.
+
 ## Dependency checks
 
 CI runs [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) on every pull

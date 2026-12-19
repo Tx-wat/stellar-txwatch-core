@@ -125,6 +125,13 @@ enum Command {
     /// Print JSON Schema for AppConfig (no config file is required)
     Schema,
 
+    /// Print the rule catalogue (rule type, label, required fields, description) as JSON
+    ListRules,
+
+    /// Print generated documentation snippets (rule table, payload fields, config defaults)
+    /// as JSON. Used by `make docs` to keep README and docs/alert-rules.md in sync.
+    DocsSnippets,
+
     /// Start the polling engine (watches all contracts in the config)
     Watch {
         /// Do not actually send webhooks; only log matched rules

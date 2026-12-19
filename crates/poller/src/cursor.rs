@@ -42,6 +42,12 @@ pub struct ContractState {
     /// Remaining poll intervals to skip before polling resumes.
     #[serde(default)]
     pub skip_remaining: u32,
+    /// Last paging token that was successfully flushed to `cursor_file`.
+    ///
+    /// `None` means the contract has never been flushed (or the cursor file
+    /// predates this field); in that case the lag is reported as zero.
+    #[serde(default)]
+    pub last_flushed_token: Option<String>,
 }
 
 fn default_token() -> String {
@@ -55,6 +61,7 @@ impl Default for ContractState {
             consecutive_failures: 0,
             skip_intervals: 0,
             skip_remaining: 0,
+            last_flushed_token: None,
         }
     }
 }
@@ -68,6 +75,30 @@ impl ContractState {
     /// Whether the circuit breaker is currently open (polling should be skipped).
     pub fn is_skipped(&self) -> bool {
         self.skip_remaining > 0
+    }
+
+    /// Distance (in paging tokens / transactions) between the newest
+    /// in-memory token and the token last flushed to disk.
+    ///
+    /// Returns `0` when the token has never been flushed, when either token is
+    /// the `"now"` sentinel, or when the tokens are not numeric (Horizon paging
+    /// tokens are opaque strings, so a non-numeric token cannot be diffed).
+    pub fn persist_lag(&self) -> u64 {
+        let Some(flushed) = self.last_flushed_token.as_deref() else {
+            return 0;
+        };
+        if self.token == "now" || flushed == "now" {
+            return 0;
+        }
+        match (self.token.parse::<u64>(), flushed.parse::<u64>()) {
+            (Ok(current), Ok(flushed)) => current.saturating_sub(flushed),
+            _ => 0,
+        }
+    }
+
+    /// Mark the current in-memory token as flushed to disk, resetting the lag.
+    pub fn mark_flushed(&mut self) {
+        self.last_flushed_token = Some(self.token.clone());
     }
 }
 
@@ -143,6 +174,38 @@ impl CursorMap {
     /// Return the full per-contract state, if present.
     pub fn state(&self, contract_id: &str) -> Option<&ContractState> {
         self.0.get(contract_id)
+    }
+
+    /// Distance (in paging tokens / transactions) between the newest
+    /// in-memory token and the token last flushed to `cursor_file` for
+    /// `contract_id`.
+    ///
+    /// Returns `0` for unknown contracts or when the token has never been
+    /// flushed.
+    pub fn persist_lag(&self, contract_id: &str) -> u64 {
+        self.0
+            .get(contract_id)
+            .map(ContractState::persist_lag)
+            .unwrap_or(0)
+    }
+
+    /// Mark the current in-memory token for `contract_id` as flushed to disk.
+    ///
+    /// Call this after a successful `save_to_file` so the persistence-lag
+    /// gauge resets to zero.
+    pub fn mark_flushed(&mut self, contract_id: &str) {
+        if let Some(state) = self.0.get_mut(contract_id) {
+            state.mark_flushed();
+        }
+    }
+
+    /// Mark every contract's current in-memory token as flushed to disk.
+    ///
+    /// Convenience wrapper for use after a successful full-map flush.
+    pub fn mark_all_flushed(&mut self) {
+        for state in self.0.values_mut() {
+            state.mark_flushed();
+        }
     }
 
     /// Whether polling for `contract_id` should be skipped this cycle.
@@ -763,6 +826,54 @@ mod tests {
         let mut map = CursorMap::default();
         assert!(!map.migrate_alias(ID_A, "old-label"));
         assert_eq!(map.get(ID_A), "now");
+    }
+
+    #[test]
+    fn persist_lag_grows_until_flush_then_resets() {
+        let mut map = CursorMap::new_for_contracts(&[contract(ID_A)]);
+
+        // Never flushed: lag is zero.
+        assert_eq!(map.persist_lag(ID_A), 0);
+
+        map.set(ID_A, "100");
+        map.mark_flushed(ID_A);
+        assert_eq!(map.persist_lag(ID_A), 0, "lag resets after flush");
+
+        // Advance the in-memory token without flushing.
+        map.set(ID_A, "150");
+        assert_eq!(map.persist_lag(ID_A), 50);
+        map.set(ID_A, "250");
+        assert_eq!(map.persist_lag(ID_A), 150);
+
+        // Flush resets the lag again.
+        map.mark_flushed(ID_A);
+        assert_eq!(map.persist_lag(ID_A), 0);
+    }
+
+    #[test]
+    fn persist_lag_is_zero_for_unknown_or_now_tokens() {
+        let map = CursorMap::default();
+        assert_eq!(map.persist_lag(ID_A), 0);
+
+        let mut map = CursorMap::new_for_contracts(&[contract(ID_A)]);
+        map.mark_flushed(ID_A);
+        assert_eq!(map.persist_lag(ID_A), 0, "'now' sentinel has no lag");
+    }
+
+    #[test]
+    fn last_flushed_token_defaults_for_legacy_cursor_files() {
+        let tmp = std::env::temp_dir().join("txwatch_cursor_legacy_flush.json");
+        let legacy = serde_json::json!({ ID_A: "777" });
+        std::fs::write(&tmp, legacy.to_string()).unwrap();
+
+        let contracts = vec![contract(ID_A)];
+        let map = CursorMap::load_from_file(&tmp, &contracts);
+
+        let state = map.state(ID_A).unwrap();
+        assert!(state.last_flushed_token.is_none());
+        assert_eq!(map.persist_lag(ID_A), 0);
+
+        let _ = std::fs::remove_file(&tmp);
     }
 
     #[test]

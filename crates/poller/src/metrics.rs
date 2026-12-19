@@ -21,6 +21,11 @@
 //! - `txwatch_horizon_latency_seconds`  — Horizon API request duration, labelled by `endpoint`
 //! - `txwatch_webhook_latency_ms`       — webhook HTTP attempt latency in milliseconds
 //!
+//! And gauges:
+//! - `txwatch_contracts_active`         — number of configured contracts, labelled by `state` (`enabled`/`disabled`) (issue #748)
+//! - `txwatch_contracts_watched`        — number of watched contracts per network, labelled by `network` (issue #748)
+//! - `txwatch_cursor_persist_lag_txs`   — paging tokens/transactions since the last cursor flush, labelled by `contract` (issue #751)
+//!
 //! An optional HTTP `/metrics` endpoint can be started by calling [`serve_metrics`].
 //! It serves the Prometheus text exposition format on the configured bind address.
 
@@ -209,6 +214,44 @@ fn horizon_errors_total() -> &'static IntCounterVec {
     })
 }
 
+// ── Gauges ────────────────────────────────────────────────────────────────────
+
+fn contracts_active() -> &'static IntGaugeVec {
+    static G: OnceLock<IntGaugeVec> = OnceLock::new();
+    G.get_or_init(|| {
+        register_int_gauge_vec!(
+            "txwatch_contracts_active",
+            "Number of configured contracts by state (enabled/disabled) (see issue #748)",
+            &["state"]
+        )
+        .expect("register txwatch_contracts_active")
+    })
+}
+
+fn contracts_watched() -> &'static IntGaugeVec {
+    static G: OnceLock<IntGaugeVec> = OnceLock::new();
+    G.get_or_init(|| {
+        register_int_gauge_vec!(
+            "txwatch_contracts_watched",
+            "Number of watched contracts per network (see issue #748)",
+            &["network"]
+        )
+        .expect("register txwatch_contracts_watched")
+    })
+}
+
+fn cursor_persist_lag_txs() -> &'static IntGaugeVec {
+    static G: OnceLock<IntGaugeVec> = OnceLock::new();
+    G.get_or_init(|| {
+        register_int_gauge_vec!(
+            "txwatch_cursor_persist_lag_txs",
+            "Paging tokens/transactions since the last cursor flush, per contract (see issue #751)",
+            &["contract"]
+        )
+        .expect("register txwatch_cursor_persist_lag_txs")
+    })
+}
+
 /// Increment the `txwatch_transactions_total` counter by `n`.
 pub fn inc_transactions(n: u64) {
     transactions_total().inc_by(n);
@@ -312,6 +355,33 @@ pub fn inc_poll_cycle(contract: &str) {
 pub fn inc_horizon_error(status_code: u16) {
     let label = status_code.to_string();
     horizon_errors_total().with_label_values(&[label.as_str()]).inc();
+}
+
+/// Set the `txwatch_contracts_active` gauge for `state` (`enabled` or `disabled`).
+///
+/// Call this at startup and after each config reload so dashboards can track
+/// capacity against `MAX_CONTRACTS` (issue #748).
+pub fn set_contracts_active(state: &str, count: i64) {
+    contracts_active().with_label_values(&[state]).set(count);
+}
+
+/// Set the `txwatch_contracts_watched` gauge for `network`.
+///
+/// Call this at startup and after each config reload so network mix drift is
+/// visible (issue #748).
+pub fn set_contracts_watched(network: &str, count: i64) {
+    contracts_watched().with_label_values(&[network]).set(count);
+}
+
+/// Set the `txwatch_cursor_persist_lag_txs` gauge for `contract`.
+///
+/// Call this at flush cadence with the distance (in paging tokens or
+/// transactions) between the newest in-memory cursor and the last flushed
+/// cursor; it resets to 0 after a successful flush (issue #751).
+pub fn set_cursor_persist_lag(contract: &str, lag: i64) {
+    cursor_persist_lag_txs()
+        .with_label_values(&[contract])
+        .set(lag);
 }
 
 // ── /metrics HTTP endpoint ────────────────────────────────────────────────────

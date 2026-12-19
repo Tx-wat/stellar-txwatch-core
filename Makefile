@@ -1,4 +1,4 @@
-.PHONY: test clippy fmt build docker
+.PHONY: test clippy fmt build docker docs docs-check
 
 test:
 	cargo test --all
@@ -14,3 +14,29 @@ build:
 
 docker:
 	docker build -t txwatch .
+
+DOCS_GEN_DIR := docs/generated
+DOCS_GEN_TMP := $(shell mktemp -d)
+
+docs:
+	@mkdir -p $(DOCS_GEN_DIR)
+	cargo run --quiet -- list-rules --format markdown > $(DOCS_GEN_DIR)/rule-types.md
+	cargo run --quiet -- schema export --format markdown > $(DOCS_GEN_DIR)/payload-fields.md
+	cargo run --quiet -- config defaults --format markdown > $(DOCS_GEN_DIR)/config-defaults.md
+
+docs-check:
+	@set -e; \
+	tmp="$$(mktemp -d)"; \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	mkdir -p "$$tmp"; \
+	cargo run --quiet -- list-rules --format markdown > "$$tmp/rule-types.md"; \
+	cargo run --quiet -- schema export --format markdown > "$$tmp/payload-fields.md"; \
+	cargo run --quiet -- config defaults --format markdown > "$$tmp/config-defaults.md"; \
+	status=0; \
+	for f in rule-types.md payload-fields.md config-defaults.md; do \
+		if ! diff -u "$(DOCS_GEN_DIR)/$$f" "$$tmp/$$f"; then \
+			echo "docs drift detected in $(DOCS_GEN_DIR)/$$f; run 'make docs' to regenerate" >&2; \
+			status=1; \
+		fi; \
+	done; \
+	exit $$status

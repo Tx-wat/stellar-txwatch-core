@@ -142,6 +142,17 @@ fn spawn_body_receiver(
     status_line: &'static str,
     response_body: &'static str,
 ) -> (String, JoinHandle<(HashMap<String, String>, Vec<u8>)>) {
+    spawn_ack_receiver(status_line, response_body, None)
+}
+
+/// Accepts one HTTP request on a loopback port, replies with the given status
+/// line, optional extra response header (`(name, value)`), and response body,
+/// returning the lowercased request headers together with the raw request body.
+fn spawn_ack_receiver(
+    status_line: &'static str,
+    response_body: &'static str,
+    extra_header: Option<(&'static str, &'static str)>,
+) -> (String, JoinHandle<(HashMap<String, String>, Vec<u8>)>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let url = format!("http://{}/webhook", listener.local_addr().unwrap());
 
@@ -170,8 +181,12 @@ fn spawn_body_receiver(
 
         let mut body = vec![0u8; content_length];
         reader.read_exact(&mut body).unwrap();
+        let extra = match extra_header {
+            Some((name, value)) => format!("{name}: {value}\r\n"),
+            None => String::new(),
+        };
         let response = format!(
-            "{status_line}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
+            "{status_line}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{response_body}",
             response_body.len()
         );
         reader.get_mut().write_all(response.as_bytes()).unwrap();
