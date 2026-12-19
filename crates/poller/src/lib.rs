@@ -1382,6 +1382,72 @@ mod tests {
         ));
     }
 
+    /// #644: a recorded alert suppresses repeats strictly inside the window.
+    #[test]
+    fn alert_cooldown_suppresses_within_window() {
+        let started = Instant::now();
+        let mut cooldowns = AlertCooldowns::default();
+        cooldowns.record("AnyTransaction", started);
+
+        assert!(cooldowns.is_active("AnyTransaction", 30, started));
+        assert!(cooldowns.is_active("AnyTransaction", 30, started + Duration::from_secs(29)));
+    }
+
+    /// #644: once the window has elapsed the rule is allowed to fire again.
+    #[test]
+    fn alert_cooldown_reallows_after_window_expiry() {
+        let started = Instant::now();
+        let mut cooldowns = AlertCooldowns::default();
+        cooldowns.record("AnyTransaction", started);
+
+        let after_expiry = started + Duration::from_secs(30);
+        assert!(!cooldowns.is_active("AnyTransaction", 30, after_expiry));
+
+        // Recording again restarts the window from the new timestamp.
+        cooldowns.record("AnyTransaction", after_expiry);
+        assert!(cooldowns.is_active("AnyTransaction", 30, after_expiry + Duration::from_secs(1)));
+        assert!(!cooldowns.is_active("AnyTransaction", 30, after_expiry + Duration::from_secs(30)));
+    }
+
+    /// #644: cooldowns for different rule types are tracked independently.
+    #[test]
+    fn alert_cooldown_is_independent_per_rule_type() {
+        let started = Instant::now();
+        let mut cooldowns = AlertCooldowns::default();
+        cooldowns.record("AnyTransaction", started);
+
+        assert!(cooldowns.is_active("AnyTransaction", 60, started + Duration::from_secs(1)));
+        assert!(!cooldowns.is_active("FunctionCalled", 60, started + Duration::from_secs(1)));
+
+        cooldowns.record("FunctionCalled", started + Duration::from_secs(1));
+        assert!(cooldowns.is_active("FunctionCalled", 60, started + Duration::from_secs(2)));
+        // The first rule's window is unaffected by the second rule's record.
+        assert!(cooldowns.is_active("AnyTransaction", 60, started + Duration::from_secs(2)));
+    }
+
+    /// #644: cooldown state is keyed per contract, so one contract's alert does
+    /// not suppress another contract's alert for the same rule type.
+    #[test]
+    fn alert_cooldown_is_independent_per_contract() {
+        let started = Instant::now();
+        let mut cooldowns_by_contract: HashMap<String, AlertCooldowns> = HashMap::new();
+
+        cooldowns_by_contract
+            .entry("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string())
+            .or_default()
+            .record("AnyTransaction", started);
+
+        let other = cooldowns_by_contract
+            .entry("CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_string())
+            .or_default();
+
+        assert!(!other.is_active("AnyTransaction", 60, started + Duration::from_secs(1)));
+        assert!(cooldowns_by_contract
+            .get("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+            .unwrap()
+            .is_active("AnyTransaction", 60, started + Duration::from_secs(1)));
+    }
+
     fn ops_page(function_name: &str) -> serde_json::Value {
         serde_json::json!({
             "_embedded": {
@@ -1643,6 +1709,118 @@ mod tests {
         assert_eq!(txs, 3);
         assert_eq!(alerts, 2, "the first alert for each rule type should be sent");
         assert_eq!(suppressed, 4, "later alerts of either rule type should be suppressed");
+    }
+
+    /// #644: a second matching transaction inside the cooldown window yields zero
+    /// webhooks while the first still delivered one, and the suppression is
+    /// surfaced through `txwatch_alerts_suppressed_total` with the contract label.
+    #[tokio::test]
+    async fn alert_cooldown_suppresses_second_tx_in_window_and_counts_it() {
+        let server = MockServer::start().await;
+        let receiver = MockServer::start().await;
+
+        let tx_page = |hash: &str, token: &str| {
+            serde_json::json!({
+                "_embedded": {
+                    "records": [{
+                        "hash": hash,
+                        "created_at": "2024-06-01T10:00:00Z",
+                        "successful": true,
+                        "paging_token": token,
+                        "operations": [{ "type": "invoke_host_function", "function": "withdraw" }]
+                    }]
+                }
+            })
+        };
+
+        // First poll cycle serves the first transaction; second cycle serves the second.
+        Mock::given(method("GET"))
+            .and(path_regex("/accounts/.*/transactions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(tx_page("cooltx1", "1")))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("/accounts/.*/transactions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(tx_page("cooltx2", "2")))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("/accounts/.*/transactions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(empty_page()))
+            .mount(&server)
+            .await;
+
+        // Exactly one webhook: the first transaction. The second is suppressed.
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&receiver)
+            .await;
+
+        let client = Client::new();
+        let mut contract = make_contract(
+            "cooled-contract",
+            CONTRACT_ID,
+            Network::Testnet,
+            &format!("{}/hook", receiver.uri()),
+            vec![AlertRule::AnyTransaction],
+            Some(server.uri()),
+        );
+        contract.alert_cooldown_secs = Some(60);
+
+        let mut cursors = HashMap::from([(contract.contract_id.clone(), "now".to_string())]);
+        let mut cooldowns = AlertCooldowns::default();
+
+        #[cfg(feature = "metrics")]
+        let suppressed_before = counter_value_with_label(
+            "txwatch_alerts_suppressed_total",
+            "contract",
+            "cooled-contract",
+        );
+
+        // Cycle 1: first matching transaction delivers a webhook.
+        let (txs1, alerts1, suppressed1) = poll_contract_with_cooldowns(
+            &client,
+            &client,
+            &contract,
+            &mut cursors,
+            &mut cooldowns,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(txs1, 1);
+        assert_eq!(alerts1, 1, "first matching transaction should deliver one webhook");
+        assert_eq!(suppressed1, 0);
+
+        // Cycle 2: second matching transaction inside the window is suppressed.
+        let (txs2, alerts2, suppressed2) = poll_contract_with_cooldowns(
+            &client,
+            &client,
+            &contract,
+            &mut cursors,
+            &mut cooldowns,
+            false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(txs2, 1);
+        assert_eq!(alerts2, 0, "second matching transaction inside the window must not alert");
+        assert_eq!(suppressed2, 1, "the suppressed alert must be counted, not dropped silently");
+
+        #[cfg(feature = "metrics")]
+        assert_eq!(
+            counter_value_with_label(
+                "txwatch_alerts_suppressed_total",
+                "contract",
+                "cooled-contract",
+            ) - suppressed_before,
+            1.0,
+            "suppression must increment txwatch_alerts_suppressed_total with the contract label"
+        );
     }
 
     #[tokio::test]
@@ -2261,6 +2439,27 @@ mod tests {
             .iter()
             .find(|family| family.get_name() == name)
             .and_then(|family| family.get_metric().first().map(|m| m.get_counter().get_value()))
+            .unwrap_or(0.0)
+    }
+
+    /// Reads a counter's current value for a specific label pair from the default
+    /// Prometheus registry.
+    #[cfg(feature = "metrics")]
+    fn counter_value_with_label(name: &str, label_key: &str, label_value: &str) -> f64 {
+        prometheus::gather()
+            .iter()
+            .find(|family| family.get_name() == name)
+            .and_then(|family| {
+                family
+                    .get_metric()
+                    .iter()
+                    .find(|m| {
+                        m.get_label()
+                            .iter()
+                            .any(|l| l.get_name() == label_key && l.get_value() == label_value)
+                    })
+                    .map(|m| m.get_counter().get_value())
+            })
             .unwrap_or(0.0)
     }
 

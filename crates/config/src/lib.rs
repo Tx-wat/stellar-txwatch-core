@@ -2227,6 +2227,38 @@ webhook_url = "https://example.com/hook"
     }
 
     #[test]
+    fn rejects_unknown_webhook_rule_filter_entry_with_contract_label() {
+        let mut c = valid_contract();
+        c.label = "FilteredContract".into();
+        c.webhook_rule_filter = vec!["HighFee".into(), "HighFeee".into()];
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("FilteredContract"), "got: {}", err);
+        assert!(err.contains("webhook_rule_filter"), "got: {}", err);
+        assert!(err.contains("HighFeee"), "got: {}", err);
+    }
+
+    #[test]
+    fn accepts_known_webhook_rule_filter_entries() {
+        let mut c = valid_contract();
+        c.webhook_rule_filter = vec![
+            "AnyTransaction".into(),
+            "TransactionFailed".into(),
+            "InsufficientFunds".into(),
+            "SorobanInvocation".into(),
+            "LargeTransfer".into(),
+            "FunctionCalled".into(),
+            "FunctionCallCount".into(),
+            "AdminFunctionCalled".into(),
+            "HighFee".into(),
+            "SourceAccountMatch".into(),
+            "MultiSigThreshold".into(),
+            "TimeWindow".into(),
+            "LedgerSequenceRange".into(),
+        ];
+        assert!(c.validate().is_ok());
+    }
+
+    #[test]
     fn accepts_valid_https_horizon_url() {
         let mut c = valid_contract();
         c.horizon_url = Some("https://my-private-horizon.example.com".into());
@@ -3500,6 +3532,29 @@ mod issue_regressions {
         "#;
         let err = toml::from_str::<AppConfig>(raw).unwrap_err().to_string();
         assert!(err.contains("admin-watch"), "got: {err}");
+    }
+
+    #[test]
+    fn unknown_webhook_rule_filter_entry_fails_validation_naming_contract() {
+        let raw = r#"
+            poll_interval_seconds = 10
+
+            [[contracts]]
+            label = "MultiRuleContract"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            webhook_rule_filter = ["HighFee", "NotARule"]
+            rules = [
+                { type = "AnyTransaction" },
+                { type = "HighFee", threshold_stroops = 100 },
+            ]
+        "#;
+        let mut cfg: AppConfig = toml::from_str(raw).unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("MultiRuleContract"), "got: {err}");
+        assert!(err.contains("webhook_rule_filter"), "got: {err}");
+        assert!(err.contains("NotARule"), "got: {err}");
     }
 
     #[test]
