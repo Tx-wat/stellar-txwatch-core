@@ -95,25 +95,80 @@ pub enum SseEvent {
         webhook_id: Option<String>,
         /// Optional human-readable detail (e.g. error message).
         detail: Option<String>,
+        /// Number of delivery attempts made before this outcome (Issue #693).
+        /// `None` when the attempt count is not known/applicable.
+        attempts: Option<u32>,
+        /// HTTP status code of the final response, when one was received
+        /// (Issue #693). `None` for transport-level failures (timeout, DNS,
+        /// connection refused, etc.) where no response was ever received.
+        status_code: Option<u16>,
+        /// Receiver-supplied correlation id echoed back on success, if any
+        /// (Issue #693, mirrors `DeliveryResult::receiver_id`).
+        receiver_id: Option<String>,
     },
 }
 
 impl SseEvent {
-    /// Creates a successful delivery event.
+    /// Creates a successful delivery event with no outcome details.
     pub fn delivery_success(webhook_id: Option<String>, detail: Option<String>) -> Self {
         SseEvent::Delivery {
             delivery_status: DeliveryStatus::Success,
             webhook_id,
             detail,
+            attempts: None,
+            status_code: None,
+            receiver_id: None,
         }
     }
 
-    /// Creates a failed delivery event.
+    /// Creates a failed delivery event with no outcome details.
     pub fn delivery_failed(webhook_id: Option<String>, detail: Option<String>) -> Self {
         SseEvent::Delivery {
             delivery_status: DeliveryStatus::Failed,
             webhook_id,
             detail,
+            attempts: None,
+            status_code: None,
+            receiver_id: None,
+        }
+    }
+
+    /// Creates a successful delivery event carrying the full outcome details
+    /// from a [`txwatch_notifier::DeliveryResult`] (Issue #693): attempt
+    /// count, final HTTP status, and any receiver-supplied correlation id.
+    pub fn delivery_success_with_outcome(
+        webhook_id: Option<String>,
+        attempts: u32,
+        status_code: u16,
+        receiver_id: Option<String>,
+    ) -> Self {
+        SseEvent::Delivery {
+            delivery_status: DeliveryStatus::Success,
+            webhook_id,
+            detail: None,
+            attempts: Some(attempts),
+            status_code: Some(status_code),
+            receiver_id,
+        }
+    }
+
+    /// Creates a failed delivery event carrying outcome details (Issue #693):
+    /// the number of attempts made and the final HTTP status code, when one
+    /// was received (a transport-level failure such as a timeout never gets
+    /// a status code, so `status_code` is `None` in that case).
+    pub fn delivery_failed_with_outcome(
+        webhook_id: Option<String>,
+        detail: Option<String>,
+        attempts: Option<u32>,
+        status_code: Option<u16>,
+    ) -> Self {
+        SseEvent::Delivery {
+            delivery_status: DeliveryStatus::Failed,
+            webhook_id,
+            detail,
+            attempts,
+            status_code,
+            receiver_id: None,
         }
     }
 
@@ -135,6 +190,9 @@ impl SseEvent {
                 delivery_status,
                 webhook_id,
                 detail,
+                attempts,
+                status_code,
+                receiver_id,
             } => {
                 let status = match delivery_status {
                     DeliveryStatus::Success => "success",
@@ -146,6 +204,15 @@ impl SseEvent {
                 }
                 if let Some(detail) = detail {
                     data.push_str(&format!(",\"detail\":{}", json_string(detail)));
+                }
+                if let Some(attempts) = attempts {
+                    data.push_str(&format!(",\"attempts\":{}", attempts));
+                }
+                if let Some(status_code) = status_code {
+                    data.push_str(&format!(",\"status_code\":{}", status_code));
+                }
+                if let Some(receiver_id) = receiver_id {
+                    data.push_str(&format!(",\"receiver_id\":{}", json_string(receiver_id)));
                 }
                 data.push('}');
                 format!("event: {}\ndata: {}\n\n", delivery_status.event_name(), data)
@@ -533,6 +600,34 @@ mod tests {
         assert!(frame.contains("\"delivery_status\":\"success\""));
         assert!(frame.contains("\"webhook_id\":\"wh-1\""));
         assert!(frame.ends_with("\n\n"));
+    }
+
+    #[test]
+    fn delivery_success_with_outcome_includes_attempts_status_and_receiver_id() {
+        let event = SseEvent::delivery_success_with_outcome(
+            Some("wh-1".to_string()),
+            2,
+            200,
+            Some("recv-42".to_string()),
+        );
+        let frame = event.to_sse_frame();
+        assert!(frame.contains("\"attempts\":2"));
+        assert!(frame.contains("\"status_code\":200"));
+        assert!(frame.contains("\"receiver_id\":\"recv-42\""));
+    }
+
+    #[test]
+    fn delivery_failed_with_outcome_omits_status_code_on_transport_failure() {
+        let event = SseEvent::delivery_failed_with_outcome(
+            Some("wh-1".to_string()),
+            Some("connection timed out".to_string()),
+            Some(3),
+            None,
+        );
+        let frame = event.to_sse_frame();
+        assert!(frame.contains("\"attempts\":3"));
+        assert!(!frame.contains("\"status_code\""));
+        assert!(frame.contains("\"detail\":\"connection timed out\""));
     }
 
     #[test]
