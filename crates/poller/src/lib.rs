@@ -18,7 +18,7 @@ use tokio::sync::{oneshot, watch};
 use tracing::{debug, error, info, warn};
 use txwatch_config::{AppConfig, WatchedContract};
 use txwatch_notifier::{build_tls_client, send_webhook_with_headers};
-use txwatch_rules::{evaluate, EnrichedTransaction, HorizonTransaction};
+use txwatch_rules::{evaluate, extract_soroban_details, EnrichedTransaction, HorizonOperation, HorizonTransaction};
 
 // ── Circuit breaker ───────────────────────────────────────────────────────────
 
@@ -96,17 +96,6 @@ pub mod metrics;
 pub use metrics::serve_metrics;
 
 // ── Horizon response shapes ───────────────────────────────────────────────────
-
-/// Horizon operation record — we only need the fields relevant to Soroban.
-#[derive(Deserialize)]
-struct HorizonOperation {
-    #[serde(rename = "type")]
-    op_type: String,
-    /// Present on `invoke_host_function` operations.
-    function: Option<String>,
-    /// Present on `payment` operations (string, e.g. "1000.0000000").
-    amount: Option<String>,
-}
 
 /// A Horizon transaction record that may include inline operations via `join=operations`.
 /// The transaction fields come from `txwatch_rules::HorizonTransaction`; only `operations` is added here.
@@ -1251,6 +1240,7 @@ fn reset_idle_counter(contract_id: &str) {
 /// Parse a Horizon amount string (e.g. `"1000.1234567"`) into stroops using integer
 /// arithmetic only. Returns `None` for anything other than a plain decimal with at
 /// most 7 fractional digits, rather than silently rounding.
+#[allow(dead_code)]
 fn parse_xlm_to_stroops(amount: &str) -> Option<u64> {
     const STROOPS_PER_XLM: u64 = 10_000_000;
     const FRACTION_DIGITS: usize = 7;
@@ -1269,32 +1259,6 @@ fn parse_xlm_to_stroops(amount: &str) -> Option<u64> {
     };
 
     whole_stroops.checked_add(fraction_stroops)
-}
-
-/// Extract Soroban details from a slice of already-fetched operations.
-/// Used for both inline (join=operations) and separately-fetched operations.
-fn extract_soroban_details(ops: Vec<HorizonOperation>) -> (Vec<String>, Option<u64>) {
-    let mut function_names: Vec<String> = Vec::new();
-    let mut total_stroops: u64 = 0;
-    let mut has_payment = false;
-
-    for op in ops {
-        if op.op_type == "invoke_host_function" {
-            if let Some(f) = op.function {
-                function_names.push(f);
-            }
-        }
-        if op.op_type == "payment" {
-            if let Some(amt_str) = op.amount {
-                if let Some(stroops) = parse_xlm_to_stroops(&amt_str) {
-                    total_stroops = total_stroops.saturating_add(stroops);
-                    has_payment = true;
-                }
-            }
-        }
-    }
-
-    (function_names, if has_payment { Some(total_stroops) } else { None })
 }
 
 /// Fetch operations for a single transaction from Horizon.
