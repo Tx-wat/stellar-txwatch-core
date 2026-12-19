@@ -152,8 +152,15 @@ enum Command {
         #[arg(long)]
         poll_once: bool,
 
-        /// Optional address to bind the SSE /stream alert server (e.g. 127.0.0.1:8088)
+        /// Address to bind the combined operational endpoints (/metrics, /stream)
+        /// on a single listener (e.g. 127.0.0.1:9090). Preferred over the
+        /// deprecated --stream-addr / metrics listener flags.
         #[arg(long)]
+        ops_addr: Option<std::net::SocketAddr>,
+
+        /// Deprecated: use --ops-addr instead. Optional address to bind the
+        /// SSE /stream alert server (e.g. 127.0.0.1:8088)
+        #[arg(long, conflicts_with = "ops_addr")]
         stream_addr: Option<std::net::SocketAddr>,
 
         /// Optional bearer token for SSE /stream endpoint authentication
@@ -881,6 +888,7 @@ async fn main() -> Result<()> {
             dry_run,
             from_beginning,
             poll_once,
+            ops_addr,
             stream_addr,
             stream_token,
             contracts,
@@ -891,6 +899,10 @@ async fn main() -> Result<()> {
 
             if let Some(labels) = &contracts {
                 cfg.contracts.retain(|c| labels.iter().any(|l| l == &c.label));
+            }
+
+            if stream_addr.is_some() {
+                warn!("--stream-addr is deprecated; use --ops-addr to serve /metrics and /stream on one listener");
             }
 
             if poll_once {
@@ -908,7 +920,16 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
 
-            run_watch(cli.config, cfg, dry_run, from_beginning, stream_addr, stream_token).await
+            run_watch(
+                cli.config,
+                cfg,
+                dry_run,
+                from_beginning,
+                ops_addr,
+                stream_addr,
+                stream_token,
+            )
+            .await
         }
     }
 }
@@ -941,6 +962,7 @@ async fn run_watch(
     cfg: AppConfig,
     dry_run: bool,
     from_beginning: bool,
+    ops_addr: Option<std::net::SocketAddr>,
     stream_addr: Option<std::net::SocketAddr>,
     stream_token: Option<String>,
 ) -> Result<()> {
@@ -952,9 +974,29 @@ async fn run_watch(
 
     // Keep the sender alive for the lifetime of the watch loop.
     let (_alert_tx, alert_rx) = tokio::sync::broadcast::channel::<String>(256);
-    if let Some(addr) = stream_addr {
-        stream::run_sse_server(addr, stream_token, alert_rx).await?;
-    }
+
+    // Single-listener operational endpoints: /metrics (feature-gated) and /stream.
+    let ops_task = if let Some(addr) = ops_addr {
+        Some(stream::run_ops_server(
+            addr,
+            stream_token.clone(),
+            alert_rx.clone(),
+            shutdown_rx.clone(),
+        ))
+    } else {
+        None
+    };
+
+    // Legacy flag: SSE-only listener, kept for backwards compatibility.
+    let sse_task = if ops_task.is_none() {
+        if let Some(addr) = stream_addr {
+            Some(stream::run_sse_server(addr, stream_token, alert_rx))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let poller = tokio::spawn(txwatch_poller::run_with_options(
         cfg,
@@ -966,5 +1008,15 @@ async fn run_watch(
     tokio::signal::ctrl_c().await.ok();
     info!("shutdown signal received");
     let _ = shutdown_tx.send(true);
+
+    // Drain operational listeners so in-flight connections (including SSE
+    // writes) finish before the process exits.
+    if let Some(task) = ops_task {
+        task.await.context("ops server task panicked")??;
+    }
+    if let Some(task) = sse_task {
+        task.await.context("sse server task panicked")??;
+    }
+
     poller.await.context("poller task panicked")?
 }

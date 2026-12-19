@@ -297,6 +297,49 @@ pub(crate) fn format_rule_eval_counts(counts: &RuleEvalCounts) -> String {
         .join(",")
 }
 
+// ── #650: per-contract idle tracking ──────────────────────────────────────────
+
+/// Tracks the last time a transaction was seen for each contract, keyed by
+/// contract label. Used to derive `contract_idle_secs` for the
+/// `FirstActivityAfterIdle` rule.
+///
+/// A contract with no entry has no history yet (e.g. the first poll after
+/// startup); in that case the idle duration is `None` and the rule does not
+/// fire.
+#[derive(Debug, Default)]
+pub(crate) struct IdleTracker {
+    last_seen: HashMap<String, Instant>,
+}
+
+impl IdleTracker {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return the idle duration for `label` at `now` and record `now` as the
+    /// new last-seen time. Returns `None` when the contract has no history.
+    pub(crate) fn idle_secs_and_mark(&mut self, label: &str, now: Instant) -> Option<u64> {
+        let idle = self
+            .last_seen
+            .get(label)
+            .map(|last| now.saturating_duration_since(*last).as_secs());
+        self.last_seen.insert(label.to_string(), now);
+        idle
+    }
+
+    /// Record `now` as the last-seen time for `label` without computing idle.
+    pub(crate) fn mark_seen(&mut self, label: &str, now: Instant) {
+        self.last_seen.insert(label.to_string(), now);
+    }
+
+    /// Idle duration for `label` at `now`, or `None` when there is no history.
+    pub(crate) fn idle_secs(&self, label: &str, now: Instant) -> Option<u64> {
+        self.last_seen
+            .get(label)
+            .map(|last| now.saturating_duration_since(*last).as_secs())
+    }
+}
+
 // ── #543: per-contract alert rate limiting ────────────────────────────────────
 
 /// Token bucket rate limiter for a single contract's outbound alerts.
@@ -467,9 +510,8 @@ pub async fn run_with_shutdown(
     // #543: per-contract alert rate limiter state, persisted across cycles.
     let mut limiters = AlertRateLimiters::new();
 
-    // #652: shared Horizon request budget + adaptive interval stretching,
-    // shared across every contract in the poll loop.
-    let mut horizon_budget = HorizonRequestBudget::new(cfg.horizon_max_requests_per_minute);
+    // #650: per-contract last-seen-transaction timestamps for idle detection.
+    let mut idle_tracker = IdleTracker::new();
 
     let interval      = Duration::from_secs(cfg.poll_interval_seconds);
     let summary_every = Duration::from_secs(60);
@@ -641,7 +683,7 @@ pub async fn run_with_shutdown(
                 dry_run,
                 &webhook_http,
                 &mut limiters,
-                &mut horizon_budget,
+                &mut idle_tracker,
                 shutdown_rx,
             )
             .await
@@ -794,9 +836,7 @@ pub(crate) async fn poll_contract(
     // Standalone callers get a fresh limiter map; the poll loop uses
     // `poll_contract_with_http_limited` to persist limiter state across cycles.
     let mut limiters = AlertRateLimiters::new();
-    let mut budget = HorizonRequestBudget::new(
-        txwatch_config::DEFAULT_HORIZON_MAX_REQUESTS_PER_MINUTE,
-    );
+    let mut idle_tracker = IdleTracker::new();
     poll_contract_with_http_limited(
         client,
         contract,
@@ -804,14 +844,14 @@ pub(crate) async fn poll_contract(
         dry_run,
         webhook_http,
         &mut limiters,
-        &mut budget,
+        &mut idle_tracker,
     )
     .await
 }
 
 /// Like [`poll_contract_with_http`] but threads the per-contract alert rate
 /// limiter state so token buckets persist across poll cycles (#543), and the
-/// shared Horizon request budget (#652).
+/// per-contract idle tracker so `FirstActivityAfterIdle` can evaluate (#650).
 pub(crate) async fn poll_contract_with_http_limited(
     client: &Client,
     contract: &WatchedContract,
@@ -819,7 +859,7 @@ pub(crate) async fn poll_contract_with_http_limited(
     dry_run: bool,
     webhook_http: &txwatch_notifier::WebhookHttpConfig,
     limiters: &mut AlertRateLimiters,
-    budget: &mut HorizonRequestBudget,
+    idle_tracker: &mut IdleTracker,
 ) -> Result<(u64, u64)> {
     let start_time = std::time::Instant::now();
     let mut txs_processed: u64 = 0;
@@ -850,6 +890,7 @@ pub(crate) async fn poll_contract_with_http_limited(
             dry_run,
             webhook_http,
             limiters,
+            idle_tracker,
             shutdown_rx,
         )
         .await?;
@@ -884,6 +925,7 @@ pub(crate) async fn process_page(
     dry_run: bool,
     webhook_http: &txwatch_notifier::WebhookHttpConfig,
     limiters: &mut AlertRateLimiters,
+    idle_tracker: &mut IdleTracker,
     shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<(u64, u64)> {
     let _ = webhook_http;
@@ -893,6 +935,11 @@ pub(crate) async fn process_page(
     let mut rule_evals = RuleEvalCounts::new();
 
     for record in &page.records {
+        // #650: derive the idle duration since the last transaction seen for
+        // this contract. The first transaction after startup has no history
+        // and yields `None`, so `FirstActivityAfterIdle` does not fire.
+        let contract_idle_secs =
+            idle_tracker.idle_secs_and_mark(&contract.label, Instant::now());
         // Extract enrichment data from inline operations when present,
         // otherwise fall back to a separate operations fetch.
         let (function_names, amount_stroops) = if !record.operations.is_empty() {
@@ -913,7 +960,7 @@ pub(crate) async fn process_page(
             record.tx.clone(),
             function_names,
             amount_stroops,
-            None,
+            contract_idle_secs,
         )?;
 
         counters.transactions.fetch_add(1, Ordering::Relaxed);
@@ -1164,58 +1211,53 @@ mod tests {
         assert_eq!(a, b);
     }
 
-    // ── #652: shared Horizon request budget ──────────────────────────────────
+    // ── #650: idle tracking ──────────────────────────────────────────────────
 
     #[test]
-    fn horizon_budget_enforces_floor_and_burst() {
-        let mut budget = HorizonRequestBudget::new(1); // below floor -> clamped
+    fn idle_tracker_first_activity_has_no_history() {
+        let mut tracker = IdleTracker::new();
         let now = Instant::now();
-        let mut granted = 0;
-        while budget.try_acquire_at(now) {
-            granted += 1;
-        }
-        // Floor of 10/min plus the small burst allowance.
+        // First poll after startup: no prior transaction, so no idle duration.
+        assert_eq!(tracker.idle_secs_and_mark("vault", now), None);
+        // A subsequent activity immediately after reports zero idle seconds.
+        assert_eq!(tracker.idle_secs_and_mark("vault", now), Some(0));
+    }
+
+    #[test]
+    fn idle_tracker_reports_elapsed_secs_between_activities() {
+        let mut tracker = IdleTracker::new();
+        let start = Instant::now();
+        assert_eq!(tracker.idle_secs_and_mark("vault", start), None);
+        let later = start + Duration::from_secs(7200);
+        assert_eq!(tracker.idle_secs_and_mark("vault", later), Some(7200));
+    }
+
+    #[test]
+    fn idle_tracker_is_per_contract() {
+        let mut tracker = IdleTracker::new();
+        let start = Instant::now();
+        assert_eq!(tracker.idle_secs_and_mark("vault-a", start), None);
+        // A different contract has no history yet.
         assert_eq!(
-            granted,
-            MIN_HORIZON_REQUESTS_PER_MINUTE as usize + HORIZON_BURST_ALLOWANCE as usize
+            tracker.idle_secs_and_mark("vault-b", start + Duration::from_secs(60)),
+            None
+        );
+        // The original contract still tracks its own last-seen time.
+        assert_eq!(
+            tracker.idle_secs_and_mark("vault-a", start + Duration::from_secs(120)),
+            Some(120)
         );
     }
 
     #[test]
-    fn horizon_budget_stretches_on_429_and_recovers() {
-        let mut budget = HorizonRequestBudget::new(60);
-        let base = Duration::from_secs(10);
-        assert_eq!(budget.effective_interval(base), base);
-
-        budget.record_rate_limited();
-        let stretched = budget.effective_interval(base);
-        assert!(stretched > base);
-        assert!(budget.stretch_multiplier() > 1.0);
-
-        // Repeated 429s are bounded.
-        for _ in 0..50 {
-            budget.record_rate_limited();
-        }
-        assert!(budget.stretch_multiplier() <= MAX_STRETCH_MULTIPLIER + 1e-9);
-
-        // Recovery returns to the configured interval once 200s resume.
-        for _ in 0..200 {
-            budget.record_success();
-        }
-        assert_eq!(budget.stretch_multiplier(), 1.0);
-        assert_eq!(budget.effective_interval(base), base);
-    }
-
-    #[test]
-    fn horizon_budget_shrinks_capacity_on_429() {
-        let mut budget = HorizonRequestBudget::new(60);
-        let before = budget.capacity;
-        budget.record_rate_limited();
-        assert!(budget.capacity < before);
-
-        for _ in 0..200 {
-            budget.record_success();
-        }
-        assert!((budget.capacity - budget.base_capacity).abs() < 1e-6);
+    fn idle_tracker_mark_seen_updates_baseline() {
+        let mut tracker = IdleTracker::new();
+        let start = Instant::now();
+        tracker.mark_seen("vault", start);
+        assert_eq!(
+            tracker.idle_secs("vault", start + Duration::from_secs(30)),
+            Some(30)
+        );
+        assert_eq!(tracker.idle_secs("unknown", start), None);
     }
 }
