@@ -144,6 +144,13 @@ contract label and current cursor when a poll finds nothing new.
 
 TxWatch requires **Rust 1.75** or higher (`rust-version = "1.75"`).
 
+## Cargo feature flags
+
+TxWatch's crates expose optional Cargo features (`metrics` for Prometheus
+metrics, `schema` for config JSON Schema generation). See
+[`docs/features.md`](docs/features.md) for the full matrix of flags, which
+crates they touch, and which combinations CI checks.
+
 ---
 
 ## Docker
