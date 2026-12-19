@@ -1423,7 +1423,7 @@ mod tests {
         }
     }
 
-    const CONTRACT_ID: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const CONTRACT_ID: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
 
     /// Issue #23: when Horizon returns inline operations via join=operations,
     /// the poller must parse them correctly without making a separate /operations request.
@@ -1470,7 +1470,7 @@ mod tests {
         let client = Client::new();
         let contract = WatchedContract {
             label:       "test".into(),
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
             network:     Network::Testnet,
             rules:       vec![AlertRule::FunctionCalled { function_name: "withdraw".into() }],
             webhook_url: format!("{}/hook", receiver.uri()),
@@ -1545,7 +1545,7 @@ mod tests {
         let client = Client::new();
         let contract = WatchedContract {
             label:       "capped".into(),
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
             network:     Network::Testnet,
             rules:       vec![AlertRule::AnyTransaction],
             webhook_url: format!("{}/hook", receiver.uri()),
@@ -1762,7 +1762,7 @@ mod tests {
             .await;
 
         let client = Client::new();
-        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
         let mut cursors: HashMap<String, String> = HashMap::new();
         cursors.insert(contract_id.to_string(), "now".to_string());
 
@@ -1807,7 +1807,7 @@ mod tests {
             .await;
 
         let client = Client::new();
-        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
         let mut cursors: HashMap<String, String> = HashMap::new();
         cursors.insert(contract_id.to_string(), "12345".to_string());
 
@@ -1855,7 +1855,7 @@ mod tests {
             .await;
 
         let client = Client::new();
-        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
         let mut cursors: HashMap<String, String> = HashMap::new();
         cursors.insert(contract_id.to_string(), "now".to_string());
 
@@ -1916,7 +1916,7 @@ mod tests {
             .await;
 
         let client = Client::new();
-        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
         let mut cursors: HashMap<String, String> = HashMap::new();
         cursors.insert(contract_id.to_string(), "now".to_string());
 
@@ -2083,7 +2083,7 @@ mod tests {
             .await;
 
         let client      = Client::new();
-        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
         let mut cursors: HashMap<String, String> = HashMap::new();
         cursors.insert(contract_id.to_string(), "now".to_string());
 
@@ -2176,7 +2176,7 @@ mod tests {
             contracts: vec![
                 WatchedContract {
                     label:       "Contract A".into(),
-                    contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                    contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
                     network:     txwatch_config::Network::Testnet,
                     rules:       vec![txwatch_config::AlertRule::AnyTransaction],
                     webhook_url: "https://hooks.example.com/a".into(),
@@ -2199,7 +2199,7 @@ mod tests {
                 },
                 WatchedContract {
                     label:       "Contract B".into(),
-                    contract_id: "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into(),
+                    contract_id: "CAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQMCJ".into(),
                     network:     txwatch_config::Network::Mainnet,
                     rules:       vec![txwatch_config::AlertRule::AnyTransaction],
                     webhook_url: "https://hooks.example.com/b".into(),
@@ -2312,7 +2312,7 @@ mod tests {
         let client   = Client::new();
         let contract = WatchedContract {
             label:       "Contract".into(),
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
             network:     Network::Testnet,
             rules:       vec![AlertRule::AnyTransaction],
             webhook_url: format!("{}/hooks", receiver.uri()),
@@ -2458,7 +2458,7 @@ mod tests {
         let client = Client::new();
         let contract = WatchedContract {
             label:       "Contract".into(),
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
             network:     Network::Testnet,
             rules:       vec![AlertRule::AnyTransaction],
             webhook_url: format!("{}/hooks", receiver.uri()),

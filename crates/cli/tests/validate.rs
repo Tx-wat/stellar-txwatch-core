@@ -11,7 +11,7 @@ poll_interval_seconds = 10
 
 [[contracts]]
 label       = "Test Contract"
-contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
 network     = "testnet"
 webhook_url = "https://hooks.example.com/test"
 
@@ -37,7 +37,7 @@ poll_interval_seconds = 3601
 
 [[contracts]]
 label       = "Test Contract"
-contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
 network     = "testnet"
 webhook_url = "https://hooks.example.com/test"
 
@@ -50,7 +50,7 @@ poll_interval_seconds = 10
 
 [[contracts]]
 label       = "Alpha Contract"
-contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
 network     = "testnet"
 webhook_url = "https://hooks.example.com/alpha"
 
@@ -59,7 +59,7 @@ webhook_url = "https://hooks.example.com/alpha"
 
 [[contracts]]
 label       = "Beta Contract"
-contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+contract_id = "CAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQMCJ"
 network     = "mainnet"
 webhook_url = "https://hooks.example.com/beta"
 
@@ -109,11 +109,11 @@ fn validate_prints_all_contract_labels_ids_and_rule_counts() {
 
     // Both contract IDs must appear.
     assert!(
-        stdout.contains("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        stdout.contains("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"),
         "expected Alpha contract_id in output"
     );
     assert!(
-        stdout.contains("CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
+        stdout.contains("CAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQMCJ"),
         "expected Beta contract_id in output"
     );
 
@@ -129,7 +129,7 @@ poll_interval_seconds = 10
 
 [[contracts]]
 label       = "Test Contract"
-contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
 network     = "testnet"
 webhook_url = "https://hooks.example.com/test"
 
@@ -157,14 +157,14 @@ webhook_url = "https://hooks.example.com/test"
         "  contracts             : 1\n",
         "\n",
         "  [Stellar Testnet] Test Contract\n",
-        "    contract_id  : CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n",
+        "    contract_id  : CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4\n",
         "    webhook_url  : https://hooks.example.com/test\n",
         "    secret       : none\n",
         "    rules        : 2\n",
         "      - AnyTransaction\n",
         "      - TransactionFailed\n",
         "    horizon      : https://horizon-testnet.stellar.org\n",
-        "    explorer     : https://stellar.expert/explorer/testnet/contract/CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\n"
+        "    explorer     : https://stellar.expert/explorer/testnet/contract/CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4\n"
     );
 
     assert_eq!(stdout, expected);
@@ -242,7 +242,7 @@ poll_interval_seconds = 10
 
 [[contracts]]
 label       = "Test Contract"
-contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
 network     = "testnet"
 webhook_url = "https://hooks.example.com/test"
 horizon_url = "ws://horizon-testnet.stellar.org"
@@ -256,7 +256,7 @@ poll_interval_seconds = 10
 
 [[contracts]]
 label       = "Test Contract"
-contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
 network     = "testnet"
 webhook_url = "https://hooks.example.com/test"
 horizon_url = "https://horizon-mirror.example.com"

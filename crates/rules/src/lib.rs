@@ -1096,7 +1096,7 @@ mod tests {
     fn run(rules: &[AlertRule], tx: &EnrichedTransaction) -> Vec<AlertPayload> {
         evaluate(
             "Label",
-            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
             &Network::Testnet,
             "https://horizon-testnet.stellar.org",
             "https://stellar.expert/explorer/testnet",
@@ -1155,7 +1155,7 @@ mod tests {
         assert_eq!(payloads.len(), 1);
         assert_eq!(
             payloads[0].contract_id,
-            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
         );
         assert_eq!(payloads[0].contract_type, ContractType::Soroban);
         let json = serde_json::to_value(&payloads[0]).unwrap();
@@ -1185,7 +1185,7 @@ mod tests {
     fn alert_payload_new_derives_contract_type_from_contract_id() {
         let tx = make_tx(true, &[], None);
         for (contract_id, expected) in [
-            ("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", ContractType::Soroban),
+            ("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4", ContractType::Soroban),
             ("GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", ContractType::Classic),
         ] {
             let ctx = PayloadContext {
@@ -1223,7 +1223,7 @@ mod tests {
     fn alert_payload_new_populates_all_documented_fields() {
         let ctx = PayloadContext {
             label: "Label",
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
             network: "testnet",
             horizon_base: "https://horizon-testnet.stellar.org",
             explorer_base: "https://stellar.expert/explorer/testnet",
@@ -1240,7 +1240,7 @@ mod tests {
         let payload = AlertPayload::new(&ctx, &tx, &AlertRule::AnyTransaction);
 
         assert_eq!(payload.label, "Label");
-        assert_eq!(payload.contract_id, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        assert_eq!(payload.contract_id, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4");
         assert_eq!(payload.contract_type, ContractType::Soroban);
         assert_eq!(payload.network, "testnet");
         assert_eq!(payload.rule_type, "AnyTransaction");
@@ -1303,7 +1303,7 @@ mod tests {
     fn alert_payload_new_populates_fields_from_context_and_transaction() {
         let ctx = PayloadContext {
             label: "Label",
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
             network: "testnet",
             horizon_base: "https://horizon-testnet.stellar.org",
             explorer_base: "https://stellar.expert/explorer/testnet",
@@ -1343,7 +1343,7 @@ mod tests {
         let tx = make_tx(false, &[], None);
         let payloads = evaluate(
             "Label",
-            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
             "testnet",
             "https://horizon-testnet.stellar.org",
             "https://stellar.expert/explorer/testnet",
@@ -1833,7 +1833,7 @@ mod tests {
                 signer_count: None,
             };
             let mut payloads = evaluate(
-                "L", "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "L", "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
                 "testnet", horizon_base, explorer_base,
                 &[AlertRule::AnyTransaction], None, &tx,
             );
@@ -1862,7 +1862,7 @@ mod tests {
         let tx = make_tx(true, &[], None);
         let ctx = PayloadContext {
             label: "TestContract",
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
             network: "testnet",
             horizon_base: "https://horizon-testnet.stellar.org/",
             explorer_base: "https://stellar.expert/explorer/testnet/",
@@ -2072,7 +2072,7 @@ mod tests {
 
         // Direct eval_rule call surfaces the overflow as an Err.
         let mut tracker = SuccessRateTracker::new();
-        let err = eval_rule(&rule, &tx, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", &mut tracker)
+        let err = eval_rule(&rule, &tx, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4", &mut tracker)
             .expect_err("overflowing threshold_xlm must be an eval-time error");
         assert!(
             err.to_string().contains("overflow"),
@@ -2221,7 +2221,7 @@ mod tests {
         assert_eq!(enriched.memo.as_deref(), Some("order-1234"));
 
         let payloads = evaluate(
-            "L", "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "L", "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
             "testnet", "https://horizon-testnet.stellar.org",
             "https://stellar.expert/explorer/testnet",
             &[AlertRule::AnyTransaction], &enriched,
@@ -2413,7 +2413,7 @@ mod tests {
         ] {
             let payload = AlertPayload::builder(
                 "x",
-                "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
                 network,
                 "AnyTransaction",
                 "AnyTransaction",
@@ -2430,7 +2430,7 @@ mod tests {
     fn alert_payload_serialises_to_valid_json_with_all_fields_present() {
         let payload = AlertPayload::builder(
             "My Contract",
-            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
             Network::Testnet,
             "LargeTransfer",
             "LargeTransfer(>=10000XLM)",
@@ -2453,7 +2453,7 @@ mod tests {
         let obj = json.as_object().expect("AlertPayload should serialize to a JSON object");
 
         assert_eq!(obj["label"].as_str(), Some("My Contract"));
-        assert_eq!(obj["contract_id"].as_str(), Some("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+        assert_eq!(obj["contract_id"].as_str(), Some("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"));
         assert_eq!(obj["contract_type"].as_str(), Some("soroban"));
         assert_eq!(obj["network"].as_str(), Some("testnet"));
         assert_eq!(obj["rule_type"].as_str(), Some("LargeTransfer"));
