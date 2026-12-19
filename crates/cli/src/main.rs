@@ -205,6 +205,18 @@ enum Command {
         /// HTTP request timeout in seconds
         #[arg(long, default_value_t = 15)]
         timeout: u64,
+
+        /// Gzip-compress the request body, as a real contract would with
+        /// `webhook_compress = true` (Issue #695). Exercises the same
+        /// `Content-Encoding: gzip` delivery path used by the poller.
+        #[arg(long)]
+        compress: bool,
+
+        /// Send `batch` synthetic alerts as a single batched payload (sharing
+        /// one transaction hash), exercising the same batching path used when
+        /// `batch_alerts_per_tx = true` (Issue #695). Defaults to 1 (unbatched).
+        #[arg(long, default_value_t = 1)]
+        batch: usize,
     },
 
     /// Import a contract watchlist from a JSON file and write a TOML config
@@ -694,18 +706,16 @@ async fn main() -> Result<()> {
             Ok(())
         }
 
-        Command::TestWebhook { url, label, secret, timeout } => {
+        Command::TestWebhook { url, label, secret, timeout, compress, batch } => {
+            if batch == 0 {
+                anyhow::bail!("--batch must be >= 1");
+            }
+
             let cfg = AppConfig::from_file(&cli.config)
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
             let first_contract = cfg.contracts.first().ok_or_else(|| {
                 anyhow::anyhow!("config has no contracts; cannot derive network for test-webhook")
             })?;
-            let payload = test_payload_with_network(
-                &label,
-                &url,
-                &first_contract.network,
-                first_contract.network.horizon_base_url(),
-            );
 
             // Prefer the explicit --secret flag, otherwise fall back to the
             // webhook_secret configured for the first contract.
@@ -721,10 +731,67 @@ async fn main() -> Result<()> {
                 .build()
                 .context("failed to build HTTP client")?;
 
-            info!(url = %url, timeout_secs = timeout, "sending test webhook");
-            send_webhook_once(&client, &url, &payload, secret.as_deref())
+            info!(url = %url, timeout_secs = timeout, compress, batch, "sending test webhook");
+
+            if batch > 1 {
+                // Build `batch` synthetic payloads that all share one transaction hash
+                // (Issue #695), exercising the same group_by_transaction/send_batched_webhook
+                // path the poller uses when `batch_alerts_per_tx = true`.
+                let payloads: Vec<_> = (0..batch)
+                    .map(|i| {
+                        let mut p = test_payload_with_network(
+                            &label,
+                            &url,
+                            &first_contract.network,
+                            first_contract.network.horizon_base_url(),
+                        );
+                        p.rule_type = format!("TestWebhookBatch{i}");
+                        p.rule_triggered = p.rule_type.clone();
+                        p
+                    })
+                    .collect();
+                let batches = txwatch_notifier::group_by_transaction(&payloads);
+                let batch_payload = batches.first().context("failed to build batched test payload")?;
+                let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+                std::mem::forget(_shutdown_tx);
+                txwatch_notifier::send_batched_webhook(&client, &url, batch_payload, secret.as_deref(), shutdown_rx)
+                    .await
+                    .with_context(|| format!("batched test webhook to '{}' failed", url))?;
+                println!(
+                    "Test webhook delivered successfully to {} (batched, {} rules, {})",
+                    url,
+                    batch_payload.rule_count,
+                    if secret.is_some() { "signed" } else { "unsigned" }
+                );
+                return Ok(());
+            }
+
+            let payload = test_payload_with_network(
+                &label,
+                &url,
+                &first_contract.network,
+                first_contract.network.horizon_base_url(),
+            );
+
+            if compress {
+                let (_shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+                std::mem::forget(_shutdown_tx);
+                txwatch_notifier::send_webhook_with_headers(
+                    &client,
+                    &url,
+                    &payload,
+                    secret.as_deref(),
+                    &std::collections::HashMap::new(),
+                    true,
+                    shutdown_rx,
+                )
                 .await
-                .with_context(|| format!("test webhook to '{}' failed", url))?;
+                .with_context(|| format!("compressed test webhook to '{}' failed", url))?;
+            } else {
+                send_webhook_once(&client, &url, &payload, secret.as_deref())
+                    .await
+                    .with_context(|| format!("test webhook to '{}' failed", url))?;
+            }
 
             match secret.as_deref() {
                 Some(s) => {
@@ -732,12 +799,17 @@ async fn main() -> Result<()> {
                     let signature = txwatch_notifier::sign_payload(s, &body);
                     println!("X-TxWatch-Signature: {}", signature);
                     println!(
-                        "Test webhook delivered successfully to {} (signed with HMAC-SHA256)",
-                        url
+                        "Test webhook delivered successfully to {} (signed with HMAC-SHA256{})",
+                        url,
+                        if compress { ", gzip-compressed" } else { "" }
                     );
                 }
                 None => {
-                    println!("Test webhook delivered successfully to {} (unsigned)", url);
+                    println!(
+                        "Test webhook delivered successfully to {} (unsigned{})",
+                        url,
+                        if compress { ", gzip-compressed" } else { "" }
+                    );
                 }
             }
             Ok(())
