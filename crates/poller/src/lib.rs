@@ -1008,8 +1008,14 @@ async fn poll_contract_with_cooldowns(
             poll_base, contract.contract_id, page_cursor
         );
 
-        let response = client
-            .get(&url)
+        // Issue #685: a per-contract Horizon timeout overrides the shared HTTP
+        // client's default timeout for this request only; other contracts
+        // sharing the same client keep using the client-level timeout.
+        let mut request = client.get(&url);
+        if let Some(secs) = contract.horizon_timeout_secs {
+            request = request.timeout(Duration::from_secs(secs));
+        }
+        let response = request
             .send()
             .await
             .with_context(|| format!("GET {} failed", url))?;
