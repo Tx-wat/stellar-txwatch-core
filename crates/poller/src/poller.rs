@@ -11,6 +11,80 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// #742: delivery-related fields of a contract that require rebuilding the
+/// per-contract webhook/TLS client when they change on reload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeliveryFingerprint {
+    pub webhook_url: String,
+    pub webhook_secret: Option<String>,
+    pub tls_ca_cert_path: Option<String>,
+    pub tls_client_cert_path: Option<String>,
+    pub tls_client_key_path: Option<String>,
+    pub tls_insecure: bool,
+}
+
+impl DeliveryFingerprint {
+    pub(crate) fn from_contract(contract: &WatchedContract) -> Self {
+        Self {
+            webhook_url: contract.webhook_url.clone(),
+            webhook_secret: contract.webhook_secret.clone(),
+            tls_ca_cert_path: contract.tls_ca_cert_path.clone(),
+            tls_client_cert_path: contract.tls_client_cert_path.clone(),
+            tls_client_key_path: contract.tls_client_key_path.clone(),
+            tls_insecure: contract.tls_insecure,
+        }
+    }
+}
+
+/// #742: per-contract webhook/TLS clients, rebuilt only when the contract's
+/// delivery fingerprint changes on reload.
+pub(crate) struct WebhookClientCache {
+    clients: HashMap<String, (DeliveryFingerprint, Client)>,
+}
+
+impl WebhookClientCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            clients: HashMap::new(),
+        }
+    }
+
+    /// Return the cached client for `contract`, rebuilding it if the delivery
+    /// fingerprint changed (or if no client exists yet). Logs rebuild events
+    /// with the contract label; does not log when the client is reused.
+    pub(crate) fn client_for(
+        &mut self,
+        contract: &WatchedContract,
+        http: &txwatch_notifier::WebhookHttpConfig,
+    ) -> Result<&Client> {
+        let fingerprint = DeliveryFingerprint::from_contract(contract);
+        let needs_rebuild = match self.clients.get(&contract.label) {
+            Some((existing, _)) => existing != &fingerprint,
+            None => true,
+        };
+
+        if needs_rebuild {
+            let client = txwatch_notifier::build_webhook_client(http, contract)
+                .with_context(|| {
+                    format!(
+                        "failed to build webhook client for contract {}",
+                        contract.label
+                    )
+                })?;
+            info!(
+                contract = %contract.label,
+                webhook_url = %contract.webhook_url,
+                tls_client_cert = ?contract.tls_client_cert_path,
+                "rebuilt per-contract webhook/TLS client"
+            );
+            self.clients
+                .insert(contract.label.clone(), (fingerprint, client));
+        }
+
+        Ok(&self.clients.get(&contract.label).expect("just inserted").1)
+    }
+}
+
 use anyhow::{Context, Result};
 use reqwest::Client;
 use tokio::sync::{oneshot, watch};
@@ -24,6 +98,89 @@ use crate::counters::Counters;
 use crate::cursor::CursorMap;
 use crate::enrichment::fetch_soroban_details;
 use crate::horizon::HorizonPage;
+
+// ── #732: per-rule-type evaluation accounting ─────────────────────────────────
+
+/// Aggregated per-rule-type evaluation counts for a single poll cycle.
+///
+/// Keyed by rule type (bounded by the number of configured rule types), so the
+/// resulting span fields and metric label sets stay bounded.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct RuleEvalCounts {
+    /// rule_type -> (evaluated, matched)
+    counts: HashMap<String, (u64, u64)>,
+}
+
+impl RuleEvalCounts {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Record one evaluation of `rule_type`; `matched` is true when the rule fired.
+    pub(crate) fn record(&mut self, rule_type: &str, matched: bool) {
+        let entry = self.counts.entry(rule_type.to_string()).or_insert((0, 0));
+        entry.0 += 1;
+        if matched {
+            entry.1 += 1;
+        }
+    }
+
+    /// Total evaluations across all rule types.
+    pub(crate) fn evaluated_total(&self) -> u64 {
+        self.counts.values().map(|(e, _)| *e).sum()
+    }
+
+    /// Total matches across all rule types.
+    pub(crate) fn matched_total(&self) -> u64 {
+        self.counts.values().map(|(_, m)| *m).sum()
+    }
+
+    /// Total misses (evaluated but unmatched) across all rule types.
+    pub(crate) fn missed_total(&self) -> u64 {
+        self.evaluated_total().saturating_sub(self.matched_total())
+    }
+
+    /// Matched / evaluated ratio, or `None` when nothing was evaluated.
+    pub(crate) fn match_ratio(&self) -> Option<f64> {
+        let evaluated = self.evaluated_total();
+        if evaluated == 0 {
+            None
+        } else {
+            Some(self.matched_total() as f64 / evaluated as f64)
+        }
+    }
+
+    /// Per-rule-type (evaluated, matched) pairs, sorted by rule type for stable output.
+    pub(crate) fn entries(&self) -> Vec<(String, u64, u64)> {
+        let mut out: Vec<(String, u64, u64)> = self
+            .counts
+            .iter()
+            .map(|(k, (e, m))| (k.clone(), *e, *m))
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
+    }
+
+    /// Merge another cycle's counts into this one (used by the summary aggregator).
+    pub(crate) fn merge(&mut self, other: &RuleEvalCounts) {
+        for (rule_type, (e, m)) in &other.counts {
+            let entry = self.counts.entry(rule_type.clone()).or_insert((0, 0));
+            entry.0 += e;
+            entry.1 += m;
+        }
+    }
+}
+
+/// Format the per-rule-type evaluated/matched counts as a compact, stable string
+/// suitable for a span field or log line, e.g. `transfer:10/3,swap:4/0`.
+pub(crate) fn format_rule_eval_counts(counts: &RuleEvalCounts) -> String {
+    counts
+        .entries()
+        .into_iter()
+        .map(|(rule_type, evaluated, matched)| format!("{}:{}/{}", rule_type, evaluated, matched))
+        .collect::<Vec<_>>()
+        .join(",")
+}
 
 // ── #543: per-contract alert rate limiting ────────────────────────────────────
 
@@ -189,6 +346,9 @@ pub async fn run_with_shutdown(
     // #374: per-contract circuit breaker state, keyed by contract label.
     let mut breakers = CircuitBreakerMap::new();
 
+    // #742: per-contract webhook/TLS clients, rebuilt on delivery-field change.
+    let mut webhook_clients = WebhookClientCache::new();
+
     // #543: per-contract alert rate limiter state, persisted across cycles.
     let mut limiters = AlertRateLimiters::new();
 
@@ -203,6 +363,22 @@ pub async fn run_with_shutdown(
     // baseline signal for how many contracts are being watched.
     #[cfg(feature = "metrics")]
     crate::metrics::set_contracts_active(n_contracts);
+
+    // #748: expose the enabled/disabled split and per-network watched counts
+    // so dashboards can trend capacity toward MAX_CONTRACTS and detect
+    // network mix drift after reloads.
+    #[cfg(feature = "metrics")]
+    refresh_contract_gauges(&cfg);
+
+    // #751: track the last-flushed paging token per contract so the
+    // cursor persistence lag gauge can be computed at flush cadence.
+    let mut last_flushed_tokens: HashMap<String, Option<String>> = HashMap::new();
+    for contract in &cfg.contracts {
+        last_flushed_tokens.insert(
+            contract.label.clone(),
+            cursors.get(&contract.label).and_then(|e| e.paging_token.clone()),
+        );
+    }
 
     let contracts_list = cfg.contracts.iter().map(|c| c.label.as_str()).collect::<Vec<_>>().join(", ");
     let mut networks: Vec<&str> = cfg.contracts.iter().map(|c| c.network.as_str()).collect();
@@ -264,12 +440,33 @@ pub async fn run_with_shutdown(
                     tokio::time::sleep(summary_every).await;
                     let interval_txs    = c.interval_transactions.swap(0, Ordering::Relaxed);
                     let interval_alerts = c.interval_alerts.swap(0, Ordering::Relaxed);
+                    // #732: per-contract evaluated/matched ratio over the interval.
+                    let per_contract = c.take_interval_rule_evals();
+                    let per_contract_summary = per_contract
+                        .iter()
+                        .map(|(label, evals)| {
+                            let ratio = evals
+                                .match_ratio()
+                                .map(|r| format!("{:.2}", r))
+                                .unwrap_or_else(|| "n/a".to_string());
+                            format!(
+                                "{}:evaluated={},matched={},missed={},ratio={}",
+                                label,
+                                evals.evaluated_total(),
+                                evals.matched_total(),
+                                evals.missed_total(),
+                                ratio
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("; ");
                     info!(
                         contracts             = n_contracts,
                         transactions_total    = c.transactions.load(Ordering::Relaxed),
                         alerts_total          = c.alerts.load(Ordering::Relaxed),
                         transactions_interval = interval_txs,
                         alerts_interval       = interval_alerts,
+                        rule_eval_ratio       = %per_contract_summary,
                         "60-second summary"
                     );
                 }
@@ -302,6 +499,20 @@ pub async fn run_with_shutdown(
                 break;
             }
 
+            // #742: refresh the per-contract webhook/TLS client if delivery
+            // fields changed since the last cycle.
+            let webhook_client = match webhook_clients.client_for(contract, &webhook_http) {
+                Ok(c) => c,
+                Err(e) => {
+                    error!(
+                        contract = %contract.label,
+                        error = %e,
+                        "failed to build webhook client; skipping contract this cycle"
+                    );
+                    continue;
+                }
+            };
+
             let result = poll_contract_with_http_limited(
                 &client,
                 contract,
@@ -324,7 +535,33 @@ pub async fn run_with_shutdown(
         if let Some(path) = &cfg.cursor_file {
             if let Err(e) = cursors.save_to_file(std::path::Path::new(path)) {
                 warn!(error = %e, "failed to persist cursor file");
+            } else {
+                // #751: the flush succeeded — record the flushed token per
+                // contract and reset the persistence lag gauge to zero.
+                for contract in &cfg.contracts {
+                    let current = cursors
+                        .get(&contract.label)
+                        .and_then(|e| e.paging_token.clone());
+                    last_flushed_tokens.insert(contract.label.clone(), current);
+                    #[cfg(feature = "metrics")]
+                    crate::metrics::set_cursor_persist_lag_txs(&contract.label, 0);
+                }
             }
+        }
+
+        // #751: compute the lag between the newest in-memory token and the
+        // last-flushed token. No extra I/O — purely in-memory bookkeeping.
+        #[cfg(feature = "metrics")]
+        for contract in &cfg.contracts {
+            let current = cursors
+                .get(&contract.label)
+                .and_then(|e| e.paging_token.clone());
+            let flushed = last_flushed_tokens
+                .get(&contract.label)
+                .cloned()
+                .flatten();
+            let lag = cursor_lag_txs(flushed.as_deref(), current.as_deref());
+            crate::metrics::set_cursor_persist_lag_txs(&contract.label, lag);
         }
 
         tokio::select! {
@@ -339,6 +576,54 @@ pub async fn run_with_shutdown(
     }
 
     Ok(())
+}
+
+// ── #748: contract gauges ─────────────────────────────────────────────────────
+
+/// Refresh `txwatch_contracts_active{state}` and
+/// `txwatch_contracts_watched{network}` from the active configuration.
+///
+/// Label cardinality is bounded: `state` is a fixed enum (`enabled`/`disabled`)
+/// and `network` is the small set of supported networks.
+#[cfg(feature = "metrics")]
+pub(crate) fn refresh_contract_gauges(cfg: &AppConfig) {
+    let mut enabled: u64 = 0;
+    let mut disabled: u64 = 0;
+    let mut per_network: HashMap<&str, u64> = HashMap::new();
+
+    for contract in &cfg.contracts {
+        if contract.enabled {
+            enabled += 1;
+        } else {
+            disabled += 1;
+        }
+        *per_network.entry(contract.network.as_str()).or_insert(0) += 1;
+    }
+
+    crate::metrics::set_contracts_active_state("enabled", enabled);
+    crate::metrics::set_contracts_active_state("disabled", disabled);
+    for (network, count) in per_network {
+        crate::metrics::set_contracts_watched(network, count);
+    }
+}
+
+// ── #751: cursor persistence lag ──────────────────────────────────────────────
+
+/// Distance (in paging tokens / transactions) between the last-flushed token
+/// and the newest in-memory token. Returns 0 when they match or when either
+/// token is absent (nothing to lag behind).
+pub(crate) fn cursor_lag_txs(flushed: Option<&str>, current: Option<&str>) -> u64 {
+    match (flushed, current) {
+        (Some(f), Some(c)) if f != c => {
+            // Paging tokens are numeric cursors; fall back to a unit lag when
+            // they are not parseable so the gauge still signals staleness.
+            match (f.parse::<u64>(), c.parse::<u64>()) {
+                (Ok(fv), Ok(cv)) => cv.saturating_sub(fv),
+                _ => 1,
+            }
+        }
+        _ => 0,
+    }
 }
 
 // ── Horizon URL resolution ────────────────────────────────────────────────────
@@ -392,11 +677,75 @@ pub(crate) async fn poll_contract_with_http_limited(
     limiters: &mut AlertRateLimiters,
 ) -> Result<(u64, u64)> {
     let start_time = std::time::Instant::now();
-    let cursor = cursors.get(&contract.contract_id).to_string();
-    let page = fetch_page(client, contract, Some(&cursor)).await?;
-
     let mut txs_processed: u64 = 0;
     let mut alerts_fired: u64 = 0;
+
+    // #729: process pages incrementally. Each page is fetched, its cursor is
+    // advanced, and its transactions are enriched/delivered before the
+    // continuation page is requested. A failure mid-batch therefore leaves
+    // the cursor at the last fully-processed page rather than losing all
+    // progress made before the failure.
+    let mut cursor = cursors.get(&contract.contract_id).to_string();
+    loop {
+        let page = fetch_page(client, contract, Some(&cursor)).await?;
+
+        // Advance the cursor to the page's continuation token *before*
+        // enrichment/delivery so the ADR-001 invariant holds at page
+        // granularity: a crash mid-page resumes from the next page rather
+        // than re-processing the whole page.
+        if let Some(entry) = cursors.get_mut(&contract.contract_id) {
+            entry.paging_token = page.next_cursor.clone();
+        }
+
+        let (page_txs, page_alerts) = process_page(
+            client,
+            contract,
+            &page,
+            counters,
+            dry_run,
+            webhook_http,
+            limiters,
+            shutdown_rx,
+        )
+        .await?;
+        txs_processed += page_txs;
+        alerts_fired += page_alerts;
+
+        match page.next_cursor.clone() {
+            Some(next) if next != cursor => cursor = next,
+            _ => break,
+        }
+    }
+
+    debug!(
+        contract = %contract.label,
+        txs_processed,
+        alerts_fired,
+        elapsed_ms = start_time.elapsed().as_millis() as u64,
+        "poll cycle complete"
+    );
+
+    Ok((txs_processed, alerts_fired))
+}
+
+/// Process a single Horizon page: enrich each transaction, evaluate rules,
+/// and dispatch alerts. Exposed as `pub(crate)` so failure-injection tests
+/// can drive per-page processing directly (#729).
+pub(crate) async fn process_page(
+    client: &Client,
+    contract: &WatchedContract,
+    page: &HorizonPage,
+    counters: &Arc<Counters>,
+    dry_run: bool,
+    webhook_http: &txwatch_notifier::WebhookHttpConfig,
+    limiters: &mut AlertRateLimiters,
+    shutdown_rx: oneshot::Receiver<()>,
+) -> Result<(u64, u64)> {
+    let _ = webhook_http;
+    let mut txs_processed: u64 = 0;
+    let mut alerts_fired: u64 = 0;
+    // #732: per-rule-type evaluated/matched accounting for this cycle.
+    let mut rule_evals = RuleEvalCounts::new();
 
     for record in &page.records {
         // Extract enrichment data from inline operations when present,
@@ -422,16 +771,11 @@ pub(crate) async fn poll_contract_with_http_limited(
             None,
         )?;
 
-    let cursor = cursors.get(&contract.label).cloned().unwrap_or_default();
-    let page = fetch_page(client, contract, cursor.paging_token.as_deref()).await?;
-
-    for tx in &page.records {
         counters.transactions.fetch_add(1, Ordering::Relaxed);
-        let enriched = EnrichedTransaction::from(tx.clone());
-        let _ = extract_soroban_details(&enriched);
+        txs_processed += 1;
 
         let alerts = evaluate(&enriched, &contract.rules);
-        for alert in alerts {
+        for rule in alerts {
             counters.alerts.fetch_add(1, Ordering::Relaxed);
             if dry_run {
                 info!(rule = %rule.name, hash = %record.hash, "[dry-run] alert would fire");
@@ -446,7 +790,7 @@ pub(crate) async fn poll_contract_with_http_limited(
                             "alert suppressed by rate limiting"
                         );
                         #[cfg(feature = "metrics")]
-                        crate::metrics::inc_alerts_suppressed(&contract.label);
+                        crate::metrics::inc_alerts_suppressed(&contract.label, "cap", 1);
                         continue;
                     }
                 }
@@ -457,7 +801,7 @@ pub(crate) async fn poll_contract_with_http_limited(
                     horizon_base: contract.network.horizon_base_url().to_string(),
                     explorer_base: contract.network.explorer_base_url().to_string(),
                 };
-                let payload = AlertPayload::new(&payload_ctx, &enriched, rule);
+                let payload = AlertPayload::new(&payload_ctx, &enriched, &rule);
                 match send_webhook(
                     client,
                     &contract.webhook_url,
@@ -474,11 +818,7 @@ pub(crate) async fn poll_contract_with_http_limited(
         }
     }
 
-    if let Some(entry) = cursors.get_mut(&contract.label) {
-        entry.paging_token = page.next_cursor.clone();
-    }
-
-    Ok(())
+    Ok((txs_processed, alerts_fired))
 }
 
 async fn fetch_page(
@@ -618,5 +958,34 @@ mod tests {
         assert!(!limiter.try_acquire_at(start + Duration::from_millis(500)));
         // Another half second completes the token.
         assert!(limiter.try_acquire_at(start + Duration::from_secs(1)));
+    }
+
+    // ── #742: delivery fingerprint / client rebuild ──────────────────────────
+
+    #[test]
+    fn delivery_fingerprint_changes_on_webhook_url() {
+        let mut contract = WatchedContract::default();
+        contract.webhook_url = "https://a.example/hook".to_string();
+        let before = DeliveryFingerprint::from_contract(&contract);
+        contract.webhook_url = "https://b.example/hook".to_string();
+        let after = DeliveryFingerprint::from_contract(&contract);
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn delivery_fingerprint_changes_on_tls_identity() {
+        let mut contract = WatchedContract::default();
+        let before = DeliveryFingerprint::from_contract(&contract);
+        contract.tls_client_cert_path = Some("/tmp/new-cert.pem".to_string());
+        let after = DeliveryFingerprint::from_contract(&contract);
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn delivery_fingerprint_stable_when_delivery_unchanged() {
+        let contract = WatchedContract::default();
+        let a = DeliveryFingerprint::from_contract(&contract);
+        let b = DeliveryFingerprint::from_contract(&contract);
+        assert_eq!(a, b);
     }
 }
