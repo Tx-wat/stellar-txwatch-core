@@ -249,6 +249,10 @@ pub struct EnrichedTransaction {
     pub source_account: Option<String>,
     /// Ledger sequence number this transaction was included in.
     pub ledger_sequence: Option<u32>,
+    /// Seconds since the last transaction observed for this contract, as tracked
+    /// by the poller. `None` when there is no prior history (e.g. the first poll
+    /// after startup), which makes `FirstActivityAfterIdle` non-firing.
+    pub contract_idle_secs: Option<u64>,
 }
 
 impl EnrichedTransaction {
@@ -293,6 +297,7 @@ impl EnrichedTransaction {
             result_code,
             source_account: tx.source_account,
             ledger_sequence: tx.ledger,
+            contract_idle_secs: None,
         })
     }
 }
@@ -395,6 +400,11 @@ pub struct AlertPayload {
     /// and filtering. Omitted from the wire format when absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<HashMap<String, String>>,
+    /// Seconds the contract was idle before this transaction, present when the
+    /// poller had prior history for the contract. Omitted from the wire format
+    /// when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
 }
 
 // ── Rolling success-rate window ───────────────────────────────────────────────
@@ -519,6 +529,7 @@ pub fn evaluate_with_tracker(
                 ledger_sequence: tx.ledger_sequence,
                 source_account: tx.source_account.clone(),
                 tags: tags.cloned(),
+                idle_secs: tx.contract_idle_secs,
             }),
             Ok(false) => None,
             Err(e) => {
@@ -622,6 +633,19 @@ fn eval_rule(
             }
             tx.ledger_sequence
                 .map(|seq| seq >= *from && seq <= *to)
+                .unwrap_or(false)
+        }
+
+        AlertRule::FirstActivityAfterIdle { idle_hours } => {
+            if *idle_hours < 1 {
+                bail!("FirstActivityAfterIdle requires idle_hours >= 1, got {}", idle_hours);
+            }
+            let threshold_secs = idle_hours
+                .checked_mul(3600)
+                .context("idle_hours overflow when converting to seconds")?;
+            // No prior history (first poll after startup) is defined as non-firing.
+            tx.contract_idle_secs
+                .map(|idle| idle >= threshold_secs)
                 .unwrap_or(false)
         }
     })
@@ -730,6 +754,7 @@ impl AlertPayload {
             ledger_sequence: tx.ledger_sequence,
             source_account: tx.source_account.clone(),
             tags: ctx.tags.cloned(),
+            idle_secs: tx.contract_idle_secs,
         }
     }
 
@@ -772,6 +797,7 @@ impl AlertPayload {
             ledger_sequence: None,
             source_account: None,
             tags: None,
+            idle_secs: None,
         }
     }
 }
@@ -800,6 +826,7 @@ pub struct AlertPayloadBuilder {
     ledger_sequence: Option<u32>,
     source_account: Option<String>,
     tags: Option<HashMap<String, String>>,
+    idle_secs: Option<u64>,
 }
 
 #[cfg(test)]
@@ -894,6 +921,7 @@ impl AlertPayloadBuilder {
             ledger_sequence: self.ledger_sequence,
             source_account: self.source_account,
             tags: self.tags,
+            idle_secs: self.idle_secs,
         }
     }
 }
@@ -1090,6 +1118,7 @@ mod tests {
             result_code: None,
             source_account: None,
             signer_count: None,
+            contract_idle_secs: None,
         }
     }
 
@@ -1831,6 +1860,7 @@ mod tests {
                 result_code: None,
                 source_account: None,
                 signer_count: None,
+                contract_idle_secs: None,
             };
             let mut payloads = evaluate(
                 "L", "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
@@ -2661,6 +2691,59 @@ mod tests {
         let ops = vec![make_op("payment", None, Some("not-a-number"))];
         let (_, amount) = extract_soroban_details(ops);
         assert!(amount.is_none());
+    }
+
+    // ── Issue #650: FirstActivityAfterIdle ───────────────────────────────────
+
+    #[test]
+    fn first_activity_after_idle_fires_when_threshold_met() {
+        let rule = AlertRule::FirstActivityAfterIdle { idle_hours: 24 };
+        let tx = EnrichedTransaction {
+            contract_idle_secs: Some(24 * 3600),
+            ..make_tx(true, &[], None)
+        };
+        let payloads = run(&[rule], &tx);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].rule_type, "FirstActivityAfterIdle");
+        assert_eq!(payloads[0].idle_secs, Some(24 * 3600));
+    }
+
+    #[test]
+    fn first_activity_after_idle_does_not_fire_below_threshold() {
+        let rule = AlertRule::FirstActivityAfterIdle { idle_hours: 24 };
+        let tx = EnrichedTransaction {
+            contract_idle_secs: Some(24 * 3600 - 1),
+            ..make_tx(true, &[], None)
+        };
+        assert!(run(&[rule], &tx).is_empty());
+    }
+
+    #[test]
+    fn first_activity_after_idle_does_not_fire_without_history() {
+        // First poll after startup: no prior last-seen timestamp → non-firing.
+        let rule = AlertRule::FirstActivityAfterIdle { idle_hours: 1 };
+        let tx = make_tx(true, &[], None);
+        assert!(tx.contract_idle_secs.is_none());
+        assert!(run(&[rule], &tx).is_empty());
+    }
+
+    #[test]
+    fn first_activity_after_idle_rejects_zero_idle_hours() {
+        let rule = AlertRule::FirstActivityAfterIdle { idle_hours: 0 };
+        let tx = EnrichedTransaction {
+            contract_idle_secs: Some(10 * 3600),
+            ..make_tx(true, &[], None)
+        };
+        let mut tracker = SuccessRateTracker::new();
+        let err = eval_rule(
+            &rule,
+            &tx,
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            &mut tracker,
+        )
+        .expect_err("idle_hours = 0 must be rejected");
+        assert!(err.to_string().contains("idle_hours >= 1"));
+        assert!(run(&[rule], &tx).is_empty());
     }
 }
 

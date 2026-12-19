@@ -1,6 +1,12 @@
 poll_interval_seconds = 10
 # webhook_timeout_seconds = 15   # optional: per-request webhook delivery timeout in seconds (default: 15)
 # batch_alerts_per_tx = true     # optional: group alerts by transaction hash and send a single webhook POST (default: false)
+# horizon_page_size = 200        # optional: number of transactions requested per Horizon page (default: 200, valid range: 50-200)
+#                                #   Smaller pages lower peak memory and latency per request for busy contracts on
+#                                #   constrained hosts, at the cost of more requests. Larger pages reduce the number of
+#                                #   requests needed for batch catch-up runs, at the cost of higher peak memory.
+#                                #   Values outside 50-200 are rejected with a validation error naming `horizon_page_size`.
+=======
 
 # ---------------------------------------------------------------------------
 # Rule templates (optional)
