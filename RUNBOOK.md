@@ -27,7 +27,36 @@ If rate limits persist, increase `poll_interval_seconds`, reduce shared
 traffic, or switch to an endpoint with a larger quota. Check that each contract
 is catching up after the change.
 
+## Partial page-processing failures (recovery window)
+
+TxWatch collects all pages of a poll cycle before processing any transaction,
+while the cursor advances per transaction as each one is processed. A failure
+mid-batch therefore leaves a recovery window:
+
+- **Cursor state after failure.** The in-memory cursor stays at the last
+  transaction that was actually processed. Transactions on pages that were
+  fetched but not yet processed are not cursor-recorded.
+- **Retry behaviour.** On the next poll the cycle restarts from the recorded
+  cursor, so the continuation pages are re-fetched and their transactions are
+  processed again. Transactions from pages that were already processed before
+  the failure are not re-fetched.
+- **Duplicate window.** A failure on page 2 or later (fetch, enrichment, or
+  webhook delivery mid-page) means transactions on the failed page may be
+  processed twice after recovery. Deduplicate alerts using the idempotency key
+  and reconcile against the delivery log.
+- **Skip window.** If the process crashes after the cursor is persisted but
+  before the transaction's webhook is delivered, that transaction is not
+  re-processed on restart. Reconcile missed alerts separately, as with webhook
+  delivery failures.
+
+This is a known interim behaviour. Incremental per-page processing (advance
+and process each page before fetching the continuation page) removes the
+duplicate window; until it is fully rolled out, treat any mid-batch failure as
+a potential source of duplicate alerts and check the delivery log for the
+affected contract and time range.
+
 ## Config reload
+=======
 
 1. Edit a copy of the active TOML and run `txwatch --config /path/to/copy.toml validate`.
    Run it with the same environment variables as the service.

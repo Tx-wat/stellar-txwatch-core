@@ -142,6 +142,35 @@ impl CursorMap {
             .token = token.to_string();
     }
 
+    /// Advance the paging token for `contract_id` after a page has been
+    /// processed, returning the previous token.
+    ///
+    /// This is the incremental-processing counterpart to [`CursorMap::set`]:
+    /// the poller commits per-page progress before fetching the continuation
+    /// page, so a failure mid-batch leaves the cursor at the last fully
+    /// processed page rather than at the start of the batch (Issue #729).
+    pub fn advance(&mut self, contract_id: &str, token: &str) -> String {
+        let state = self.0.entry(contract_id.to_string()).or_default();
+        let previous = std::mem::replace(&mut state.token, token.to_string());
+        debug!(
+            contract = %contract_id,
+            from = %previous,
+            to = %token,
+            "advanced cursor token after page processing"
+        );
+        previous
+    }
+
+    /// Read the current paging token for `contract_id` as an owned `String`,
+    /// or `"now"` if not set.
+    ///
+    /// Convenience wrapper around [`CursorMap::get`] for call sites that need
+    /// an owned token (e.g. to build the next page request while holding a
+    /// mutable borrow of the map).
+    pub fn current_token(&self, contract_id: &str) -> String {
+        self.get(contract_id).to_string()
+    }
+
     /// Return the full per-contract state, if present.
     pub fn state(&self, contract_id: &str) -> Option<&ContractState> {
         self.0.get(contract_id)
@@ -453,6 +482,44 @@ mod tests {
         let mut map = CursorMap::new_for_contracts(&[contract(ID_A)]);
         map.set(ID_A, "12345678");
         assert_eq!(map.get(ID_A), "12345678");
+    }
+
+    #[test]
+    fn advance_returns_previous_token_and_updates_state() {
+        let mut map = CursorMap::new_for_contracts(&[contract(ID_A)]);
+        assert_eq!(map.current_token(ID_A), "now");
+
+        let previous = map.advance(ID_A, "page-1");
+        assert_eq!(previous, "now");
+        assert_eq!(map.get(ID_A), "page-1");
+        assert_eq!(map.current_token(ID_A), "page-1");
+
+        let previous = map.advance(ID_A, "page-2");
+        assert_eq!(previous, "page-1");
+        assert_eq!(map.get(ID_A), "page-2");
+    }
+
+    #[test]
+    fn advance_creates_entry_for_unknown_contract() {
+        let mut map = CursorMap::default();
+        let previous = map.advance(ID_A, "page-1");
+        assert_eq!(previous, "now");
+        assert_eq!(map.get(ID_A), "page-1");
+    }
+
+    #[test]
+    fn advance_preserves_circuit_breaker_state() {
+        let mut map = CursorMap::new_for_contracts(&[contract(ID_A)]);
+        map.record_failure(ID_A);
+        map.advance(ID_A, "page-1");
+        assert_eq!(map.state(ID_A).unwrap().consecutive_failures, 1);
+        assert_eq!(map.get(ID_A), "page-1");
+    }
+
+    #[test]
+    fn current_token_defaults_to_now_for_unknown_contract() {
+        let map = CursorMap::default();
+        assert_eq!(map.current_token(ID_A), "now");
     }
 
     #[test]

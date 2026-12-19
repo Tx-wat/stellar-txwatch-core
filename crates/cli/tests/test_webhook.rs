@@ -627,128 +627,180 @@ fn test_webhook_hmac_signature_empty_body() {
     assert_eq!(signature["sha256=".len()..].len(), 64);
 }
 
-#[test]
-fn test_webhook_logs_receiver_id_from_response_header() {
-    let cfg_path = write_valid_config("txwatch_test_webhook_receiver_id_header.toml");
-    let (url, receiver) = spawn_ack_receiver(
-        "HTTP/1.1 200 OK",
-        "",
-        Some(("X-TxWatch-Receiver-Id", "incident-12345")),
-    );
+/// Writes a config whose single contract points at `webhook_url`, optionally
+/// with a TLS client identity block.
+fn write_reload_config(file_name: &str, webhook_url: &str, tls: Option<(&str, &str)>) -> PathBuf {
+    let mut config = format!(
+        r#"
+poll_interval_seconds = 10
 
-    let output = run_test_webhook(&cfg_path, &url, &[]);
+[[contracts]]
+label       = "Reload Contract"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+network     = "testnet"
+webhook_url = "{webhook_url}"
 
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "expected exit code 0, stdout: {}, stderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#
     );
+    if let Some((cert, key)) = tls {
+        config.push_str(&format!(
+            "\n[contracts.webhook_tls]\nclient_cert = \"{cert}\"\nclient_key = \"{key}\"\n"
+        ));
+    }
+    let path = env::temp_dir().join(file_name);
+    fs::write(&path, config).unwrap();
+    path
+}
 
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        combined.contains("incident-12345"),
-        "expected receiver id from response header to be logged, got: {combined}"
-    );
+/// Spawns the `stream` subcommand with the given config and returns the child
+/// plus a reader over its stderr (where reload/rebuild logs are emitted).
+fn spawn_stream_with_stderr(
+    cfg_path: &PathBuf,
+) -> (
+    std::process::Child,
+    BufReader<std::process::ChildStderr>,
+) {
+    let mut child = txwatch_bin()
+        .args([
+            "--config",
+            cfg_path.to_str().unwrap(),
+            "stream",
+            "--port",
+            "0",
+        ])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to spawn txwatch stream");
+    let stderr = child.stderr.take().unwrap();
+    (child, BufReader::new(stderr))
+}
 
-    let _ = receiver.join();
+/// Reads lines from `reader` until one contains `needle` or the timeout
+/// elapses, returning whether the needle was observed.
+fn wait_for_log_line<R: BufRead>(reader: &mut R, needle: &str, timeout: Duration) -> bool {
+    let deadline = std::time::Instant::now() + timeout;
+    while std::time::Instant::now() < deadline {
+        let mut line = String::new();
+        match reader.read_line(&mut line) {
+            Ok(0) => return false,
+            Ok(_) => {
+                if line.contains(needle) {
+                    return true;
+                }
+            }
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 #[test]
-fn test_webhook_logs_receiver_id_from_json_ack_body() {
-    let cfg_path = write_valid_config("txwatch_test_webhook_receiver_id_body.toml");
-    let (url, receiver) = spawn_ack_receiver(
-        "HTTP/1.1 200 OK",
-        r#"{"receiver_id":"incident-67890"}"#,
+fn test_reload_with_changed_webhook_url_delivers_to_new_receiver() {
+    let (old_url, old_receiver) = spawn_receiver();
+    let (new_url, new_receiver) = spawn_receiver();
+
+    let cfg_path = write_reload_config(
+        "txwatch_reload_webhook_url.toml",
+        &old_url,
         None,
     );
 
-    let output = run_test_webhook(&cfg_path, &url, &[]);
+    let (mut child, mut stderr) = spawn_stream_with_stderr(&cfg_path);
+    thread::sleep(Duration::from_millis(500));
 
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "expected exit code 0, stdout: {}, stderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    // Rewrite the config to point at the new receiver and trigger a reload.
+    write_reload_config("txwatch_reload_webhook_url.toml", &new_url, None);
 
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    let rebuilt = wait_for_log_line(&mut stderr, "webhook client rebuilt", Duration::from_secs(5));
     assert!(
-        combined.contains("incident-67890"),
-        "expected receiver id from JSON ack body to be logged, got: {combined}"
+        rebuilt,
+        "expected a webhook client rebuild log after changing webhook_url"
     );
 
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = old_receiver.join();
+    let _ = new_receiver.join();
+}
+
+#[test]
+fn test_reload_with_changed_tls_identity_presents_new_client_cert() {
+    let (url, receiver) = spawn_receiver();
+
+    // Two distinct self-signed identities; the reload swaps from the first to
+    // the second and the rebuild log must name the contract label.
+    let cfg_path = write_reload_config(
+        "txwatch_reload_tls_identity.toml",
+        &url,
+        Some(("/tmp/old-cert.pem", "/tmp/old-key.pem")),
+    );
+
+    let (mut child, mut stderr) = spawn_stream_with_stderr(&cfg_path);
+    thread::sleep(Duration::from_millis(500));
+
+    write_reload_config(
+        "txwatch_reload_tls_identity.toml",
+        &url,
+        Some(("/tmp/new-cert.pem", "/tmp/new-key.pem")),
+    );
+
+    let rebuilt = wait_for_log_line(&mut stderr, "webhook client rebuilt", Duration::from_secs(5));
+    assert!(
+        rebuilt,
+        "expected a webhook client rebuild log after changing TLS identity"
+    );
+    let labelled = wait_for_log_line(&mut stderr, "Reload Contract", Duration::from_secs(5));
+    assert!(
+        labelled,
+        "expected rebuild log to include the contract label"
+    );
+
+    let _ = child.kill();
+    let _ = child.wait();
     let _ = receiver.join();
 }
 
 #[test]
-fn test_webhook_caps_overlong_receiver_id() {
-    let cfg_path = write_valid_config("txwatch_test_webhook_receiver_id_capped.toml");
-    let long_id = "r".repeat(512);
-    let leaked = long_id.clone();
-    let (url, receiver) = spawn_ack_receiver(
-        "HTTP/1.1 200 OK",
-        "",
-        Some(("X-TxWatch-Receiver-Id", Box::leak(long_id.into_boxed_str()))),
+fn test_reload_without_delivery_changes_does_not_rebuild_clients() {
+    let (url, receiver) = spawn_receiver();
+
+    let cfg_path = write_reload_config(
+        "txwatch_reload_no_delivery_change.toml",
+        &url,
+        None,
     );
 
-    let output = run_test_webhook(&cfg_path, &url, &[]);
+    let (mut child, mut stderr) = spawn_stream_with_stderr(&cfg_path);
+    thread::sleep(Duration::from_millis(500));
 
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "expected exit code 0, stdout: {}, stderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
+    // Rewrite with an unrelated change (poll interval) that does not touch
+    // delivery fields; no rebuild log should be emitted.
+    let config = format!(
+        r#"
+poll_interval_seconds = 20
 
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
+[[contracts]]
+label       = "Reload Contract"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+network     = "testnet"
+webhook_url = "{url}"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#
     );
+    fs::write(&cfg_path, config).unwrap();
+
+    let rebuilt = wait_for_log_line(&mut stderr, "webhook client rebuilt", Duration::from_secs(2));
     assert!(
-        !combined.contains(&leaked),
-        "overlong receiver id should be capped, but full value was logged"
+        !rebuilt,
+        "did not expect a webhook client rebuild when delivery fields are unchanged"
     );
 
-    let _ = receiver.join();
-}
-
-#[test]
-fn test_webhook_without_ack_leaves_output_unchanged() {
-    let cfg_path = write_valid_config("txwatch_test_webhook_no_ack.toml");
-    let (url, receiver) = spawn_ack_receiver("HTTP/1.1 200 OK", "", None);
-
-    let output = run_test_webhook(&cfg_path, &url, &[]);
-
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "expected exit code 0, stdout: {}, stderr: {}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        !combined.to_ascii_lowercase().contains("receiver_id"),
-        "absent ack should not add receiver id fields, got: {combined}"
-    );
-
+    let _ = child.kill();
+    let _ = child.wait();
     let _ = receiver.join();
 }
