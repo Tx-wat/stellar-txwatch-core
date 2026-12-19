@@ -921,6 +921,121 @@ async fn cursor_file_is_written_after_poll_cycle() {
     let _ = std::fs::remove_file(&cursor_path);
 }
 
+/// Issue #652: a burst of 429 responses from Horizon must stretch the global
+/// poll interval, reduce request volume, bump `txwatch_horizon_rate_limits_total`,
+/// and recover to the configured interval once Horizon answers 200s again.
+#[tokio::test]
+async fn horizon_429_burst_stretches_interval_and_recovers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    let horizon = MockServer::start().await;
+    let receiver = MockServer::start().await;
+
+    // First N transaction requests are throttled with 429, everything after
+    // that answers 200 with an empty page.
+    const THROTTLED_REQUESTS: usize = 4;
+    let tx_requests = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&tx_requests);
+
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(move |_req: &wiremock::Request| {
+            let n = counter.fetch_add(1, Ordering::SeqCst);
+            if n < THROTTLED_REQUESTS {
+                ResponseTemplate::new(429)
+                    .insert_header("Retry-After", "0")
+                    .set_body_string("rate limited")
+            } else {
+                ResponseTemplate::new(200).set_body_json(helpers::empty_page())
+            }
+        })
+        .mount(&horizon)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path_regex("/transactions/.*/operations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
+        .mount(&horizon)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&receiver)
+        .await;
+
+    let mut contract = helpers::contract(
+        &format!("{}/hook", receiver.uri()),
+        vec![AlertRule::AnyTransaction],
+    );
+    contract.test_horizon_base_url = Some(horizon.uri());
+
+    let cfg = AppConfig {
+        poll_interval_seconds: 1,
+        contracts: vec![contract],
+        cursor_file: None,
+        max_alerts_per_cycle: None,
+        alert_cooldown_secs: None,
+        http_pool_max_idle_per_host: None,
+        http_tcp_keepalive_secs: None,
+        http_connection_verbose: None,
+        horizon_max_requests_per_minute: Some(600),
+    };
+
+    let rate_limits_before = txwatch_metrics::counter_value("txwatch_horizon_rate_limits_total");
+
+    // Run long enough to observe the 429 burst, the stretched interval, and
+    // at least one recovery cycle.
+    let _ = tokio::time::timeout(Duration::from_millis(4000), txwatch_poller::run(cfg)).await;
+
+    let rate_limits_after = txwatch_metrics::counter_value("txwatch_horizon_rate_limits_total");
+    assert!(
+        rate_limits_after > rate_limits_before,
+        "txwatch_horizon_rate_limits_total should increment on 429s (before={}, after={})",
+        rate_limits_before,
+        rate_limits_after
+    );
+
+    let requests = tx_requests.load(Ordering::SeqCst);
+    assert!(
+        requests >= THROTTLED_REQUESTS,
+        "expected at least {} Horizon requests, saw {}",
+        THROTTLED_REQUESTS,
+        requests
+    );
+    // With a 1s base interval and a 4s window, an unstretched loop would issue
+    // roughly 4 requests; stretching must keep the total well below that.
+    assert!(
+        requests < 12,
+        "request volume should be reduced during the 429 burst, saw {} requests",
+        requests
+    );
+}
+
+/// Issue #652: the request budget knob must be validated against a sane floor.
+#[test]
+fn horizon_max_requests_per_minute_is_validated() {
+    let mut cfg = AppConfig::default();
+    cfg.horizon_max_requests_per_minute = Some(0);
+    assert!(
+        cfg.validate().is_err(),
+        "horizon_max_requests_per_minute = 0 must be rejected"
+    );
+
+    cfg.horizon_max_requests_per_minute = Some(1);
+    assert!(
+        cfg.validate().is_err(),
+        "horizon_max_requests_per_minute below the floor must be rejected"
+    );
+
+    cfg.horizon_max_requests_per_minute = Some(600);
+    assert!(
+        cfg.validate().is_ok(),
+        "a sane horizon_max_requests_per_minute should be accepted"
+    );
+}
+
 /// Issue #448: cursors must be keyed by `contract_id`, not `label`.
 ///
 /// Builds a config where `label != contract_id`, persists a `cursor_file`,

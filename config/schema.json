@@ -536,11 +536,15 @@
           }
         },
         "webhook_secret": {
-          "description": "Optional secret sent as X-TxWatch-Secret header on every webhook POST. Supports `${ENV_VAR}` interpolation (e.g. `webhook_secret = \"${MY_SECRET}\"`).",
+          "description": "Optional secret sent as X-TxWatch-Secret header on every webhook POST. SECRET / WRITE-ONLY: this value must never be displayed, logged, or echoed back by schema consumers. Load it via environment interpolation instead of inlining a literal, e.g. `webhook_secret = \"${MY_SECRET}\"`.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "format": "env-interpolated-secret",
+          "writeOnly": true,
+          "x-secret": true,
+          "x-env-interpolation": "${VAR_NAME}"
         },
         "webhook_timeout_seconds": {
           "description": "Per-contract webhook delivery timeout in seconds (Issue #462). Unset means the global `webhook_timeout_seconds` applies.",

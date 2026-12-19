@@ -163,6 +163,10 @@ enum Command {
         /// Only watch contracts whose label matches one of these (comma-separated)
         #[arg(long, value_delimiter = ',')]
         contracts: Option<Vec<String>>,
+
+        /// Output format for the `--poll-once --dry-run` report: `text` (default) or `json`.
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        report: OutputFormat,
     },
 
     /// Parse and validate the config file, then print a summary
@@ -247,6 +251,74 @@ enum Command {
 enum OutputFormat {
     Text,
     Json,
+}
+
+/// Builds the machine-readable `--poll-once --dry-run --report json` document.
+fn dry_run_report_json(report: &txwatch_poller::DryRunReport) -> serde_json::Value {
+    let contracts: Vec<_> = report
+        .contracts
+        .iter()
+        .map(|c| {
+            let rules: Vec<_> = c
+                .rules
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "rule": r.rule,
+                        "matches": r.matches,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "label": c.label,
+                "contract_id": c.contract_id,
+                "transactions": c.transactions,
+                "rules": rules,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "dry_run": true,
+        "failed_contracts": report.failed_contracts,
+        "contracts": contracts,
+    })
+}
+
+/// Renders the human-readable `--poll-once --dry-run` report table.
+fn render_dry_run_report(report: &txwatch_poller::DryRunReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{:<24} {:<24} {:<12} {:<24} {}\n",
+        "CONTRACT", "CONTRACT_ID", "TRANSACTIONS", "RULE", "MATCHES"
+    ));
+    out.push_str(&format!("{}\n", "-".repeat(100)));
+    for c in &report.contracts {
+        if c.rules.is_empty() {
+            out.push_str(&format!(
+                "{:<24} {:<24} {:<12} {:<24} {}\n",
+                c.label, c.contract_id, c.transactions, "-", "-"
+            ));
+            continue;
+        }
+        for (i, r) in c.rules.iter().enumerate() {
+            let label = if i == 0 { c.label.as_str() } else { "" };
+            let contract_id = if i == 0 { c.contract_id.as_str() } else { "" };
+            let txs = if i == 0 {
+                c.transactions.to_string()
+            } else {
+                String::new()
+            };
+            out.push_str(&format!(
+                "{:<24} {:<24} {:<12} {:<24} {}\n",
+                label, contract_id, txs, r.rule, r.matches
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "\nfailed_contracts: {}\n",
+        report.failed_contracts
+    ));
+    out
 }
 
 /// Builds the machine-readable `validate --output json` document.
@@ -613,7 +685,12 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Schema and list-rules output are machine-readable: do not initialize stdout logging for them.
-    if !matches!(&cli.command, Command::Schema | Command::ListRules { .. }) {
+    // A JSON dry-run report must also keep stdout free of log lines.
+    let json_report = matches!(
+        &cli.command,
+        Command::Watch { poll_once: true, dry_run: true, report: OutputFormat::Json, .. }
+    );
+    if !matches!(&cli.command, Command::Schema | Command::ListRules { .. }) && !json_report {
         tracing_subscriber::fmt()
             .with_env_filter(
                 tracing_subscriber::EnvFilter::try_from_default_env()
@@ -807,6 +884,7 @@ async fn main() -> Result<()> {
             stream_addr,
             stream_token,
             contracts,
+            report,
         } => {
             let mut cfg = AppConfig::from_file(&cli.config)
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
@@ -818,6 +896,15 @@ async fn main() -> Result<()> {
             if poll_once {
                 let failed = txwatch_poller::run_once(cfg, dry_run).await?;
                 info!(failed, "poll-once: single cycle complete");
+                if dry_run {
+                    let report = txwatch_poller::last_dry_run_report();
+                    match report {
+                        OutputFormat::Text => print!("{}", render_dry_run_report(&report)),
+                        OutputFormat::Json => {
+                            println!("{}", serde_json::to_string_pretty(&dry_run_report_json(&report))?)
+                        }
+                    }
+                }
                 return Ok(());
             }
 

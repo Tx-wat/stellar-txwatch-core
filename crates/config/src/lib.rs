@@ -1175,10 +1175,30 @@ pub struct AppConfig {
     /// Warn-only: a failed probe never aborts the poller. Default: false.
     #[serde(default)]
     pub horizon_startup_check: bool,
+    /// Client-side Horizon request budget shared across all contracts (Issue #652).
+    ///
+    /// Caps the total number of Horizon requests per minute issued by this
+    /// process using a shared token bucket with a small burst allowance. When
+    /// Horizon answers 429, the global poll interval is stretched
+    /// multiplicatively (bounded) and the bucket capacity is temporarily
+    /// shrunk, recovering gradually once Horizon answers 200s again.
+    ///
+    /// Must be at least [`MIN_HORIZON_MAX_REQUESTS_PER_MINUTE`]. When unset,
+    /// the budget is disabled and request volume is only bounded by the
+    /// per-contract concurrency semaphore.
+    #[serde(default)]
+    pub horizon_max_requests_per_minute: Option<u64>,
 }
 
 /// Default webhook delivery timeout in seconds (Issue #462).
 pub const DEFAULT_WEBHOOK_TIMEOUT_SECONDS: u64 = 15;
+
+/// Minimum sane floor for `horizon_max_requests_per_minute` (Issue #652).
+///
+/// Values below this floor would starve polling for even a single contract
+/// (a 5-second poll interval needs 12 requests/minute), so they are rejected
+/// during validation.
+pub const MIN_HORIZON_MAX_REQUESTS_PER_MINUTE: u64 = 12;
 
 fn default_webhook_timeout_seconds() -> Option<u64> {
     Some(DEFAULT_WEBHOOK_TIMEOUT_SECONDS)
@@ -1392,6 +1412,15 @@ impl AppConfig {
         }
         if self.webhook_timeout_seconds == Some(0) {
             bail!("webhook_timeout_seconds must be >= 1 when set");
+        }
+        if let Some(max_rpm) = self.horizon_max_requests_per_minute {
+            if max_rpm < MIN_HORIZON_MAX_REQUESTS_PER_MINUTE {
+                bail!(
+                    "horizon_max_requests_per_minute must be >= {} when set (got {})",
+                    MIN_HORIZON_MAX_REQUESTS_PER_MINUTE,
+                    max_rpm
+                );
+            }
         }
         if self.contracts.is_empty() {
             bail!("at least one [[contracts]] entry is required");
@@ -3085,6 +3114,7 @@ webhook_url = "https://example.com/hook"
                 webhook_timeout_seconds: None,
                 allow_internal_webhook_urls: None,
                 horizon_startup_check: false,
+                horizon_max_requests_per_minute: None,
             };
             let err = cfg.validate().unwrap_err();
             assert!(
@@ -3216,6 +3246,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            horizon_max_requests_per_minute: None,
         }
     }
 
@@ -3511,5 +3542,41 @@ mod issue_regressions {
         assert!(validate_webhook_headers(&HashMap::from([
             ("X-Api-Key".into(), "first".into()), ("x-api-key".into(), "second".into()),
         ])).is_err());
+    }
+
+    #[test]
+    fn horizon_max_requests_per_minute_is_validated() {
+        let raw = r#"
+            poll_interval_seconds = 10
+            horizon_max_requests_per_minute = 1
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+        let mut cfg: AppConfig = toml::from_str(raw).unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("horizon_max_requests_per_minute must be >="),
+            "got: {err}"
+        );
+
+        let raw_ok = r#"
+            poll_interval_seconds = 10
+            horizon_max_requests_per_minute = 60
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+        let mut cfg_ok: AppConfig = toml::from_str(raw_ok).unwrap();
+        cfg_ok.validate().unwrap();
+        assert_eq!(cfg_ok.horizon_max_requests_per_minute, Some(60));
     }
 }
