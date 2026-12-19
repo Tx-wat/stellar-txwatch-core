@@ -11,8 +11,15 @@ env:
 
 jobs:
   fuzz-rules:
-    name: Fuzz txwatch-rules (60s)
+    name: Fuzz txwatch-rules (60s per target)
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - from_horizon
+          - signer_count
+          - result_code
     steps:
       - uses: actions/checkout@v4
 
@@ -22,6 +29,7 @@ jobs:
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz
 
-      - name: Fuzz from_horizon for 60 seconds
+      - name: Fuzz ${{ matrix.target }} for 60 seconds
         working-directory: crates/rules
-        run: cargo fuzz run from_horizon -- -max_total_time=60
+        run: cargo fuzz run ${{ matrix.target }} -- -max_total_time=60
+</｜｜DSML｜｜ parameter>

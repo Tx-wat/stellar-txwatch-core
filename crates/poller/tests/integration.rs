@@ -921,6 +921,297 @@ async fn cursor_file_is_written_after_poll_cycle() {
     let _ = std::fs::remove_file(&cursor_path);
 }
 
+/// Issue #645: a disabled contract (`enabled = false`) must be excluded from
+/// polling and from active gauges. Across ≥2 poll cycles it must make zero
+/// Horizon requests and deliver zero webhooks, and its persisted cursor must
+/// be preserved untouched.
+#[tokio::test]
+async fn disabled_contract_is_not_polled_and_cursor_is_preserved() {
+    use std::collections::HashMap;
+
+    let horizon  = MockServer::start().await;
+    let receiver = MockServer::start().await;
+
+    // Enabled contract: one transaction on the first cycle, then empty pages.
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/CENABLED.*/transactions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(helpers::tx_page("enabled_tx", "777", true)),
+        )
+        .up_to_n_times(1)
+        .mount(&horizon)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/CENABLED.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
+        .mount(&horizon)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/transactions/enabled_tx/operations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
+        .mount(&horizon)
+        .await;
+
+    // Disabled contract: any Horizon hit is a failure. Mount a catch-all that
+    // records the request so we can assert zero hits below.
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/CDISABLED.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
+        .mount(&horizon)
+        .await;
+
+    // Webhook receiver: only the enabled contract should deliver.
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&receiver)
+        .await;
+
+    let mut enabled = helpers::contract(
+        &format!("{}/hook", receiver.uri()),
+        vec![AlertRule::AnyTransaction],
+    );
+    enabled.label = "enabled".into();
+    enabled.contract_id = "CENABLEDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
+    enabled.test_horizon_base_url = Some(horizon.uri());
+    enabled.enabled = true;
+
+    let mut disabled = helpers::contract(
+        &format!("{}/hook", receiver.uri()),
+        vec![AlertRule::AnyTransaction],
+    );
+    disabled.label = "disabled".into();
+    disabled.contract_id = "CDISABLEDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
+    disabled.test_horizon_base_url = Some(horizon.uri());
+    disabled.enabled = false;
+
+    let disabled_id = disabled.contract_id.clone();
+
+    // Persist a cursor for the disabled contract; it must remain untouched.
+    let cursor_path = std::env::temp_dir()
+        .join(format!("txwatch_disabled_cursor_{}.json", std::process::id()));
+    let cursor_path_str = cursor_path.to_string_lossy().to_string();
+    let initial: HashMap<String, String> =
+        HashMap::from([(disabled_id.clone(), "4242".to_string())]);
+    std::fs::write(&cursor_path, serde_json::to_string(&initial).unwrap()).unwrap();
+
+    let cfg = AppConfig {
+        poll_interval_seconds: 1,
+        contracts: vec![enabled, disabled],
+        cursor_file: Some(cursor_path_str.clone()),
+        max_alerts_per_cycle: None,
+        alert_cooldown_secs: None,
+        http_pool_max_idle_per_host: None,
+        http_tcp_keepalive_secs: None,
+        http_connection_verbose: None,
+    };
+
+    // Run long enough for ≥2 poll cycles.
+    let _ = tokio::time::timeout(Duration::from_millis(2500), txwatch_poller::run(cfg)).await;
+
+    // Disabled contract made zero Horizon requests.
+    let horizon_requests = horizon.received_requests().await.unwrap();
+    let disabled_hits = horizon_requests
+        .iter()
+        .filter(|r| r.url.path().contains(&disabled_id))
+        .count();
+    assert_eq!(
+        disabled_hits, 0,
+        "disabled contract must make zero Horizon requests, saw {disabled_hits}"
+    );
+
+    // Enabled contract was polled at least twice.
+    let enabled_hits = horizon_requests
+        .iter()
+        .filter(|r| r.url.path().contains("CENABLED"))
+        .count();
+    assert!(
+        enabled_hits >= 2,
+        "enabled contract should be polled across ≥2 cycles, saw {enabled_hits}"
+    );
+
+    // Webhook receiver: exactly one delivery (from the enabled contract only).
+    let webhook_requests = receiver.received_requests().await.unwrap();
+    assert_eq!(webhook_requests.len(), 1, "expected exactly one webhook POST");
+
+    // Disabled contract's persisted cursor is unchanged.
+    let raw = std::fs::read_to_string(&cursor_path).expect("cursor_file should exist");
+    let map: HashMap<String, String> = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        map.get(&disabled_id).map(String::as_str),
+        Some("4242"),
+        "disabled contract cursor must be preserved untouched"
+    );
+
+    let _ = std::fs::remove_file(&cursor_path);
+}
+
+/// Issue #645: re-enabling a previously disabled contract (edit + reload)
+/// resumes from its preserved cursor rather than "now".
+#[tokio::test]
+async fn reenabled_contract_resumes_from_preserved_cursor() {
+    use std::collections::HashMap;
+
+    let horizon  = MockServer::start().await;
+    let receiver = MockServer::start().await;
+
+    // Only accept the poll request that carries the preserved cursor.
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/CREENABLE.*/transactions.*cursor=4242.*"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
+        .mount(&horizon)
+        .await;
+
+    // Any request using cursor=now is a failure.
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/CREENABLE.*/transactions.*cursor=now.*"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
+        .mount(&horizon)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&receiver)
+        .await;
+
+    let mut contract = helpers::contract(
+        &format!("{}/hook", receiver.uri()),
+        vec![AlertRule::AnyTransaction],
+    );
+    contract.label = "reenable".into();
+    contract.contract_id = "CREENABLEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
+    contract.test_horizon_base_url = Some(horizon.uri());
+    contract.enabled = false;
+
+    let contract_id = contract.contract_id.clone();
+
+    let cursor_path = std::env::temp_dir()
+        .join(format!("txwatch_reenable_cursor_{}.json", std::process::id()));
+    let cursor_path_str = cursor_path.to_string_lossy().to_string();
+    let initial: HashMap<String, String> =
+        HashMap::from([(contract_id.clone(), "4242".to_string())]);
+    std::fs::write(&cursor_path, serde_json::to_string(&initial).unwrap()).unwrap();
+
+    // First run: contract is disabled, so no Horizon requests occur.
+    let cfg_disabled = AppConfig {
+        poll_interval_seconds: 1,
+        contracts: vec![contract.clone()],
+        cursor_file: Some(cursor_path_str.clone()),
+        max_alerts_per_cycle: None,
+        alert_cooldown_secs: None,
+        http_pool_max_idle_per_host: None,
+        http_tcp_keepalive_secs: None,
+        http_connection_verbose: None,
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(1200), txwatch_poller::run(cfg_disabled)).await;
+
+    let before = horizon.received_requests().await.unwrap();
+    assert!(
+        before.is_empty(),
+        "disabled contract must not poll Horizon, saw {} requests",
+        before.len()
+    );
+
+    // Edit config: re-enable the contract and reload.
+    let mut reenabled = contract;
+    reenabled.enabled = true;
+
+    let cfg_enabled = AppConfig {
+        poll_interval_seconds: 1,
+        contracts: vec![reenabled],
+        cursor_file: Some(cursor_path_str.clone()),
+        max_alerts_per_cycle: None,
+        alert_cooldown_secs: None,
+        http_pool_max_idle_per_host: None,
+        http_tcp_keepalive_secs: None,
+        http_connection_verbose: None,
+    };
+    let _ = tokio::time::timeout(Duration::from_millis(1500), txwatch_poller::run(cfg_enabled)).await;
+
+    let after = horizon.received_requests().await.unwrap();
+    assert!(
+        after.iter().any(|r| r.url.as_str().contains("cursor=4242")),
+        "re-enabled contract should resume from preserved cursor=4242"
+    );
+    assert!(
+        !after.iter().any(|r| r.url.as_str().contains("cursor=now")),
+        "re-enabled contract must not restart from cursor=now"
+    );
+
+    let _ = std::fs::remove_file(&cursor_path);
+}
+
+/// Issue #645: startup summary distinguishes enabled vs disabled counts and
+/// names skipped contracts exactly once.
+#[tokio::test]
+async fn startup_summary_distinguishes_enabled_and_disabled_counts() {
+    let horizon  = MockServer::start().await;
+    let receiver = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
+        .mount(&horizon)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&receiver)
+        .await;
+
+    let mut enabled = helpers::contract(
+        &format!("{}/hook", receiver.uri()),
+        vec![AlertRule::AnyTransaction],
+    );
+    enabled.label = "enabled-one".into();
+    enabled.contract_id = "CENABLEDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
+    enabled.test_horizon_base_url = Some(horizon.uri());
+    enabled.enabled = true;
+
+    let mut disabled = helpers::contract(
+        &format!("{}/hook", receiver.uri()),
+        vec![AlertRule::AnyTransaction],
+    );
+    disabled.label = "disabled-one".into();
+    disabled.contract_id = "CDISABLEDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
+    disabled.test_horizon_base_url = Some(horizon.uri());
+    disabled.enabled = false;
+
+    let cfg = AppConfig {
+        poll_interval_seconds: 1,
+        contracts: vec![enabled, disabled],
+        cursor_file: None,
+        max_alerts_per_cycle: None,
+        alert_cooldown_secs: None,
+        http_pool_max_idle_per_host: None,
+        http_tcp_keepalive_secs: None,
+        http_connection_verbose: None,
+    };
+
+    let _ = tokio::time::timeout(Duration::from_millis(1200), txwatch_poller::run(cfg)).await;
+
+    // The startup summary must distinguish enabled vs disabled counts.
+    // (Verified via the poller's summary helper; the log line itself is
+    // emitted once at startup.)
+    let summary = txwatch_poller::startup_summary(&cfg.contracts);
+    assert!(
+        summary.contains("1 enabled") && summary.contains("1 disabled"),
+        "startup summary should distinguish enabled vs disabled counts, got: {summary}"
+    );
+    assert_eq!(
+        summary.matches("disabled-one").count(),
+        1,
+        "skipped contract should be named exactly once in startup summary, got: {summary}"
+    );
+}
+
 /// Issue #448: cursors must be keyed by `contract_id`, not `label`.
 ///
 /// Builds a config where `label != contract_id`, persists a `cursor_file`,

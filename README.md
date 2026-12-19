@@ -418,6 +418,29 @@ See [docs/alert-rules.md](docs/alert-rules.md) for full details.
 **Fields:**
 
 <!-- BEGIN GENERATED: payload-fields (run `make docs` to regenerate; do not edit by hand) -->
+| Field | Type | Always present | Description |
+|---|---|---|---|
+| `label` | string | yes | Human-readable contract label from config |
+| `contract_id` | string | yes | Stellar contract address (`C…`) that was monitored |
+| `network` | string | yes | Network the contract lives on (`mainnet`, `testnet`, or `futurenet`) |
+| `rule_type` | string | yes | Variant name of the `AlertRule` that matched (e.g. `LargeTransfer`) |
+| `rule_triggered` | string | yes | Human-readable description of the matched rule and its parameters |
+| `transaction_hash` | string | yes | Horizon transaction hash |
+| `function_name` | string \| null | yes | Soroban function invoked by the transaction, or `null` when not a contract call |
+| `function_names` | string[] | yes | All function names extracted from the transaction's operations (empty array when none) |
+| `amount_xlm` | number \| null | yes | Payment amount in XLM, or `null` when the transaction carries no payment |
+| `amount_stroops` | integer \| null | yes | Payment amount in stroops, or `null` when the transaction carries no payment |
+| `fee_charged_stroops` | integer | yes | Fee charged for the transaction, in stroops |
+| `operation_count` | integer | yes | Number of operations in the transaction |
+| `memo_type` | string \| null | yes | Horizon memo type (`text`, `id`, `hash`, `return`), or `null` when the transaction has no memo |
+| `memo` | string \| null | yes | Memo value, or `null` when the transaction has no memo |
+| `timestamp` | integer | yes | Transaction close time as a Unix timestamp (seconds) |
+| `timestamp_iso` | string | yes | Transaction close time as an RFC 3339 UTC timestamp |
+| `horizon_link` | string | yes | Horizon REST API URL for the transaction |
+| `explorer_link` | string | yes | Stellar Expert web UI URL for the transaction |
+| `ledger_sequence` | integer | yes | Ledger sequence number the transaction was included in |
+| `source_account` | string | yes | Stellar account (`G…`) that submitted the transaction |
+| `tags` | object | no | Contract tags copied from config; omitted entirely when the contract has no tags |
 <!-- END GENERATED: payload-fields -->
 
 > **`horizon_link` vs `explorer_link`**: `horizon_link` points to the Horizon REST API endpoint and returns raw JSON — useful for programmatic access. `explorer_link` points to the [Stellar Expert](https://stellar.expert) web UI — useful for human inspection. Both are always present for every alert regardless of rule type.
@@ -735,6 +758,9 @@ process, and expected response timelines.
 MIT
 
 ## Handsoff notes
+
+<!-- handsoff-issue-649 -->
+- #649: golden payload fixtures live in `crates/rules/tests/fixtures/` (one per `AlertRule` variant, covering null and populated optional fields). `scripts/check_payload_docs.py` cross-checks the fixture key sets against the `payload-fields` table above; run it (and the fixture diff test) locally before touching either side.
 
 <!-- handsoff-issue-336 -->
 - #336: bug: rejects_poll_interval_too_low test creates AppConfig without cursor_file field — compilation error

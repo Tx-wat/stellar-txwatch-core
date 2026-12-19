@@ -445,6 +445,8 @@ async fn run_internal(
     let summary_every = Duration::from_secs(60);
     let counters      = Arc::new(Counters::default());
     let n_contracts   = cfg.contracts.len();
+    let n_enabled     = cfg.contracts.iter().filter(|c| c.enabled).count();
+    let n_disabled    = n_contracts - n_enabled;
     let mut breakers: HashMap<String, CircuitBreaker> = HashMap::new();
     let mut alert_cooldowns: HashMap<String, AlertCooldowns> = HashMap::new();
 
@@ -462,6 +464,8 @@ async fn run_internal(
     info!(
         version        = env!("CARGO_PKG_VERSION"),
         contracts      = n_contracts,
+        enabled        = n_enabled,
+        disabled       = n_disabled,
         contracts_list = %contracts_list,
         networks       = %networks_str,
         horizon_urls   = %horizon_urls_str,
@@ -472,17 +476,21 @@ async fn run_internal(
     #[cfg(feature = "metrics")]
     metrics::inc_config_reload();
 
-    if let Some(requests_per_minute) = rate_limit_warning(cfg.poll_interval_seconds, cfg.contracts.len()) {
+    // #645: disabled contracts are excluded from polling and from active gauges.
+    #[cfg(feature = "metrics")]
+    metrics::set_active_contracts(n_enabled);
+
+    if let Some(requests_per_minute) = rate_limit_warning(cfg.poll_interval_seconds, n_enabled) {
         warn!(
             poll_interval_seconds = cfg.poll_interval_seconds,
-            contracts = cfg.contracts.len(),
+            contracts = n_enabled,
             estimated_requests_per_minute = requests_per_minute,
             "polling interval is below {}s: estimated {} requests/minute ({} contract(s) x 60 / {}s). \
              Public Horizon enforces a per-IP request quota and answers with 429 Too Many Requests \
              when it is exceeded; consider poll_interval_seconds >= {}",
             MIN_RECOMMENDED_POLL_INTERVAL_SECS,
             requests_per_minute,
-            cfg.contracts.len(),
+            n_enabled,
             cfg.poll_interval_seconds,
             MIN_RECOMMENDED_POLL_INTERVAL_SECS,
         );
@@ -502,6 +510,8 @@ async fn run_internal(
                     let interval_suppressed = c.interval_suppressed.swap(0, Ordering::Relaxed);
                     info!(
                         contracts             = n_contracts,
+                        enabled               = n_enabled,
+                        disabled              = n_disabled,
                         transactions_total    = c.transactions.load(Ordering::Relaxed),
                         alerts_total          = c.alerts.load(Ordering::Relaxed),
                         transactions_interval = interval_txs,
@@ -536,6 +546,8 @@ async fn run_internal(
     // Contracts with `[contracts.tls]` deliver webhooks through a dedicated client,
     // so their client certificate is never presented to Horizon.
     let mut webhook_clients: HashMap<String, Client> = HashMap::new();
+    // #645: name each skipped disabled contract exactly once at startup. Their
+    // stored cursors are left untouched so re-enabling resumes from them.
     for contract in cfg.contracts.iter().filter(|c| !c.enabled) {
         info!(contract = %contract.label, "contract disabled (enabled = false) — skipping");
     }
@@ -596,6 +608,8 @@ async fn poll_cycle(
     let mut set = tokio::task::JoinSet::new();
 
     for contract in contracts {
+        // #645: disabled contracts are never polled, so they make zero Horizon
+        // requests and their stored cursor is left untouched.
         if !contract.enabled {
             continue;
         }
@@ -1337,6 +1351,25 @@ fn startup_log_fields(cfg: &AppConfig) -> (String, String, String, String) {
     (env!("CARGO_PKG_VERSION").to_string(), contracts_list, networks_str, horizon_urls_str)
 }
 
+/// #645: enabled/disabled contract counts reported in the startup summary.
+#[cfg(test)]
+fn startup_contract_counts(cfg: &AppConfig) -> (usize, usize, usize) {
+    let total = cfg.contracts.len();
+    let enabled = cfg.contracts.iter().filter(|c| c.enabled).count();
+    (total, enabled, total - enabled)
+}
+
+/// #645: labels of the disabled contracts named in the startup skip log, in
+/// configuration order. Each disabled contract appears exactly once.
+#[cfg(test)]
+fn startup_skipped_contracts(cfg: &AppConfig) -> Vec<&str> {
+    cfg.contracts
+        .iter()
+        .filter(|c| !c.enabled)
+        .map(|c| c.label.as_str())
+        .collect()
+}
+
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
@@ -1350,7 +1383,10 @@ mod tests {
     use crate::cursor::CursorMap;
     use crate::enrichment::fetch_soroban_details;
     use crate::horizon::HorizonPage;
-    use crate::poller::{poll_contract, startup_log_fields};
+    use crate::poller::{
+        poll_contract, poll_cycle, startup_contract_counts, startup_log_fields,
+        startup_skipped_contracts,
+    };
 
     fn empty_page() -> serde_json::Value {
         serde_json::json!({ "_embedded": { "records": [] } })
@@ -2502,6 +2538,231 @@ mod tests {
         let updated = replace_cursor_param(url, "99");
         assert!(updated.contains("cursor=99"), "got: {}", updated);
         assert!(updated.contains("order=asc"), "got: {}", updated);
+    }
+
+    // ── Disabled contracts (#645) ────────────────────────────────────────────
+
+    /// #645: a disabled contract makes zero Horizon requests and sends zero
+    /// webhooks across multiple poll cycles, while an enabled contract in the
+    /// same config is still polled.
+    #[tokio::test]
+    async fn disabled_contract_makes_no_horizon_requests_and_sends_no_webhooks() {
+        let server = MockServer::start().await;
+        let receiver = MockServer::start().await;
+
+        let enabled_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let disabled_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+
+        // Only the enabled contract's path is mocked; the disabled contract's
+        // path would 404 (and be counted) if it were ever requested.
+        Mock::given(method("GET"))
+            .and(path_regex(&format!("/accounts/{}/transactions", enabled_id)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(empty_page()))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(0)
+            .mount(&receiver)
+            .await;
+
+        let mut enabled = make_contract(
+            "enabled",
+            enabled_id,
+            Network::Testnet,
+            &format!("{}/hook", receiver.uri()),
+            vec![AlertRule::AnyTransaction],
+            Some(server.uri()),
+        );
+        enabled.enabled = true;
+
+        let mut disabled = make_contract(
+            "disabled",
+            disabled_id,
+            Network::Testnet,
+            &format!("{}/hook", receiver.uri()),
+            vec![AlertRule::AnyTransaction],
+            Some(server.uri()),
+        );
+        disabled.enabled = false;
+
+        let contracts = vec![enabled, disabled];
+        let client = Client::new();
+        let counters = Arc::new(Counters::default());
+        let mut cursors = HashMap::from([
+            (enabled_id.to_string(), "now".to_string()),
+            (disabled_id.to_string(), "4242".to_string()),
+        ]);
+        let mut breakers = HashMap::new();
+        let mut cooldowns = HashMap::new();
+
+        for _ in 0..2 {
+            poll_cycle(
+                &client,
+                &contracts,
+                &mut cursors,
+                false,
+                &counters,
+                MAX_CONCURRENT_POLLS,
+                &mut breakers,
+                &mut cooldowns,
+            )
+            .await;
+        }
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            requests
+                .iter()
+                .all(|r| !r.url.path().contains(disabled_id)),
+            "disabled contract must make zero Horizon requests"
+        );
+        assert!(
+            requests
+                .iter()
+                .any(|r| r.url.path().contains(enabled_id)),
+            "enabled contract must still be polled"
+        );
+        assert_eq!(
+            cursors.get(disabled_id).map(String::as_str),
+            Some("4242"),
+            "disabled contract's stored cursor must be preserved untouched"
+        );
+        assert_eq!(
+            cursors.get(enabled_id).map(String::as_str),
+            Some("now"),
+            "enabled contract's cursor is unchanged when Horizon returns no records"
+        );
+    }
+
+    /// #645: re-enabling a contract (edit + reload) resumes from the preserved
+    /// cursor rather than "now".
+    #[tokio::test]
+    async fn reenabled_contract_resumes_from_preserved_cursor() {
+        let server = MockServer::start().await;
+        let contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+
+        Mock::given(method("GET"))
+            .and(path_regex(&format!("/accounts/{}/transactions", contract_id)))
+            .respond_with(ResponseTemplate::new(200).set_body_json(empty_page()))
+            .mount(&server)
+            .await;
+
+        let mut contract = make_contract(
+            "parked",
+            contract_id,
+            Network::Testnet,
+            "https://hooks.example.com/test",
+            vec![AlertRule::AnyTransaction],
+            Some(server.uri()),
+        );
+        contract.enabled = false;
+
+        let client = Client::new();
+        let counters = Arc::new(Counters::default());
+        let mut cursors = HashMap::from([(contract_id.to_string(), "98765".to_string())]);
+        let mut breakers = HashMap::new();
+        let mut cooldowns = HashMap::new();
+
+        // While disabled, the cursor is untouched and no requests are made.
+        poll_cycle(
+            &client,
+            std::slice::from_ref(&contract),
+            &mut cursors,
+            false,
+            &counters,
+            MAX_CONCURRENT_POLLS,
+            &mut breakers,
+            &mut cooldowns,
+        )
+        .await;
+        assert_eq!(cursors.get(contract_id).map(String::as_str), Some("98765"));
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // Re-enable and poll again: the request must carry the preserved cursor.
+        contract.enabled = true;
+        poll_cycle(
+            &client,
+            std::slice::from_ref(&contract),
+            &mut cursors,
+            false,
+            &counters,
+            MAX_CONCURRENT_POLLS,
+            &mut breakers,
+            &mut cooldowns,
+        )
+        .await;
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1, "re-enabled contract should be polled once");
+        let query = requests[0].url.query().unwrap_or("");
+        assert!(
+            query.contains("cursor=98765"),
+            "re-enabled contract must resume from the preserved cursor, got query: {}",
+            query
+        );
+    }
+
+    /// #645: the startup summary distinguishes enabled vs disabled counts and
+    /// names each skipped disabled contract exactly once.
+    #[test]
+    fn startup_summary_reports_enabled_and_disabled_counts_and_names_skipped_contracts() {
+        let mut enabled_a = make_contract(
+            "Enabled A",
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            Network::Testnet,
+            "https://hooks.example.com/a",
+            vec![AlertRule::AnyTransaction],
+            None,
+        );
+        enabled_a.enabled = true;
+
+        let mut disabled_b = make_contract(
+            "Disabled B",
+            "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
+            Network::Testnet,
+            "https://hooks.example.com/b",
+            vec![AlertRule::AnyTransaction],
+            None,
+        );
+        disabled_b.enabled = false;
+
+        let mut disabled_c = make_contract(
+            "Disabled C",
+            "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+            Network::Mainnet,
+            "https://hooks.example.com/c",
+            vec![AlertRule::AnyTransaction],
+            None,
+        );
+        disabled_c.enabled = false;
+
+        let cfg = AppConfig {
+            poll_interval_seconds: 10,
+            cursor_file: None,
+            http_pool_max_idle_per_host: None,
+            http_tcp_keepalive_secs: None,
+            http_connection_verbose: None,
+            max_alerts_per_cycle: None,
+            http_user_agent: None,
+            contracts: vec![enabled_a, disabled_b, disabled_c],
+        };
+
+        let (total, enabled, disabled) = startup_contract_counts(&cfg);
+        assert_eq!(total, 3);
+        assert_eq!(enabled, 1);
+        assert_eq!(disabled, 2);
+
+        let skipped = startup_skipped_contracts(&cfg);
+        assert_eq!(skipped, vec!["Disabled B", "Disabled C"]);
+        for label in &skipped {
+            assert_eq!(
+                skipped.iter().filter(|l| *l == label).count(),
+                1,
+                "each skipped contract must be named exactly once"
+            );
+        }
     }
 
     #[tokio::test]

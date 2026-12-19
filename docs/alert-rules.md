@@ -192,24 +192,30 @@ threshold_xlm  = 1
 
 ### `SuccessRateThreshold`
 
-| Field             | Type | Required | Description                                                        |
-|-------------------|------|----------|--------------------------------------------------------------------|
-| `min_success_rate`| f64  | yes      | Minimum acceptable success ratio in `[0.0, 1.0]` (e.g. `0.95` = 95%) |
-| `window_size`     | u32  | yes      | Number of most recent transactions per contract to consider (> 0)  |
+| Field              | Type | Required | Description                                                              |
+|--------------------|------|----------|--------------------------------------------------------------------------|
+| `window_txs`       | u32  | yes      | Number of most recent transactions per contract to consider (> 0)        |
+| `min_success_ratio`| f64  | yes      | Minimum acceptable success ratio, strictly greater than 0 and at most 1  |
 
-Matches when the success rate over the contract's rolling window of the last `window_size`
-transactions falls below `min_success_rate`. The window is tracked per contract and updated
-on every observed transaction (successful or failed); the rule does not fire until the
-window is full, so a single early failure cannot trigger an alert.
+Validation bounds: `window_txs` must be greater than `0`, and `min_success_ratio` must
+satisfy `0 < min_success_ratio <= 1` (e.g. `0.95` = 95%). Values outside these bounds are
+rejected at config-validation time.
+
+Matches when the success rate over the contract's rolling window of the last `window_txs`
+transactions falls below `min_success_ratio`. The window is tracked per contract by the
+engine's `SuccessRateTracker` and updated on every observed transaction (successful or
+failed); the rule does not fire until the window is full, so a single early failure cannot
+trigger an alert. The tracker state is per contract and is forgotten when a contract is
+removed from the watch list.
 
 **Use case:** alert when a contract starts failing a meaningful share of its transactions,
 e.g. a Soroban contract whose invocations begin reverting.
 
 ```toml
 [[contracts.rules]]
-type             = "SuccessRateThreshold"
-min_success_rate = 0.95
-window_size      = 100
+type              = "SuccessRateThreshold"
+min_success_ratio = 0.95
+window_txs        = 100
 ```
 
 ### `TimeWindow`
