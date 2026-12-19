@@ -110,3 +110,170 @@ pub fn tx_page_3(hash1: &str, hash2: &str, hash3: &str) -> serde_json::Value {
         }
     })
 }
+
+/// Builds a Horizon transactions page from `(hash, paging_token)` pairs, with
+/// an optional `_links.next.href` so the poller will follow a continuation page.
+pub fn tx_page_with_next(
+    records: &[(&str, &str)],
+    next_href: Option<&str>,
+) -> serde_json::Value {
+    let embedded: Vec<serde_json::Value> = records
+        .iter()
+        .map(|(hash, token)| {
+            serde_json::json!({
+                "hash":         hash,
+                "created_at":   "2024-06-01T10:00:00Z",
+                "successful":   true,
+                "paging_token": token,
+                "fee_charged":  "100",
+                "envelope_xdr": null,
+                "result_xdr":   null
+            })
+        })
+        .collect();
+
+    let mut page = serde_json::json!({
+        "_embedded": { "records": embedded }
+    });
+
+    if let Some(href) = next_href {
+        page["_links"] = serde_json::json!({
+            "next": { "href": href }
+        });
+    }
+
+    page
+}
+
+/// Builds a Horizon operations page containing a single failing operation
+/// record (used to inject mid-page enrichment failures).
+pub fn failing_ops_page() -> serde_json::Value {
+    serde_json::json!({
+        "_embedded": {
+            "records": [{
+                "type":     "invoke_host_function",
+                "function": null
+            }]
+        }
+    })
+}
+
+/// A webhook receiver that fails the first `fail_first` deliveries with a 500,
+/// then succeeds with a 200. Useful for injecting delivery failures mid-page.
+#[derive(Clone)]
+pub struct FlakyWebhook {
+    pub fail_first: usize,
+    pub deliveries: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl FlakyWebhook {
+    pub fn new(fail_first: usize) -> Self {
+        Self {
+            fail_first,
+            deliveries: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        }
+    }
+
+    pub fn delivery_count(&self) -> usize {
+        self.deliveries.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// Spawns the webhook server on an ephemeral port and returns its base URL.
+    pub async fn spawn(self) -> String {
+        use axum::{http::StatusCode, routing::post, Router};
+
+        let state = self;
+        let app = Router::new().route(
+            "/hook",
+            post(move |_body: String| {
+                let state = state.clone();
+                async move {
+                    let n = state
+                        .deliveries
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    if n < state.fail_first {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    } else {
+                        StatusCode::OK
+                    }
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind flaky webhook");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}/hook")
+    }
+}
+
+/// A Horizon mock server that serves a scripted sequence of responses per path
+/// prefix, allowing page-2 (or any later) requests to fail with an error status.
+#[derive(Clone)]
+pub struct ScriptedHorizon {
+    pub responses: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, std::collections::VecDeque<(u16, serde_json::Value)>>>,
+    >,
+}
+
+impl ScriptedHorizon {
+    pub fn new() -> Self {
+        Self {
+            responses: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+        }
+    }
+
+    /// Queues a response for requests whose path starts with `prefix`.
+    pub fn push(&self, prefix: &str, status: u16, body: serde_json::Value) {
+        self.responses
+            .lock()
+            .unwrap()
+            .entry(prefix.to_string())
+            .or_default()
+            .push_back((status, body));
+    }
+
+    /// Spawns the mock server on an ephemeral port and returns its base URL.
+    pub async fn spawn(self) -> String {
+        use axum::{http::StatusCode, routing::any, Router};
+
+        let state = self;
+        let app = Router::new().fallback(any(move |req: axum::extract::Request| {
+            let state = state.clone();
+            async move {
+                let path = req.uri().path().to_string();
+                let mut guard = state.responses.lock().unwrap();
+                let mut chosen: Option<(u16, serde_json::Value)> = None;
+                for (prefix, queue) in guard.iter_mut() {
+                    if path.starts_with(prefix.as_str()) {
+                        if let Some(resp) = queue.pop_front() {
+                            chosen = Some(resp);
+                            break;
+                        }
+                    }
+                }
+                drop(guard);
+                let (status, body) = chosen.unwrap_or_else(|| {
+                    (200, serde_json::json!({ "_embedded": { "records": [] } }))
+                });
+                let code = StatusCode::from_u16(status).unwrap_or(StatusCode::OK);
+                (code, axum::Json(body))
+            }
+        }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind scripted horizon");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
+    }
+}
