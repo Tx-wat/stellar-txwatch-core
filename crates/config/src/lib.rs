@@ -1311,6 +1311,25 @@ impl AppConfig {
                 })?;
             }
             contract.webhook_url = resolve_env_interpolation(&contract.webhook_url)?;
+
+            // Issue #677: TLS file paths may reference an env var (e.g. when the
+            // client cert/key/CA bundle path is injected at deploy time rather than
+            // baked into the config file). Resolved before `TlsConfig::validate`
+            // checks file existence, so `${VAR}` paths are validated the same way
+            // as literal paths.
+            if let Some(tls) = &mut contract.tls {
+                tls.client_cert = resolve_env_interpolation(&tls.client_cert).map_err(|e| {
+                    anyhow::anyhow!("contract '{}': could not resolve tls.client_cert: {}", contract.label, e)
+                })?;
+                tls.client_key = resolve_env_interpolation(&tls.client_key).map_err(|e| {
+                    anyhow::anyhow!("contract '{}': could not resolve tls.client_key: {}", contract.label, e)
+                })?;
+                if let Some(ca) = &tls.ca_cert {
+                    tls.ca_cert = Some(resolve_env_interpolation(ca).map_err(|e| {
+                        anyhow::anyhow!("contract '{}': could not resolve tls.ca_cert: {}", contract.label, e)
+                    })?);
+                }
+            }
         }
         Ok(())
     }
