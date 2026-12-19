@@ -1396,12 +1396,21 @@ impl AppConfig {
         if self.contracts.is_empty() {
             bail!("at least one [[contracts]] entry is required");
         }
+        // #692: MAX_CONTRACTS is meant to cap how many contracts are actually
+        // polled, i.e. the *enabled* count (see txwatch_contracts_active's
+        // enabled/disabled split in metrics.rs, issue #748). Counting
+        // `self.contracts.len()` here counted disabled entries too, so a
+        // config with many disabled contracts and few enabled ones could be
+        // rejected even though it would never exceed the poller's real
+        // capacity, while the metrics/poller code elsewhere already treats
+        // "enabled" as the relevant count.
+        let enabled_count = self.contracts.iter().filter(|c| c.enabled).count();
         // #256: enforce the hard contract limit with a clear error message.
-        if self.contracts.len() > MAX_CONTRACTS {
+        if enabled_count > MAX_CONTRACTS {
             bail!(
-                "too many contracts: {} configured, maximum is {} \
-                 (reduce the number of [[contracts]] entries)",
-                self.contracts.len(),
+                "too many enabled contracts: {} enabled, maximum is {} \
+                 (reduce the number of enabled [[contracts]] entries)",
+                enabled_count,
                 MAX_CONTRACTS
             );
         }
@@ -1409,12 +1418,12 @@ impl AppConfig {
         // 80% of the hard cap. Living in `validate()` means this re-fires on every
         // validation, including a future hot-reload path, rather than only at startup.
         let warn_threshold = (MAX_CONTRACTS * 80) / 100;
-        if self.contracts.len() > warn_threshold {
+        if enabled_count > warn_threshold {
             tracing::warn!(
-                contracts = self.contracts.len(),
+                enabled_contracts = enabled_count,
                 max_contracts = MAX_CONTRACTS,
                 warn_threshold,
-                "configured contract count exceeds 80% of MAX_CONTRACTS; \
+                "enabled contract count exceeds 80% of MAX_CONTRACTS; \
                  approaching the hard limit"
             );
         }
