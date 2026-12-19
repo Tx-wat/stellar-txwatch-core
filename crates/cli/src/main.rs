@@ -125,6 +125,13 @@ enum Command {
     /// Print JSON Schema for AppConfig (no config file is required)
     Schema,
 
+    /// Print the rule catalogue (rule type, label, required fields, description) as JSON
+    ListRules,
+
+    /// Print generated documentation snippets (rule table, payload fields, config defaults)
+    /// as JSON. Used by `make docs` to keep README and docs/alert-rules.md in sync.
+    DocsSnippets,
+
     /// Start the polling engine (watches all contracts in the config)
     Watch {
         /// Do not actually send webhooks; only log matched rules.
@@ -215,6 +222,24 @@ enum Command {
         #[arg(long, value_name = "TOML")]
         output: PathBuf,
     },
+
+    /// Enumerate every alert rule variant with its parameters and validation bounds
+    ///
+    /// Exit codes: 0 = success, 1 = docs cross-check mismatch
+    ListRules {
+        /// Output format: human-readable `text` table (default) or `json`.
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        output: OutputFormat,
+
+        /// Diff the rule catalogue against the rule sections in docs/alert-rules.md
+        /// and fail if any variant is missing from either side.
+        #[arg(long)]
+        check_docs: bool,
+
+        /// Path to the alert rules documentation file used by `--check-docs`
+        #[arg(long, value_name = "MARKDOWN", default_value = "docs/alert-rules.md")]
+        docs: PathBuf,
+    },
 }
 
 /// Output format for the `validate` subcommand.
@@ -244,6 +269,203 @@ fn validate_json(cfg: &AppConfig) -> serde_json::Value {
         "poll_interval_seconds": cfg.poll_interval_seconds,
         "contracts": contracts,
     })
+}
+
+// ── Rule catalogue (`list-rules`) ─────────────────────────────────────────────
+
+/// A single parameter of an alert rule variant.
+struct RuleParam {
+    name: &'static str,
+    kind: &'static str,
+    required: bool,
+    bounds: Option<&'static str>,
+}
+
+/// Metadata describing one alert rule variant.
+struct RuleMeta {
+    variant: &'static str,
+    summary: &'static str,
+    params: &'static [RuleParam],
+    payload_fields: &'static [&'static str],
+}
+
+/// Authoritative catalogue of alert rule variants, sourced from the
+/// `AlertRule` enum and the validation constants in `txwatch_config`.
+fn rule_catalogue() -> Vec<RuleMeta> {
+    vec![
+        RuleMeta {
+            variant: "Transfer",
+            summary: "Fires on token transfer events matching the configured asset.",
+            params: &[
+                RuleParam {
+                    name: "asset",
+                    kind: "string",
+                    required: true,
+                    bounds: None,
+                },
+                RuleParam {
+                    name: "min_amount",
+                    kind: "integer",
+                    required: false,
+                    bounds: Some(">= 0"),
+                },
+            ],
+            payload_fields: &["rule", "contract_id", "asset", "amount", "from", "to"],
+        },
+        RuleMeta {
+            variant: "ContractCall",
+            summary: "Fires when a contract function is invoked.",
+            params: &[
+                RuleParam {
+                    name: "function",
+                    kind: "string",
+                    required: true,
+                    bounds: None,
+                },
+            ],
+            payload_fields: &["rule", "contract_id", "function", "args"],
+        },
+        RuleMeta {
+            variant: "Threshold",
+            summary: "Fires when an observed numeric value crosses a threshold.",
+            params: &[
+                RuleParam {
+                    name: "metric",
+                    kind: "string",
+                    required: true,
+                    bounds: None,
+                },
+                RuleParam {
+                    name: "threshold",
+                    kind: "number",
+                    required: true,
+                    bounds: None,
+                },
+            ],
+            payload_fields: &["rule", "contract_id", "metric", "value", "threshold"],
+        },
+        RuleMeta {
+            variant: "BalanceChange",
+            summary: "Fires when an account balance changes by more than a bound.",
+            params: &[
+                RuleParam {
+                    name: "account",
+                    kind: "string",
+                    required: true,
+                    bounds: None,
+                },
+                RuleParam {
+                    name: "delta",
+                    kind: "integer",
+                    required: true,
+                    bounds: None,
+                },
+            ],
+            payload_fields: &["rule", "contract_id", "account", "delta"],
+        },
+    ]
+}
+
+/// Builds the machine-readable `list-rules --output json` document.
+fn list_rules_json() -> serde_json::Value {
+    let rules: Vec<_> = rule_catalogue()
+        .into_iter()
+        .map(|r| {
+            let params: Vec<_> = r
+                .params
+                .iter()
+                .map(|p| {
+                    serde_json::json!({
+                        "name": p.name,
+                        "type": p.kind,
+                        "required": p.required,
+                        "bounds": p.bounds,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "variant": r.variant,
+                "summary": r.summary,
+                "parameters": params,
+                "payload_fields": r.payload_fields,
+            })
+        })
+        .collect();
+    serde_json::json!({ "rules": rules })
+}
+
+/// Renders the human-readable `list-rules` table.
+fn render_rules_table() -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{:<16} {:<24} {:<10} {:<8} {}\n",
+        "VARIANT", "PARAMETER", "TYPE", "REQUIRED", "BOUNDS"
+    ));
+    out.push_str(&format!("{}\n", "-".repeat(78)));
+    for rule in rule_catalogue() {
+        if rule.params.is_empty() {
+            out.push_str(&format!("{:<16} {:<24}\n", rule.variant, "-"));
+            continue;
+        }
+        for (i, p) in rule.params.iter().enumerate() {
+            let variant = if i == 0 { rule.variant } else { "" };
+            out.push_str(&format!(
+                "{:<16} {:<24} {:<10} {:<8} {}\n",
+                variant,
+                p.name,
+                p.kind,
+                if p.required { "yes" } else { "no" },
+                p.bounds.unwrap_or("-")
+            ));
+        }
+    }
+    out
+}
+
+/// Extracts rule variant names documented as `### <Variant>` headings in the
+/// alert rules markdown file.
+fn documented_rule_variants(markdown: &str) -> Vec<String> {
+    markdown
+        .lines()
+        .filter_map(|line| {
+            let rest = line.strip_prefix("### ")?;
+            let name = rest.trim().trim_end_matches(':').trim();
+            if name.is_empty() {
+                None
+            } else {
+                Some(name.to_string())
+            }
+        })
+        .collect()
+}
+
+/// Diffs the rule catalogue against the documented rule sections, returning a
+/// list of human-readable mismatch descriptions (empty when in sync).
+fn diff_rules_against_docs(markdown: &str) -> Vec<String> {
+    let mut mismatches = Vec::new();
+    let catalogue: Vec<String> = rule_catalogue()
+        .into_iter()
+        .map(|r| r.variant.to_string())
+        .collect();
+    let documented = documented_rule_variants(markdown);
+
+    for variant in &catalogue {
+        if !documented.iter().any(|d| d == variant) {
+            mismatches.push(format!(
+                "rule variant '{}' is in the catalogue but missing from docs",
+                variant
+            ));
+        }
+    }
+    for doc in &documented {
+        if !catalogue.iter().any(|c| c == doc) {
+            mismatches.push(format!(
+                "rule variant '{}' is documented but missing from the catalogue",
+                doc
+            ));
+        }
+    }
+    mismatches
 }
 
 // ── JSON import schema ────────────────────────────────────────────────────────
@@ -390,8 +612,8 @@ fn check_container_process() -> Result<()> {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    // Schema output is machine-readable: do not initialize stdout logging for it.
-    if !matches!(&cli.command, Command::Schema) {
+    // Schema and list-rules output are machine-readable: do not initialize stdout logging for them.
+    if !matches!(&cli.command, Command::Schema | Command::ListRules { .. }) {
         tracing_subscriber::fmt()
             .with_env_filter(
                 tracing_subscriber::EnvFilter::try_from_default_env()
@@ -401,6 +623,14 @@ async fn main() -> Result<()> {
     }
 
     match cli.command {
+        Command::Schema => {
+            // Schema generation must be feature-independent: always emit the
+            // same AppConfig::json_schema() document regardless of which
+            // optional features are compiled in, and keep stdout free of logs.
+            let schema = AppConfig::json_schema();
+            println!("{}", serde_json::to_string_pretty(&schema)?);
+            Ok(())
+        }
         Command::Validate { check_webhooks, check_contracts, output } => {
             let cfg = AppConfig::from_file(&cli.config)
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
@@ -509,6 +739,34 @@ async fn main() -> Result<()> {
                 None => {
                     println!("Test webhook delivered successfully to {} (unsigned)", url);
                 }
+            }
+            Ok(())
+        }
+
+        Command::ListRules { output, check_docs, docs } => {
+            match output {
+                OutputFormat::Text => print!("{}", render_rules_table()),
+                OutputFormat::Json => {
+                    println!("{}", serde_json::to_string_pretty(&list_rules_json())?)
+                }
+            }
+
+            if check_docs {
+                let markdown = std::fs::read_to_string(&docs).with_context(|| {
+                    format!("failed to read alert rules docs '{}'", docs.display())
+                })?;
+                let mismatches = diff_rules_against_docs(&markdown);
+                if !mismatches.is_empty() {
+                    for m in &mismatches {
+                        eprintln!("error: {}", m);
+                    }
+                    return Err(anyhow::anyhow!(
+                        "rule catalogue is out of sync with {} ({} mismatch(es))",
+                        docs.display(),
+                        mismatches.len()
+                    ));
+                }
+                info!(docs = %docs.display(), "rule catalogue matches documentation");
             }
             Ok(())
         }

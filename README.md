@@ -207,6 +207,47 @@ and, when a `webhook_secret` is set, `X-TxWatch-Signature` headers) logged by th
 receiver. Any alerts triggered by live contract activity will appear in the same
 log stream.
 
+#### Signed and gzip-compressed receiver profile
+
+To rehearse the full delivery contract — HMAC-SHA256 signatures **and** gzip-compressed
+bodies — start the stack with the `signed` profile:
+
+```bash
+# One command: starts txwatch + the verifying, gzip-aware receiver
+docker compose --profile signed up --build
+```
+
+The profile adds a `webhook-receiver-signed` service (the same Node.js example
+receiver, extended to verify `X-TxWatch-Signature` and gunzip bodies) and wires
+TxWatch to it with:
+
+```toml
+# Contract block used by the signed profile
+webhook_url      = "http://webhook-receiver-signed:3000/webhook"
+webhook_secret   = "${TXWATCH_WEBHOOK_SECRET}"   # interpolated from the environment
+webhook_compress = true                          # gzip the request body
+```
+
+The receiver reads the same secret from `TXWATCH_WEBHOOK_SECRET`, verifies the
+signature over the **decompressed** raw body bytes using a constant-time
+comparison, and logs `signature verified` for each accepted delivery.
+
+Smoke run (produces verified deliveries end to end):
+
+```bash
+# 1. Send a signed, gzip-compressed test payload through the same path TxWatch uses
+docker compose --profile signed exec txwatch txwatch --config /config.toml \
+  test-webhook --url http://webhook-receiver-signed:3000/webhook
+
+# 2. Confirm the receiver logged a verified delivery
+docker compose --profile signed logs -f webhook-receiver-signed
+```
+
+A successful smoke run prints `signature verified` followed by the decoded JSON
+alert payload in the receiver logs. If the signature check fails, the receiver
+responds `401` and logs `invalid signature`; check that `TXWATCH_WEBHOOK_SECRET`
+is set identically for both services.
+
 ---
 
 ## CLI
@@ -320,15 +361,8 @@ webhook_url = "https://hooks.example.com/my-webhook"
 
 ## Alert rules
 
-| Rule | Triggers when… |
-|---|---|
-| `AnyTransaction` | Any transaction touches the contract |
-| `TransactionFailed` | A transaction fails (`successful = false`) |
-| `LargeTransfer` | Payment amount ≥ `threshold_xlm` XLM, or ≥ `threshold_stroops` stroops (exactly one). Stroop rules are labelled `LargeTransfer(>=5000000 stroops / 0.5 XLM)` |
-| `FunctionCalled` | A specific Soroban function is invoked |
-| `AdminFunctionCalled` | Any function in a named list is invoked |
-| `HighFee` | Transaction fee exceeds configured threshold |
-| `MultiSigThreshold` | More than `min_signers` decorated signature entries are attached to the transaction envelope |
+<!-- BEGIN GENERATED: alert-rules-table (run `make docs` to regenerate; do not edit by hand) -->
+<!-- END GENERATED: alert-rules-table -->
 
 See [docs/alert-rules.md](docs/alert-rules.md) for full details.
 
@@ -373,21 +407,18 @@ See [docs/alert-rules.md](docs/alert-rules.md) for full details.
 - `X-TxWatch-Version: <package version>`
 - `X-TxWatch-Idempotency-Key: {contract_id}:{transaction_hash}:{rule_type}` (unique key per contract, transaction, and rule)
 - `X-TxWatch-Signature: sha256=<hmac>` (optional, only when `webhook_secret` is configured — HMAC-SHA256 of the request body)
+- `Content-Encoding: gzip` (optional, only when `webhook_compress = true` — the body is gzip-compressed before signing)
 
 > **Security Note:** Webhook receivers must use constant-time comparison (e.g. `hmac.compare_digest` in Python or `crypto.timingSafeEqual` in Node.js) when validating `X-TxWatch-Signature` to protect against timing attacks. Naive equality (`==`) leaks timing information.
 
+> **Local rehearsal:** To exercise signatures and gzip compression end to end, run
+> `docker compose --profile signed up --build` — see
+> [Signed and gzip-compressed receiver profile](#signed-and-gzip-compressed-receiver-profile).
+
 **Fields:**
-- `rule_type` — stable machine-readable rule variant (e.g. `"LargeTransfer"`, `"HighFee"`); use this for programmatic routing
-- `rule_triggered` — human-readable rule description with parameters (e.g. `"LargeTransfer(>=10000XLM)"`); use this for display
-- `function_name` — the first invoked Soroban function name, or `null` for non-Soroban transactions.
-- `function_names` — all invoked Soroban function names in the transaction (may contain multiple entries for multi-op transactions).
-- `operation_count` — total number of operations in the transaction as reported by Horizon, or `null` if not available. Useful for gauging transaction complexity without fetching additional data.
-- `memo_type` — the transaction memo type from Horizon (`"text"`, `"hash"`, `"id"`, `"return"` or `"none"`), or `null` if Horizon did not return one.
-- `memo` — the transaction memo value (e.g. an order ID or payment reference), or `null` when the transaction has no memo.
-- `horizon_link` — direct Horizon REST API URL for the transaction (e.g. `https://horizon-testnet.stellar.org/transactions/<hash>`); useful for fetching raw XDR or operation details programmatically.
-- `explorer_link` — Stellar Expert web explorer URL for the transaction (e.g. `https://stellar.expert/explorer/testnet/tx/<hash>`); useful for human-readable inspection in a browser.
-- `ledger_sequence` — the Stellar ledger (block) sequence number this transaction was included in; always present when Horizon returns it, otherwise `null`. Use this to cross-reference with Stellar ledger data or detect gaps in monitored activity.
-- `source_account` — the Stellar account that signed and submitted the transaction (e.g. `"GABC..."`); always present when Horizon returns it, otherwise `null`. Useful for knowing which user or bot triggered the alert and for filtering alerts by caller in downstream systems.
+
+<!-- BEGIN GENERATED: payload-fields (run `make docs` to regenerate; do not edit by hand) -->
+<!-- END GENERATED: payload-fields -->
 
 > **`horizon_link` vs `explorer_link`**: `horizon_link` points to the Horizon REST API endpoint and returns raw JSON — useful for programmatic access. `explorer_link` points to the [Stellar Expert](https://stellar.expert) web UI — useful for human inspection. Both are always present for every alert regardless of rule type.
 
@@ -397,28 +428,8 @@ The webhook payload evolves over time. This table records the version in which e
 introduced so integrators can handle version differences. The payload version is also sent in the
 `X-TxWatch-Version` header.
 
-| Field | Introduced in | Notes |
-|---|---|---|
-| `label` | 0.1.0 | Contract label from config |
-| `contract_id` | 0.1.0 | Stellar contract address |
-| `network` | 0.1.0 | `testnet`, `mainnet`, or `futurenet` |
-| `rule_triggered` | 0.1.0 | Human-readable rule description |
-| `transaction_hash` | 0.1.0 | Stellar transaction hash |
-| `amount_xlm` | 0.1.0 | Payment amount in XLM, or `null` |
-| `amount_stroops` | 0.1.0 | Payment amount in stroops, or `null` |
-| `timestamp` | 0.1.0 | Unix timestamp (seconds) |
-| `timestamp_iso` | 0.1.0 | ISO-8601 timestamp |
-| `function_name` | 0.2.0 | First invoked Soroban function, or `null` |
-| `operation_count` | 0.3.0 | Number of operations, or `null` |
-| `memo_type` | 0.3.0 | Memo type, or `null` |
-| `memo` | 0.3.0 | Memo value, or `null` |
-| `ledger_sequence` | 0.3.0 | Ledger sequence number, or `null` |
-| `source_account` | 0.3.0 | Source account, or `null` |
-| `rule_type` | 0.4.0 | Stable machine-readable rule variant |
-| `function_names` | 0.4.0 | All invoked Soroban function names |
-| `horizon_link` | 0.4.0 | Horizon REST API URL for the transaction |
-| `explorer_link` | 0.4.0 | Stellar Expert explorer URL for the transaction |
-| `fee_charged_stroops` | 0.5.0 | Fee charged for the transaction, in stroops |
+<!-- BEGIN GENERATED: payload-changelog (run `make docs` to regenerate; do not edit by hand) -->
+<!-- END GENERATED: payload-changelog -->
 
 **Compatibility policy:**
 
@@ -428,6 +439,21 @@ introduced so integrators can handle version differences. The payload version is
 - **Removed or renamed fields** require a **major version bump**. Receivers should not rely on a
   field being present unless it is documented as always present.
 - Existing fields keep their meaning and type across minor releases.
+
+---
+
+## Webhook receiver ack contract (optional)
+
+Receivers that assign their own incident or correlation ids can echo them back to TxWatch so
+they are persisted alongside delivery results (logs, dead-letter records, and SSE delivery
+events) for later correlation. This is strictly opt-in: if a receiver returns no ack, TxWatch
+behaviour and payload fields are unchanged.
+
+- **Preferred:** response header `X-TxWatch-Receiver-Id: <id>` on a 2xx response.
+- **Alternative:** a small JSON body field `{"receiver_id": "<id>"}` on a 2xx response.
+- **Size limits:** the id is capped at 256 bytes (longer values are truncated); response bodies
+  are only read up to `MAX_RESPONSE_BODY_BYTES` (4 KiB), so ack parsing is bounded and safe.
+- **Header takes precedence** over the JSON body field when both are present.
 
 ---
 
@@ -444,6 +470,15 @@ where `body_bytes` is the **raw JSON request body exactly as sent on the wire** 
 covers the raw bytes, **not** a canonicalized or re-serialized form. Do not parse and re-encode the
 JSON before verifying, as that will change the bytes and invalidate the signature. Compare the
 computed hex digest against the value after `sha256=` using a **constant-time comparison**.
+
+When `webhook_compress = true`, the body is gzip-compressed before signing, so the signature
+covers the **compressed** bytes. Decompress the body first, then verify the signature against the
+decompressed bytes (or verify against the compressed bytes before decompressing — either way, the
+bytes you verify must be the exact bytes that were signed).
+
+> **Local rehearsal:** The `--profile signed` Compose stack wires a verifying, gzip-aware receiver
+> for this contract — see
+> [Signed and gzip-compressed receiver profile](#signed-and-gzip-compressed-receiver-profile).
 
 ### Node.js
 
@@ -579,10 +614,49 @@ Counters registered:
 | `txwatch_transactions_total` | Total Stellar transactions processed across all watched contracts |
 | `txwatch_transactions_per_contract` | Transactions processed, labelled by `contract`. Use it to find high-activity contracts. |
 | `txwatch_alerts_total` | Total alert payloads sent (rules matched) |
+| `txwatch_alerts_suppressed_total` | Total alerts suppressed, labelled by `reason`: `cooldown` (suppressed by the per-rule cooldown window), `cap` (suppressed because the per-cycle alert cap was hit), or `filter` (excluded by a rule filter). |
 | `txwatch_webhook_failures_total` | Total permanent webhook delivery failures (after all retries) |
 | `txwatch_enrichment_errors_total` | Transactions skipped because enrichment failed (e.g. an unparseable `created_at`). The cursor still advances past them, so they are not retried. |
 | `txwatch_config_reload_total` | Total config loads and reloads (starts at 1 at startup; hot-reload support #227) |
 | `txwatch_config_reload_errors_total` | Total hot-reloads rejected because the new config failed to parse or validate (previous config stays active) |
+| `txwatch_sse_clients_connected` | Gauge of currently connected SSE `/stream` clients; rises on connect and falls on disconnect. |
+| `txwatch_sse_events_sent_total` | Total SSE events pushed to clients, labelled by `event` (e.g. `alert`). |
+| `txwatch_sse_replayed_events_total` | Total SSE events replayed from the replay buffer in response to a client's `Last-Event-ID` header. |
+
+Gauges registered (refreshed at startup and on each config reload):
+
+| Gauge | Labels | Description |
+|---|---|---|
+| `txwatch_contracts_active` | `state` (`enabled` \| `disabled`) | Number of configured contracts in each state. Use it to trend capacity toward `MAX_CONTRACTS`. |
+| `txwatch_contracts_watched` | `network` (`mainnet` \| `testnet` \| `futurenet`) | Number of watched (enabled) contracts per network. Detects network mix drift after reloads. |
+| `txwatch_cursor_persist_lag_txs` | `contract` | Distance (in paging tokens / transactions) between the newest in-memory cursor and the value last flushed to `cursor_file`. Resets to 0 on each flush. A growing value indicates debounce misconfiguration or stalled persistence. |
+
+Label cardinality is bounded: `state` and `network` are fixed enums, and `contract` is bounded
+by `MAX_CONTRACTS`.
+
+Example capacity alert (fires at 80% of `MAX_CONTRACTS`):
+
+```yaml
+- alert: TxWatchContractCapacityHigh
+  expr: sum(txwatch_contracts_active) >= 0.8 * <MAX_CONTRACTS>
+  for: 5m
+  labels:
+    severity: warning
+  annotations:
+    summary: "TxWatch contract count approaching MAX_CONTRACTS"
+```
+
+Suggested cursor persistence lag alert (tune to your flush cadence):
+
+```yaml
+- alert: TxWatchCursorPersistLagHigh
+  expr: max by (contract) (txwatch_cursor_persist_lag_txs) > 100
+  for: 2m
+  labels:
+    severity: warning
+  annotations:
+    summary: "Cursor persistence lag exceeds 100 transactions for {{ $labels.contract }}"
+```
 
 The `txwatch_webhook_latency_ms` histogram records each regular or batched HTTP attempt
 from request send until response headers arrive (or a transport error occurs). Retries are

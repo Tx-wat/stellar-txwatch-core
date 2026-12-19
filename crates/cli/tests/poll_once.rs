@@ -448,3 +448,174 @@ account = "{account}"
         text
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_with_changed_webhook_url_rebuilds_client_and_delivers_to_new_receiver() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let account = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+    let tx_hash = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+
+    let horizon = MockServer::start().await;
+    let tx_json = serde_json::json!({
+        "_links": {},
+        "id": tx_hash,
+        "paging_token": "1",
+        "successful": true,
+        "hash": tx_hash,
+        "ledger": 1,
+        "created_at": "2024-01-01T00:00:00Z",
+        "source_account": account,
+        "source_account_sequence": "1",
+        "fee_account": account,
+        "fee_charged": "100",
+        "max_fee": "100",
+        "operation_count": 1,
+        "envelope_xdr": "",
+        "result_xdr": "",
+        "result_meta_xdr": "",
+        "fee_meta_xdr": "",
+        "memo_type": "none",
+        "signatures": [],
+        "valid_after": null,
+        "valid_before": null,
+        "fee_bump_transaction": null,
+        "inner_transaction": null,
+        "preconditions": null
+    });
+    let records = serde_json::json!({
+        "_links": {},
+        "_embedded": { "records": [tx_json] }
+    });
+    Mock::given(method("GET"))
+        .and(path(format!("/accounts/{}/transactions", account)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(records))
+        .mount(&horizon)
+        .await;
+
+    let receiver_old = MockServer::start().await;
+    let receiver_new = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&receiver_old)
+        .await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&receiver_new)
+        .await;
+
+    let config_path = env::temp_dir().join(format!(
+        "txwatch_reload_webhook_url_{}.toml",
+        std::process::id()
+    ));
+    let write_config = |webhook: &str| {
+        let config = format!(
+            r#"
+horizon_url = "{horizon}"
+poll_interval_seconds = 1
+
+[[rules]]
+name = "reload-url"
+account = "{account}"
+webhook_url = "{webhook}"
+"#,
+            horizon = horizon.uri(),
+            account = account,
+            webhook = webhook,
+        );
+        fs::write(&config_path, config).unwrap();
+    };
+
+    write_config(&format!("{}/old", receiver_old.uri()));
+
+    let cfg = txwatch_core::config::AppConfig::load(&config_path).unwrap();
+    let mut state = txwatch_poller::ReloadState::new(cfg);
+
+    // First poll delivers to the original receiver.
+    txwatch_poller::run_once_with_reload(&mut state, true)
+        .await
+        .expect("initial poll should succeed");
+
+    // Reload with a changed webhook URL.
+    write_config(&format!("{}/new", receiver_new.uri()));
+    let reloaded = txwatch_core::config::AppConfig::load(&config_path).unwrap();
+    let rebuilds = state.apply_reload(reloaded);
+    assert!(
+        rebuilds.iter().any(|label| label == "reload-url"),
+        "expected webhook client rebuild for contract 'reload-url', got {:?}",
+        rebuilds
+    );
+
+    // Second poll must deliver to the new receiver.
+    txwatch_poller::run_once_with_reload(&mut state, true)
+        .await
+        .expect("poll after reload should succeed");
+
+    let _ = fs::remove_file(&config_path);
+
+    receiver_old.verify().await;
+    receiver_new.verify().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reload_with_unchanged_delivery_fields_does_not_rebuild_clients() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let account = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+    let horizon = MockServer::start().await;
+    let empty_page = serde_json::json!({
+        "_links": {},
+        "_embedded": { "records": [] }
+    });
+    Mock::given(method("GET"))
+        .and(path(format!("/accounts/{}/transactions", account)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(empty_page))
+        .mount(&horizon)
+        .await;
+
+    let receiver = MockServer::start().await;
+    let webhook = format!("{}/hook", receiver.uri());
+
+    let config_path = env::temp_dir().join(format!(
+        "txwatch_reload_no_rebuild_{}.toml",
+        std::process::id()
+    ));
+    let write_config = |poll_interval: u64| {
+        let config = format!(
+            r#"
+horizon_url = "{horizon}"
+poll_interval_seconds = {poll_interval}
+
+[[rules]]
+name = "stable-delivery"
+account = "{account}"
+webhook_url = "{webhook}"
+"#,
+            horizon = horizon.uri(),
+            account = account,
+            webhook = webhook,
+            poll_interval = poll_interval,
+        );
+        fs::write(&config_path, config).unwrap();
+    };
+
+    write_config(1);
+    let cfg = txwatch_core::config::AppConfig::load(&config_path).unwrap();
+    let mut state = txwatch_poller::ReloadState::new(cfg);
+
+    // Reload touching only non-delivery fields (poll interval).
+    write_config(2);
+    let reloaded = txwatch_core::config::AppConfig::load(&config_path).unwrap();
+    let rebuilds = state.apply_reload(reloaded);
+    let _ = fs::remove_file(&config_path);
+
+    assert!(
+        rebuilds.is_empty(),
+        "expected no webhook client rebuilds when delivery fields are unchanged, got {:?}",
+        rebuilds
+    );
+}

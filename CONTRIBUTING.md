@@ -45,6 +45,62 @@ To watch a different contract or change alert rules:
 docker compose down
 ```
 
+### Signed + gzip receiver profile (HMAC verification)
+
+To rehearse the full webhook delivery contract locally — HMAC-SHA256 signature
+verification and gzip-compressed bodies — start the stack with the `signed`
+profile:
+
+```bash
+WEBHOOK_SECRET=dev-secret docker compose --profile signed up
+```
+
+This starts the same **txwatch** service plus a verifying receiver variant
+(the Node example receiver) that:
+
+- reads the shared secret from the `WEBHOOK_SECRET` environment variable,
+- verifies the `X-TxWatch-Signature` HMAC header on every delivery, and
+- decompresses gzip bodies when `webhook_compress = true`.
+
+The profile's config block mirrors the documented contract:
+
+```toml
+webhook_url      = "http://receiver:8081/webhook"
+webhook_secret   = "${WEBHOOK_SECRET}"
+webhook_compress = true
+```
+
+#### Smoke run
+
+1. Start the profile (see command above) and wait for the receiver to log
+   `receiver listening on :8081`.
+2. Trigger a delivery — either wait for the next matching transaction on the
+   watched contract, or send a test payload:
+
+   ```bash
+   curl -X POST http://localhost:8081/webhook \
+     -H "Content-Type: application/json" \
+     -H "Content-Encoding: gzip" \
+     --data-binary @<(printf '{"test":"payload"}' | gzip)
+   ```
+
+3. Confirm the receiver logs a verified delivery, e.g.:
+
+   ```
+   receiver | signature verified (HMAC-SHA256) — decompressed 42 bytes
+   receiver | {"timestamp":"...","method":"POST","url":"/webhook","body":{...}}
+   ```
+
+A delivery that fails signature verification is logged as
+`signature mismatch — rejected` and returns HTTP 401, so a green smoke run
+proves both the compression and signing paths end to end.
+
+Stop the profile with:
+
+```bash
+docker compose --profile signed down
+```
+
 ---
 
 ## Sister repos
@@ -196,6 +252,31 @@ Run the command tests when the CLI builds:
 cargo test --locked -p txwatch --test schema
 ```
 
+## Generated documentation
+
+The alert-rule tables and payload field lists in `README.md` and
+`docs/alert-rules.md` are **generated**, not hand-maintained. They are produced
+from the `list-rules` catalogue command output and the payload golden fixtures.
+Do not edit these tables by hand — any manual edit will be overwritten and will
+fail CI.
+
+Regenerate the documentation snippets from the repository root:
+
+```bash
+make docs
+```
+
+Verify that the committed snippets match the regenerated output (this is what
+CI runs):
+
+```bash
+make docs-check
+```
+
+If `make docs-check` fails, run `make docs` and commit the updated files
+together with your change. CI fails on drift between the committed snippets and
+the regenerated output.
+
 ## Dependency checks
 
 CI runs [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) on every pull
@@ -260,15 +341,44 @@ pub enum AlertRule {
 
 Add a match arm in `AlertRule::validate()`. Validation runs at startup via
 `txwatch --config <file> validate`, so reject bad config early with a clear
-message that names the contract label:
+message that names the contract label and the field path.
+
+**Always compose the error through the contract-scoped validation helper**
+(`contract_validation_error(contract_label, field_path, constraint)` in
+`crates/config/src/lib.rs`) rather than writing a `bail!` message by hand. The
+helper produces the normalized format:
+
+```
+contract '<label>': <field path>: <constraint>
+```
+
+For example:
 
 ```rust
 AlertRule::MyNewRule { my_field } => {
     if my_field.trim().is_empty() {
-        bail!("contract '{}': MyNewRule my_field must not be empty", contract_label);
+        bail!(
+            "{}",
+            contract_validation_error(contract_label, "MyNewRule.my_field", "must not be empty")
+        );
     }
 }
 ```
+
+Every validation failure must include the contract label, the field path, and
+the constraint so operators triaging multi-contract configs can locate the
+offending entry without bisecting the file. Do not interpolate the label or
+field path into ad-hoc `bail!` strings.
+
+To audit that no validation site bypasses the helper, run:
+
+```bash
+grep -rn 'bail!' crates/config/src/ | grep -v 'contract_validation_error'
+```
+
+The only acceptable matches are the helper definition itself and non-validation
+`bail!` sites (e.g. I/O or parse errors that are not contract-scoped). Include
+the output of this command in your PR description.
 
 ### Step 3 — Provide `label()` and `rule_type()` (`crates/config/src/lib.rs`)
 
@@ -368,7 +478,8 @@ Use the existing rules as templates — they cover the common shapes:
 Copy this into your PR description and tick each item:
 
 - [ ] Added the variant to the `AlertRule` enum in `crates/config/src/lib.rs`
-- [ ] Added a validation arm in `AlertRule::validate()` with a clear error message
+- [ ] Added a validation arm in `AlertRule::validate()` routed through `contract_validation_error()` (label + field path + constraint)
+- [ ] Ran the `bail!` grep audit and confirmed no contract-scoped validation site bypasses the helper
 - [ ] Updated `AlertRule::label()` for the new variant
 - [ ] Updated `AlertRule::rule_type()` with a stable string
 - [ ] Added an `eval_rule()` match arm in `crates/rules/src/lib.rs`
