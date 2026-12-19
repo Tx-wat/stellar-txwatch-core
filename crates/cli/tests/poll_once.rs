@@ -450,6 +450,183 @@ account = "{account}"
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ops_addr_serves_metrics_and_stream_on_one_listener() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::time::{Duration, Instant};
+
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let horizon = MockServer::start().await;
+    let account = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+    let tx_hash = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+
+    let tx_json = serde_json::json!({
+        "_links": {},
+        "id": tx_hash,
+        "paging_token": "1",
+        "successful": true,
+        "hash": tx_hash,
+        "ledger": 1,
+        "created_at": "2024-01-01T00:00:00Z",
+        "source_account": account,
+        "source_account_sequence": "1",
+        "fee_account": account,
+        "fee_charged": "100",
+        "max_fee": "100",
+        "operation_count": 1,
+        "envelope_xdr": "",
+        "result_xdr": "",
+        "result_meta_xdr": "",
+        "fee_meta_xdr": "",
+        "memo_type": "none",
+        "signatures": [],
+        "valid_after": null,
+        "valid_before": null,
+        "fee_bump_transaction": null,
+        "inner_transaction": null,
+        "preconditions": null
+    });
+    let records = serde_json::json!({
+        "_links": {},
+        "_embedded": { "records": [tx_json] }
+    });
+    Mock::given(method("GET"))
+        .and(path(format!("/accounts/{}/transactions", account)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(records))
+        .mount(&horizon)
+        .await;
+
+    // Pick a free port for the single operational listener.
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let ops_addr = probe.local_addr().unwrap();
+    drop(probe);
+
+    let config_path = env::temp_dir().join(format!(
+        "txwatch_ops_addr_e2e_{}.toml",
+        std::process::id()
+    ));
+    let config = format!(
+        r#"
+horizon_url = "{horizon}"
+poll_interval_seconds = 1
+
+[[rules]]
+name = "ops-e2e"
+account = "{account}"
+"#,
+        horizon = horizon.uri(),
+        account = account,
+    );
+    fs::write(&config_path, config).unwrap();
+
+    let mut child = txwatch_bin()
+        .arg("--config")
+        .arg(&config_path)
+        .args(["watch", "--poll-once", "--ops-addr", &ops_addr.to_string()])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("failed to spawn txwatch");
+
+    // Wait for the single listener to accept connections.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut connected = false;
+    while Instant::now() < deadline {
+        if TcpStream::connect(ops_addr).is_ok() {
+            connected = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(connected, "could not connect to --ops-addr listener");
+
+    // 1. /metrics is served on the same listener.
+    let mut metrics_stream = TcpStream::connect(ops_addr).expect("connect for /metrics");
+    metrics_stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    metrics_stream
+        .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut metrics_buf = Vec::new();
+    metrics_stream.read_to_end(&mut metrics_buf).unwrap();
+    let metrics_text = String::from_utf8_lossy(&metrics_buf);
+    assert!(
+        metrics_text.starts_with("HTTP/1.1 200"),
+        "expected 200 from /metrics, got:\n{}",
+        metrics_text
+    );
+
+    // 2. /stream is served on the same listener and delivers the fired event.
+    let mut stream = TcpStream::connect(ops_addr).expect("connect for /stream");
+    stream
+        .write_all(b"GET /stream HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n")
+        .unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let read_deadline = Instant::now() + Duration::from_secs(10);
+    let mut saw_data = false;
+    while Instant::now() < read_deadline {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                buf.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&buf);
+                if text.contains("data:") {
+                    saw_data = true;
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_file(&config_path);
+
+    let text = String::from_utf8_lossy(&buf);
+    assert!(
+        saw_data,
+        "expected SSE client on --ops-addr to receive a data: event, got:\n{}",
+        text
+    );
+    assert!(
+        text.contains(tx_hash),
+        "expected SSE event to reference the fired transaction, got:\n{}",
+        text
+    );
+}
+
+#[test]
+fn watch_help_documents_ops_addr_and_deprecates_legacy_flags() {
+    let output = txwatch_bin()
+        .args(["watch", "--help"])
+        .output()
+        .expect("failed to run txwatch");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("--ops-addr"),
+        "help should list --ops-addr:\n{}",
+        stdout
+    );
+    let lower = stdout.to_lowercase();
+    assert!(
+        lower.contains("deprecated"),
+        "help should mark legacy metrics/stream flags as deprecated:\n{}",
+        stdout
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn reload_with_changed_webhook_url_rebuilds_client_and_delivers_to_new_receiver() {
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
