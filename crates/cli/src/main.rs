@@ -812,7 +812,7 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
 
             if let Some(labels) = &contracts {
-                cfg.contracts.retain(|c| labels.iter().any(|l| l == &c.label));
+                apply_contract_label_filter(&mut cfg, labels)?;
             }
 
             if poll_once {
@@ -824,6 +824,48 @@ async fn main() -> Result<()> {
             run_watch(cli.config, cfg, dry_run, from_beginning, stream_addr, stream_token).await
         }
     }
+}
+
+/// Filters `cfg.contracts` down to only those whose `label` is present in
+/// `labels` (exact match, case-sensitive). Semantics:
+/// - An empty `labels` list is treated as "no filter requested" (a no-op),
+///   matching the behavior before `--contracts` was passed at all.
+/// - A `labels` entry that matches zero configured contracts is reported by
+///   name in the returned error, rather than being silently ignored.
+/// - If every contract ends up filtered out, that is also an error (running
+///   `watch` with zero contracts is never useful and likely indicates a typo).
+fn apply_contract_label_filter(cfg: &mut AppConfig, labels: &[String]) -> Result<()> {
+    if labels.is_empty() {
+        return Ok(());
+    }
+
+    let known: std::collections::HashSet<&str> =
+        cfg.contracts.iter().map(|c| c.label.as_str()).collect();
+    let unknown: Vec<&String> = labels.iter().filter(|l| !known.contains(l.as_str())).collect();
+    if !unknown.is_empty() {
+        let unknown_list = unknown
+            .iter()
+            .map(|s| s.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let available = cfg
+            .contracts
+            .iter()
+            .map(|c| c.label.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        anyhow::bail!(
+            "--contracts specified unknown label(s): {unknown_list} (available labels: {available})"
+        );
+    }
+
+    cfg.contracts.retain(|c| labels.iter().any(|l| l == &c.label));
+
+    if cfg.contracts.is_empty() {
+        anyhow::bail!("--contracts filter matched zero contracts; nothing to watch");
+    }
+
+    Ok(())
 }
 
 /// Sends a HEAD request to `url` and reports whether the endpoint responded.
