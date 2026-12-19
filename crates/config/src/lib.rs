@@ -747,6 +747,14 @@ pub struct WatchedContract {
     /// Unset disables cooldown suppression. The timer is in-memory and resets on restart.
     #[serde(default)]
     pub alert_cooldown_secs: Option<u64>,
+    /// Per-rule-type cooldown overrides (Issue #694), keyed by `AlertRule::rule_type()`
+    /// (e.g. `"LargeTransfer"`). When a rule type has an entry here, it is used
+    /// instead of `alert_cooldown_secs` for that rule type only; rule types not
+    /// listed still fall back to `alert_cooldown_secs`. Unlike `alert_cooldown_secs`,
+    /// a value of `0` here means "no cooldown for this rule type" rather than being
+    /// rejected, so it can be used to opt a specific rule out of a contract-wide cooldown.
+    #[serde(default)]
+    pub rule_cooldown_overrides_secs: HashMap<String, u64>,
     #[serde(default)]
     pub max_alerts_per_minute: Option<u64>,
     #[serde(default)]
@@ -1666,6 +1674,7 @@ mod tests {
             horizon_url: None,
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
+            rule_cooldown_overrides_secs: std::collections::HashMap::new(),
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             tags: None,
@@ -3191,6 +3200,7 @@ webhook_url = "https://example.com/hook"
                     horizon_url: None,
                     max_alerts_per_cycle: None,
                     alert_cooldown_secs: None,
+                    rule_cooldown_overrides_secs: std::collections::HashMap::new(),
                     webhook_timeout_seconds: None,
                     allow_internal_webhook_urls: None,
                     tags: None,

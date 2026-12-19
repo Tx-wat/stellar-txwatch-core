@@ -438,6 +438,7 @@ mod tests {
             horizon_url: None,
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
+            rule_cooldown_overrides_secs: std::collections::HashMap::new(),
             max_alerts_per_minute: None,
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
