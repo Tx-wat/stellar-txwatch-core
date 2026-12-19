@@ -95,6 +95,66 @@ pub mod metrics;
 #[cfg(feature = "metrics")]
 pub use metrics::serve_metrics;
 
+// ── Typed Horizon fetch errors (issue #679) ────────────────────────────────────
+
+/// Classifies a Horizon fetch failure on the live polling path so operators
+/// can distinguish transient/rate-limit conditions from genuine HTTP errors
+/// and raw transport failures, and so each class can be counted separately
+/// (`txwatch_horizon_errors_total{status_code=...}`).
+#[derive(Debug)]
+enum HorizonFetchError {
+    /// The request never got an HTTP response (DNS, TCP, TLS, timeout, etc).
+    Transport(String),
+    /// Horizon answered 429 Too Many Requests.
+    RateLimited { retry_after: u64 },
+    /// Horizon answered 410 Gone (paging cursor expired).
+    CursorExpired,
+    /// Any other non-success HTTP status.
+    HttpStatus(u16),
+}
+
+impl std::fmt::Display for HorizonFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HorizonFetchError::Transport(e) => write!(f, "Horizon request failed before a response was received: {e}"),
+            HorizonFetchError::RateLimited { retry_after } => {
+                write!(f, "Horizon returned 429 Too Many Requests (retry after {retry_after}s)")
+            }
+            HorizonFetchError::CursorExpired => write!(f, "Horizon returned 410 Gone (cursor expired)"),
+            HorizonFetchError::HttpStatus(code) => write!(f, "Horizon returned HTTP {code}"),
+        }
+    }
+}
+
+impl std::error::Error for HorizonFetchError {}
+
+impl HorizonFetchError {
+    /// Label used for the `status_code` metric dimension. Transport failures
+    /// (no HTTP response at all) get the synthetic label `"transport"` rather
+    /// than being silently dropped from the metric.
+    fn metric_label(&self) -> String {
+        match self {
+            HorizonFetchError::Transport(_) => "transport".to_string(),
+            HorizonFetchError::RateLimited { .. } => "429".to_string(),
+            HorizonFetchError::CursorExpired => "410".to_string(),
+            HorizonFetchError::HttpStatus(code) => code.to_string(),
+        }
+    }
+}
+
+#[cfg(feature = "metrics")]
+fn record_horizon_fetch_error(err: &HorizonFetchError) {
+    let label = err.metric_label();
+    if let Ok(code) = label.parse::<u16>() {
+        metrics::inc_horizon_error(code);
+    } else {
+        metrics::inc_horizon_error_label(&label);
+    }
+    if matches!(err, HorizonFetchError::RateLimited { .. }) {
+        metrics::inc_horizon_rate_limits();
+    }
+}
+
 // ── Horizon response shapes ───────────────────────────────────────────────────
 
 /// Horizon operation record — we only need the fields relevant to Soroban.
@@ -1019,11 +1079,15 @@ async fn poll_contract_with_cooldowns(
             poll_base, contract.contract_id, page_cursor
         );
 
-        let response = client
-            .get(&url)
-            .send()
-            .await
-            .with_context(|| format!("GET {} failed", url))?;
+        let response = match client.get(&url).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let fetch_err = HorizonFetchError::Transport(e.to_string());
+                #[cfg(feature = "metrics")]
+                record_horizon_fetch_error(&fetch_err);
+                return Err(anyhow::Error::new(fetch_err)).with_context(|| format!("GET {} failed", url));
+            }
+        };
 
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             let retry_after = response
@@ -1033,6 +1097,8 @@ async fn poll_contract_with_cooldowns(
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(5);
             warn!(contract = %contract.label, retry_after, "Horizon returned 429 — backing off");
+            #[cfg(feature = "metrics")]
+            record_horizon_fetch_error(&HorizonFetchError::RateLimited { retry_after });
             tokio::time::sleep(Duration::from_secs(retry_after)).await;
             return Ok((tx_count, alert_count, suppressed));
         }
@@ -1041,12 +1107,17 @@ async fn poll_contract_with_cooldowns(
         // Reset to "now" so the next poll resumes from the current ledger.
         if response.status() == reqwest::StatusCode::GONE {
             warn!(contract = %contract.label, cursor = %page_cursor, "Horizon returned 410 — cursor expired, resetting to \"now\"");
+            #[cfg(feature = "metrics")]
+            record_horizon_fetch_error(&HorizonFetchError::CursorExpired);
             cursors.insert(contract.contract_id.clone(), "now".to_string());
             return Ok((tx_count, alert_count, suppressed));
         }
 
         if !response.status().is_success() {
-            anyhow::bail!("Horizon returned HTTP {} for {}", response.status(), url);
+            let fetch_err = HorizonFetchError::HttpStatus(response.status().as_u16());
+            #[cfg(feature = "metrics")]
+            record_horizon_fetch_error(&fetch_err);
+            return Err(anyhow::Error::new(fetch_err)).with_context(|| format!("for {}", url));
         }
 
         let page: HorizonPage<HorizonTransactionWithOps> = response
