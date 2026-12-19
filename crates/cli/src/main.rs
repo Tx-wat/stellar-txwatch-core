@@ -398,6 +398,17 @@ async fn main() -> Result<()> {
     }
 
     match cli.command {
+        Command::Schema => {
+            let schema = serde_json::to_string_pretty(&AppConfig::json_schema())?;
+            println!("{}", schema);
+            return Ok(());
+        }
+        
+        Command::Healthcheck => {
+            check_container_process()?;
+            return Ok(());
+        }
+        
         Command::Validate { check_webhooks, check_contracts, output } => {
             let cfg = AppConfig::from_file(&cli.config)
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;

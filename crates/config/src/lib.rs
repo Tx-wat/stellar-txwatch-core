@@ -565,6 +565,19 @@ impl TlsConfig {
 #[serde(transparent)]
 pub struct SecretString(String);
 
+impl schemars::JsonSchema for SecretString {
+    fn schema_name() -> String {
+        "SecretString".to_string()
+    }
+
+    fn json_schema(_gen: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
+        schemars::schema::Schema::Object(schemars::schema::SchemaObject {
+            instance_type: Some(schemars::schema::InstanceType::String.into()),
+            ..Default::default()
+        })
+    }
+}
+
 impl SecretString {
     pub fn new(value: impl Into<String>) -> Self {
         Self(value.into())

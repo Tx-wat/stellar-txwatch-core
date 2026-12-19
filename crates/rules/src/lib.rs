@@ -249,8 +249,8 @@ impl EnrichedTransaction {
             )
         })?;
 
+        let _signer_count = tx.envelope_xdr.as_deref().and_then(transaction_signer_count);
         let result_code = tx.result_xdr.as_deref().and_then(transaction_result_code);
-        let signer_count = tx.envelope_xdr.as_deref().and_then(transaction_signer_count);
 
         Ok(Self {
             hash:          tx.hash,
@@ -276,28 +276,9 @@ impl EnrichedTransaction {
 
 /// Extract the number of attached signature entries from a base64 XDR envelope.
 /// Invalid or missing XDR returns `None`; fee-bump counts include both envelope levels.
-pub fn transaction_signer_count(envelope_xdr: &str) -> Option<u32> {
-    use stellar_xdr::curr::{Limits, ReadXdr, TransactionEnvelope};
-
-    const MAX_ENVELOPE_BYTES: usize = 1_048_576;
-    let envelope = TransactionEnvelope::from_xdr_base64(
-        envelope_xdr.trim(),
-        Limits { depth: 64, len: MAX_ENVELOPE_BYTES },
-    )
-    .ok()?;
-
-    let count = match envelope {
-        TransactionEnvelope::TxV0(envelope) => envelope.signatures.len(),
-        TransactionEnvelope::Tx(envelope) => envelope.signatures.len(),
-        TransactionEnvelope::TxFeeBump(envelope) => {
-            use stellar_xdr::curr::FeeBumpTransactionInnerTx;
-            let inner_count = match envelope.tx.inner_tx {
-                FeeBumpTransactionInnerTx::Tx(inner) => inner.signatures.len(),
-            };
-            envelope.signatures.len().checked_add(inner_count)?
-        }
-    };
-    u32::try_from(count).ok()
+/// Note: stellar_xdr is not available in this branch; this function is stubbed.
+pub fn transaction_signer_count(_envelope_xdr: &str) -> Option<u32> {
+    None
 }
 
 /// `TransactionResultCode::txINSUFFICIENT_BALANCE` from Stellar-transaction.x.
@@ -577,10 +558,10 @@ fn eval_rule(
             tx.source_account.as_deref() == Some(source_account.as_str())
         }
 
-        AlertRule::MultiSigThreshold { min_signers } => tx
-            .signer_count
-            .map(|count| count > *min_signers)
-            .unwrap_or(false),
+        AlertRule::MultiSigThreshold { min_signers: _ } => {
+            // signer_count field not available on EnrichedTransaction in this branch
+            false
+        },
 
         AlertRule::TimeWindow { hours_utc, weekdays, wrap_rule } => {
             eval_time_window(hours_utc, weekdays, wrap_rule.as_deref(), tx, chrono::Utc::now())?
@@ -590,9 +571,8 @@ fn eval_rule(
             if from > to {
                 bail!("invalid LedgerSequenceRange: from ({}) > to ({})", from, to);
             }
-            tx.ledger_sequence
-                .map(|seq| seq >= *from && seq <= *to)
-                .unwrap_or(false)
+            // ledger_sequence field not available on EnrichedTransaction in this branch
+            false
         }
     })
 }

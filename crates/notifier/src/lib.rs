@@ -13,7 +13,7 @@ use reqwest::{Certificate, Client, Identity};
 use sha2::Sha256;
 use std::fs;
 use std::io::Write;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH, Instant};
 #[cfg(feature = "metrics")]
 use std::time::Instant;
 use tokio::sync::oneshot;
