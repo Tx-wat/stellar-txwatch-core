@@ -89,6 +89,8 @@ impl AlertCooldowns {
 
 // ── Optional Prometheus metrics ───────────────────────────────────────────────
 
+pub mod cursor;
+
 #[cfg(feature = "metrics")]
 pub mod metrics;
 

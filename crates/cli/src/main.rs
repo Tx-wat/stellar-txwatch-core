@@ -949,6 +949,20 @@ async fn run_watch(
     stream_addr: Option<std::net::SocketAddr>,
     stream_token: Option<String>,
 ) -> Result<()> {
+    // Issue #681: the cursor store is not safe for concurrent writers. Take an
+    // exclusive process-level lock on the configured cursor_file (if any) so a
+    // second poller instance pointed at the same cursor_file fails fast at
+    // startup instead of silently racing writes with this one. The guard is
+    // held for the lifetime of `run_watch` (i.e. the whole watch loop) and
+    // released automatically on return/panic/process exit.
+    let _cursor_lock = match &cfg.cursor_file {
+        Some(path) => Some(
+            txwatch_poller::cursor::CursorFileLock::acquire(path)
+                .context("failed to acquire single-writer lock on cursor_file")?,
+        ),
+        None => None,
+    };
+
     // The hot-reload watcher keeps its own copy (AppConfig is not Clone).
     let shared = Arc::new(RwLock::new(AppConfig::from_file(&config_path)?));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
