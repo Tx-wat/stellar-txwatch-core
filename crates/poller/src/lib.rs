@@ -17,7 +17,7 @@ use std::fs;
 use tokio::sync::{oneshot, watch};
 use tracing::{debug, error, info, warn};
 use txwatch_config::{AppConfig, WatchedContract};
-use txwatch_notifier::{build_tls_client, send_webhook_with_headers};
+use txwatch_notifier::{build_tls_client, send_webhook_with_headers_and_status};
 use txwatch_rules::{evaluate, extract_soroban_details, EnrichedTransaction, HorizonOperation, HorizonTransaction};
 
 // ── Circuit breaker ───────────────────────────────────────────────────────────
@@ -1150,8 +1150,9 @@ async fn poll_contract_with_cooldowns(
                     // drop the sender externally.
                     let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
                     std::mem::forget(_shutdown_tx);
-                    if let Err(e) = send_webhook_with_headers(
+                    if let Err(e) = send_webhook_with_headers_and_status(
                         webhook_client, &contract.webhook_url, &payload, contract.webhook_secret.as_deref(), &contract.webhook_headers, contract.webhook_compress,
+                        contract.webhook_expected_status,
                         shutdown_rx,
                     ).await {
                         error!(contract = %contract.label, rule = %payload.rule_triggered,
@@ -1383,6 +1384,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: horizon_override,
         }
     }
@@ -1453,6 +1456,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: Some(server.uri()),
         };
         let mut cursors: HashMap<String, String> = HashMap::new();
@@ -1526,6 +1531,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: Some(server.uri()),
             max_alerts_per_cycle: Some(2),
             alert_cooldown_secs: None,
@@ -1749,6 +1756,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: Some(server.uri()),
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
@@ -1796,6 +1805,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: Some(server.uri()),
         };
 
@@ -1842,6 +1853,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: Some(server.uri()),
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
@@ -1903,6 +1916,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: Some(server.uri()),
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
@@ -1982,6 +1997,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: None,
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
@@ -2070,6 +2087,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: Some(server.uri()),
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
@@ -2157,6 +2176,8 @@ mod tests {
                     webhook_rule_filter: Vec::new(),
                     webhook_compress: false,
                     enabled: true,
+                    webhook_expected_status: None,
+                    horizon_timeout_secs: None,
                     test_horizon_base_url: None,
                     max_alerts_per_cycle: None,
                     alert_cooldown_secs: None,
@@ -2180,6 +2201,8 @@ mod tests {
                     webhook_rule_filter: Vec::new(),
                     webhook_compress: false,
                     enabled: true,
+                    webhook_expected_status: None,
+                    horizon_timeout_secs: None,
                     test_horizon_base_url: None,
                     max_alerts_per_cycle: None,
                     alert_cooldown_secs: None,
@@ -2203,6 +2226,8 @@ mod tests {
                     webhook_rule_filter: Vec::new(),
                     webhook_compress: false,
                     enabled: true,
+                    webhook_expected_status: None,
+                    horizon_timeout_secs: None,
                     test_horizon_base_url: None,
                     max_alerts_per_cycle: None,
                     alert_cooldown_secs: None,
@@ -2293,6 +2318,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: Some(server.uri()),
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
@@ -2441,6 +2468,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: Some(server.uri()),
         };
         let mut cursors: HashMap<String, String> = HashMap::new();

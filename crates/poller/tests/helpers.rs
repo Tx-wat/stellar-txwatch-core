@@ -22,6 +22,8 @@ pub fn contract(webhook_url: &str, rules: Vec<AlertRule>) -> WatchedContract {
         cursor_alias: None,
         webhook_compress: false,
         enabled: true,
+        webhook_expected_status: None,
+        horizon_timeout_secs: None,
         webhook_rule_filter: Vec::new(),
         webhook_timeout_seconds: None,
         allow_internal_webhook_urls: Some(false),

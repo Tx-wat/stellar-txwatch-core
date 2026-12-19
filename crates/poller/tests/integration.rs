@@ -457,6 +457,8 @@ fn cursor_advances_after_each_transaction() {
         webhook_rule_filter: Vec::new(),
         webhook_compress: false,
         enabled: true,
+        webhook_expected_status: None,
+        horizon_timeout_secs: None,
         horizon_base_url_override: None,
         max_alerts_per_minute: None,
         cursor_alias: None,

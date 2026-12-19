@@ -567,6 +567,20 @@ pub fn rule_matches_filter(rule_type: &str, filter: &[String]) -> bool {
     filter.is_empty() || filter.iter().any(|f| f == rule_type)
 }
 
+/// Whether `status` should be treated as a successful delivery (Issue #688).
+///
+/// When `expected` is `Some(code)`, the response must match that exact status
+/// code — other 2xx statuses are treated as failures, so a receiver that only
+/// ever answers e.g. `202 Accepted` can require that specific code rather than
+/// silently accepting any 2xx. When `expected` is `None`, the default "any
+/// 2xx" behaviour applies.
+fn is_expected_success(status: reqwest::StatusCode, expected: Option<u16>) -> bool {
+    match expected {
+        Some(code) => status.as_u16() == code,
+        None => status.is_success(),
+    }
+}
+
 /// POST `payload` to `url`, retrying up to `MAX_RETRIES` times with
 /// exponential backoff (2 s → 4 s → 8 s). Logs each attempt.
 ///
@@ -606,6 +620,25 @@ pub async fn send_webhook_with_headers(
     compress: bool,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
+    send_webhook_with_headers_and_status(client, url, payload, secret, headers, compress, None, shutdown).await
+}
+
+/// Variant of [`send_webhook_with_headers`] that honours an explicit expected
+/// success status (Issue #688). When `expected_status` is `Some(code)`, only a
+/// response whose status equals `code` exactly is treated as a successful
+/// delivery; any other status — including a different 2xx — is retried like a
+/// failure. When `expected_status` is `None`, the default "any 2xx" semantics
+/// documented on [`send_webhook`] apply.
+pub async fn send_webhook_with_headers_and_status(
+    client: &Client,
+    url: &str,
+    payload: &AlertPayload,
+    secret: Option<&str>,
+    headers: &HashMap<String, String>,
+    compress: bool,
+    expected_status: Option<u16>,
+    shutdown: oneshot::Receiver<()>,
+) -> Result<DeliveryResult> {
     txwatch_config::validate_webhook_headers(headers)?;
     let mut fields = HeaderMap::new();
     for (name, value) in headers {
@@ -614,7 +647,10 @@ pub async fn send_webhook_with_headers(
         value.set_sensitive(true);
         fields.insert(name, value);
     }
-    send_webhook_with_backoff_opts(client, url, payload, secret, compress, fields, RETRY_BASE_DELAY, shutdown).await
+    send_webhook_with_backoff_opts(
+        client, url, payload, secret, compress, fields, expected_status, RETRY_BASE_DELAY, shutdown,
+    )
+    .await
 }
 
 /// Convenience wrapper around [`send_webhook`] for one-shot callers that have no
@@ -645,7 +681,7 @@ async fn send_webhook_with_backoff(
     mut shutdown:  oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
     send_webhook_with_backoff_opts(
-        client, url, payload, secret, false, HeaderMap::new(), backoff_base, shutdown,
+        client, url, payload, secret, false, HeaderMap::new(), None, backoff_base, shutdown,
     )
     .await
 }
@@ -664,14 +700,15 @@ fn gzip_compress(data: &[u8]) -> Result<Vec<u8>> {
 /// Core delivery loop. When `compress` is `true` the serialized payload is
 /// gzip-compressed and sent with `Content-Encoding: gzip` (Issue #540).
 async fn send_webhook_with_backoff_opts(
-    client:        &Client,
-    url:           &str,
-    payload:       &AlertPayload,
-    secret:        Option<&str>,
-    compress:      bool,
-    headers:       HeaderMap,
-    backoff_base:  Duration,
-    mut shutdown:  oneshot::Receiver<()>,
+    client:          &Client,
+    url:             &str,
+    payload:         &AlertPayload,
+    secret:          Option<&str>,
+    compress:        bool,
+    headers:         HeaderMap,
+    expected_status: Option<u16>,
+    backoff_base:    Duration,
+    mut shutdown:    oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
     let span = span!(
         Level::INFO,
@@ -727,7 +764,7 @@ async fn send_webhook_with_backoff_opts(
         observe_webhook_latency(request_started.elapsed());
 
         match response {
-            Ok(resp) if resp.status().is_success() => {
+            Ok(resp) if is_expected_success(resp.status(), expected_status) => {
                 let final_status = resp.status().as_u16();
                 span.record("status", final_status);
                 // Issue #744: capture an optional receiver-supplied id from the
@@ -787,6 +824,18 @@ async fn send_webhook_with_backoff_opts(
                         "webhook attempt failed: redirect responses are not followed"
                     );
                     last_err = Some(anyhow!("HTTP {} (redirect not followed)", status));
+                } else if let Some(expected) = expected_status {
+                    // Issue #688: an explicit expected status was configured and this
+                    // response did not match it, even if it was otherwise a 2xx.
+                    warn!(
+                        timestamp = %ts,
+                        attempt   = attempt,
+                        url       = %url,
+                        status    = %status,
+                        expected  = expected,
+                        "webhook attempt failed: response status did not match the configured expected status"
+                    );
+                    last_err = Some(anyhow!("HTTP {} (expected {})", status, expected));
                 } else {
                     warn!(
                         timestamp = %ts,
