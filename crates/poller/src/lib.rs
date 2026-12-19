@@ -448,23 +448,14 @@ async fn run_internal(
     let mut breakers: HashMap<String, CircuitBreaker> = HashMap::new();
     let mut alert_cooldowns: HashMap<String, AlertCooldowns> = HashMap::new();
 
-    let contracts_list = cfg.contracts.iter().map(|c| c.label.as_str()).collect::<Vec<_>>().join(", ");
-    let mut networks: Vec<&str> = cfg.contracts.iter().map(|c| c.network.as_str()).collect();
-    networks.sort(); networks.dedup();
-    let networks_str = networks.join(", ");
-
-    let mut horizon_urls: Vec<(&str, &str)> = cfg
-        .contracts.iter().map(|c| (c.network.as_str(), c.network.horizon_base_url())).collect();
-    horizon_urls.sort(); horizon_urls.dedup();
-    let horizon_urls_str = horizon_urls.iter()
-        .map(|(net, url)| format!("{}={}", net, url)).collect::<Vec<_>>().join(", ");
+    let summary = startup_summary_fields(&cfg);
 
     info!(
         version        = env!("CARGO_PKG_VERSION"),
         contracts      = n_contracts,
-        contracts_list = %contracts_list,
-        networks       = %networks_str,
-        horizon_urls   = %horizon_urls_str,
+        contracts_list = %summary.contracts_list,
+        networks       = %summary.networks,
+        horizon_urls   = %summary.horizon_urls,
         interval_secs  = cfg.poll_interval_seconds,
         "TxWatch polling engine started"
     );
@@ -1321,20 +1312,41 @@ fn rate_limit_warning(poll_interval_seconds: u64, n_contracts: usize) -> Option<
     Some(n_contracts as u64 * 60 / poll_interval_seconds)
 }
 
-// ── Startup log field helpers (for testing) ──────────────────────────────────
+// ── Startup summary formatting (issue #675) ───────────────────────────────────
+//
+// The "contracts watched" / "networks" / "horizon URLs" fields logged once at
+// startup used to be computed inline at the call site, with a second,
+// separately-maintained copy of the same formatting logic living in a
+// `#[cfg(test)]`-only helper so tests could assert on the values. The two
+// copies had already drifted. This extracts one real helper that both the
+// startup log line and the tests call, so there is exactly one
+// implementation to keep correct.
+struct StartupSummary {
+    contracts_list: String,
+    networks: String,
+    horizon_urls: String,
+}
 
-#[cfg(test)]
-fn startup_log_fields(cfg: &AppConfig) -> (String, String, String, String) {
+fn startup_summary_fields(cfg: &AppConfig) -> StartupSummary {
     let contracts_list = cfg.contracts.iter().map(|c| c.label.as_str()).collect::<Vec<_>>().join(", ");
+
     let mut networks: Vec<&str> = cfg.contracts.iter().map(|c| c.network.as_str()).collect();
-    networks.sort(); networks.dedup();
+    networks.sort();
+    networks.dedup();
     let networks_str = networks.join(", ");
+
     let mut horizon_urls: Vec<(&str, &str)> = cfg
         .contracts.iter().map(|c| (c.network.as_str(), c.network.horizon_base_url())).collect();
-    horizon_urls.sort(); horizon_urls.dedup();
+    horizon_urls.sort();
+    horizon_urls.dedup();
     let horizon_urls_str = horizon_urls.iter()
         .map(|(net, url)| format!("{}={}", net, url)).collect::<Vec<_>>().join(", ");
-    (env!("CARGO_PKG_VERSION").to_string(), contracts_list, networks_str, horizon_urls_str)
+
+    StartupSummary {
+        contracts_list,
+        networks: networks_str,
+        horizon_urls: horizon_urls_str,
+    }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -1350,7 +1362,7 @@ mod tests {
     use crate::cursor::CursorMap;
     use crate::enrichment::fetch_soroban_details;
     use crate::horizon::HorizonPage;
-    use crate::poller::{poll_contract, startup_log_fields};
+    use crate::{poll_contract, startup_summary_fields};
 
     fn empty_page() -> serde_json::Value {
         serde_json::json!({ "_embedded": { "records": [] } })
@@ -2246,12 +2258,12 @@ mod tests {
             ],
         };
 
-        let (version, contracts_list, networks, horizon_urls) = startup_log_fields(&cfg);
-        assert!(!version.is_empty());
-        assert_eq!(contracts_list, "Contract A, Contract B, Contract C");
-        assert_eq!(networks, "mainnet, testnet");
-        assert!(horizon_urls.contains("mainnet=https://horizon.stellar.org"));
-        assert!(horizon_urls.contains("testnet=https://horizon-testnet.stellar.org"));
+        let summary = startup_summary_fields(&cfg);
+        assert!(!env!("CARGO_PKG_VERSION").is_empty());
+        assert_eq!(summary.contracts_list, "Contract A, Contract B, Contract C");
+        assert_eq!(summary.networks, "mainnet, testnet");
+        assert!(summary.horizon_urls.contains("mainnet=https://horizon.stellar.org"));
+        assert!(summary.horizon_urls.contains("testnet=https://horizon-testnet.stellar.org"));
     }
 
     /// Reads a counter's current value from the default Prometheus registry.
