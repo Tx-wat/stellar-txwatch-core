@@ -48,6 +48,39 @@ txwatch --config config/my-config.toml validate
 See [CONTRIBUTING.md](../CONTRIBUTING.md#configuration-schema) to regenerate the
 committed schema after configuration changes.
 
+### Schema determinism across feature configurations
+
+The output of `txwatch schema` must be **byte-identical** regardless of which
+Cargo features are enabled. The schema subcommand and the export example depend
+on `schemars` types compiled into the config crate, so any schema-related path
+must be gated identically across feature combinations. A full-feature CI build
+and a minimal release binary must produce the same document.
+
+CI enforces this in the feature-matrix job: the schema export is executed under
+both feature extremes (default/all features and `--no-default-features`) and the
+two outputs are compared byte-wise. Any divergence fails the job with guidance
+to gate schema generation identically across features.
+
+To reproduce the check locally:
+
+```bash
+# Full-feature schema
+cargo run --features full -- schema > /tmp/schema-full.json
+
+# Minimal-feature schema
+cargo run --no-default-features -- schema > /tmp/schema-min.json
+
+diff -u /tmp/schema-full.json /tmp/schema-min.json
+```
+
+To confirm the check catches drift, deliberately break feature gating (for
+example, wrap a schema-relevant field or type in a `#[cfg(feature = "...")]`
+attribute so it is only present in one configuration), rebuild both variants,
+and re-run the commands above. The `diff` must report a difference; revert the
+change afterwards. If the diff is empty when you expected a difference, the
+feature gating is not actually affecting the exported schema and the test is
+not exercising the intended path.
+
 ## Top-level options
 
 | Key | Type | Description |

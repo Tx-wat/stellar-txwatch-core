@@ -207,6 +207,47 @@ and, when a `webhook_secret` is set, `X-TxWatch-Signature` headers) logged by th
 receiver. Any alerts triggered by live contract activity will appear in the same
 log stream.
 
+#### Signed and gzip-compressed receiver profile
+
+To rehearse the full delivery contract — HMAC-SHA256 signatures **and** gzip-compressed
+bodies — start the stack with the `signed` profile:
+
+```bash
+# One command: starts txwatch + the verifying, gzip-aware receiver
+docker compose --profile signed up --build
+```
+
+The profile adds a `webhook-receiver-signed` service (the same Node.js example
+receiver, extended to verify `X-TxWatch-Signature` and gunzip bodies) and wires
+TxWatch to it with:
+
+```toml
+# Contract block used by the signed profile
+webhook_url      = "http://webhook-receiver-signed:3000/webhook"
+webhook_secret   = "${TXWATCH_WEBHOOK_SECRET}"   # interpolated from the environment
+webhook_compress = true                          # gzip the request body
+```
+
+The receiver reads the same secret from `TXWATCH_WEBHOOK_SECRET`, verifies the
+signature over the **decompressed** raw body bytes using a constant-time
+comparison, and logs `signature verified` for each accepted delivery.
+
+Smoke run (produces verified deliveries end to end):
+
+```bash
+# 1. Send a signed, gzip-compressed test payload through the same path TxWatch uses
+docker compose --profile signed exec txwatch txwatch --config /config.toml \
+  test-webhook --url http://webhook-receiver-signed:3000/webhook
+
+# 2. Confirm the receiver logged a verified delivery
+docker compose --profile signed logs -f webhook-receiver-signed
+```
+
+A successful smoke run prints `signature verified` followed by the decoded JSON
+alert payload in the receiver logs. If the signature check fails, the receiver
+responds `401` and logs `invalid signature`; check that `TXWATCH_WEBHOOK_SECRET`
+is set identically for both services.
+
 ---
 
 ## CLI
@@ -373,8 +414,13 @@ See [docs/alert-rules.md](docs/alert-rules.md) for full details.
 - `X-TxWatch-Version: <package version>`
 - `X-TxWatch-Idempotency-Key: {contract_id}:{transaction_hash}:{rule_type}` (unique key per contract, transaction, and rule)
 - `X-TxWatch-Signature: sha256=<hmac>` (optional, only when `webhook_secret` is configured — HMAC-SHA256 of the request body)
+- `Content-Encoding: gzip` (optional, only when `webhook_compress = true` — the body is gzip-compressed before signing)
 
 > **Security Note:** Webhook receivers must use constant-time comparison (e.g. `hmac.compare_digest` in Python or `crypto.timingSafeEqual` in Node.js) when validating `X-TxWatch-Signature` to protect against timing attacks. Naive equality (`==`) leaks timing information.
+
+> **Local rehearsal:** To exercise signatures and gzip compression end to end, run
+> `docker compose --profile signed up --build` — see
+> [Signed and gzip-compressed receiver profile](#signed-and-gzip-compressed-receiver-profile).
 
 **Fields:**
 - `rule_type` — stable machine-readable rule variant (e.g. `"LargeTransfer"`, `"HighFee"`); use this for programmatic routing
@@ -444,6 +490,15 @@ where `body_bytes` is the **raw JSON request body exactly as sent on the wire** 
 covers the raw bytes, **not** a canonicalized or re-serialized form. Do not parse and re-encode the
 JSON before verifying, as that will change the bytes and invalidate the signature. Compare the
 computed hex digest against the value after `sha256=` using a **constant-time comparison**.
+
+When `webhook_compress = true`, the body is gzip-compressed before signing, so the signature
+covers the **compressed** bytes. Decompress the body first, then verify the signature against the
+decompressed bytes (or verify against the compressed bytes before decompressing — either way, the
+bytes you verify must be the exact bytes that were signed).
+
+> **Local rehearsal:** The `--profile signed` Compose stack wires a verifying, gzip-aware receiver
+> for this contract — see
+> [Signed and gzip-compressed receiver profile](#signed-and-gzip-compressed-receiver-profile).
 
 ### Node.js
 

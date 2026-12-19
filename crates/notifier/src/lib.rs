@@ -268,6 +268,148 @@ pub fn build_tls_client_with_settings(
         .map_err(|e| anyhow!("failed to build mTLS HTTP client: {}", e))
 }
 
+/// Snapshot of the delivery-related fields of a contract's configuration.
+///
+/// Used by the reload path (Issue #742) to decide whether a per-contract
+/// webhook client must be rebuilt: only changes to the webhook URL or the
+/// TLS material (cert/key/CA paths) invalidate the cached client.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryConfigSnapshot {
+    /// Primary webhook URL.
+    pub webhook_url: String,
+    /// Optional secondary webhook URL.
+    pub webhook_url_secondary: Option<String>,
+    /// Optional mTLS client certificate path.
+    pub tls_client_cert: Option<String>,
+    /// Optional mTLS client key path.
+    pub tls_client_key: Option<String>,
+    /// Optional mTLS CA certificate path.
+    pub tls_ca_cert: Option<String>,
+    /// Optional pinned TLS certificate PEM.
+    pub webhook_tls_cert_pem: Option<String>,
+}
+
+impl DeliveryConfigSnapshot {
+    /// Build a snapshot from the individual delivery-related fields.
+    pub fn new(
+        webhook_url: &str,
+        webhook_url_secondary: Option<&str>,
+        tls: Option<&TlsConfig>,
+        webhook_tls_cert_pem: Option<&str>,
+    ) -> Self {
+        Self {
+            webhook_url: webhook_url.to_string(),
+            webhook_url_secondary: webhook_url_secondary.map(|s| s.to_string()),
+            tls_client_cert: tls.map(|t| t.client_cert.clone()),
+            tls_client_key: tls.map(|t| t.client_key.clone()),
+            tls_ca_cert: tls.and_then(|t| t.ca_cert.clone()),
+            webhook_tls_cert_pem: webhook_tls_cert_pem.map(|s| s.to_string()),
+        }
+    }
+
+    /// Returns `true` when the delivery-relevant fields differ between `self`
+    /// and `other` (Issue #742).
+    pub fn delivery_changed(&self, other: &Self) -> bool {
+        self != other
+    }
+}
+
+/// Returns `true` when a reload changed any delivery-related field (webhook
+/// URLs or TLS material) and therefore requires rebuilding per-contract
+/// webhook clients (Issue #742).
+pub fn delivery_config_changed(old: &DeliveryConfigSnapshot, new: &DeliveryConfigSnapshot) -> bool {
+    old.delivery_changed(new)
+}
+
+/// Build the webhook client for a contract from its delivery configuration.
+///
+/// Precedence: mTLS (`tls`) > pinned cert PEM > plain client. Used both at
+/// startup and by [`rebuild_webhook_client`] on config reload (Issue #742).
+pub fn build_contract_webhook_client(
+    tls: Option<&TlsConfig>,
+    webhook_tls_cert_pem: Option<&str>,
+    settings: &HttpClientSettings,
+) -> Result<Client> {
+    if let Some(tls) = tls {
+        build_tls_client_with_settings(tls, settings)
+    } else if let Some(pem) = webhook_tls_cert_pem {
+        build_pinned_cert_client_with_settings(pem, settings)
+    } else {
+        build_client_with_settings(settings)
+    }
+}
+
+/// Rebuild a contract's webhook client if (and only if) its delivery-related
+/// configuration changed (Issue #742).
+///
+/// Returns `Ok(Some(client))` when a rebuild happened, `Ok(None)` when the
+/// delivery fields are unchanged (no rebuild, no log), and `Err` when the new
+/// client could not be built. Rebuild events are logged with the contract
+/// label.
+pub fn rebuild_webhook_client(
+    contract_label: &str,
+    old: &DeliveryConfigSnapshot,
+    new: &DeliveryConfigSnapshot,
+    settings: &HttpClientSettings,
+) -> Result<Option<Client>> {
+    if !delivery_config_changed(old, new) {
+        debug!(
+            contract = %contract_label,
+            "webhook client rebuild skipped: delivery config unchanged"
+        );
+        return Ok(None);
+    }
+
+    let tls = match (&new.tls_client_cert, &new.tls_client_key) {
+        (Some(cert), Some(key)) => Some(TlsConfig {
+            client_cert: cert.clone(),
+            client_key: key.clone(),
+            ca_cert: new.tls_ca_cert.clone(),
+        }),
+        _ => None,
+    };
+
+    let client = build_contract_webhook_client(
+        tls.as_ref(),
+        new.webhook_tls_cert_pem.as_deref(),
+        settings,
+    )?;
+
+    info!(
+        contract = %contract_label,
+        webhook_url = %new.webhook_url,
+        tls_changed = old.tls_client_cert != new.tls_client_cert
+            || old.tls_client_key != new.tls_client_key
+            || old.tls_ca_cert != new.tls_ca_cert
+            || old.webhook_tls_cert_pem != new.webhook_tls_cert_pem,
+        url_changed = old.webhook_url != new.webhook_url
+            || old.webhook_url_secondary != new.webhook_url_secondary,
+        "rebuilt webhook client after config reload"
+    );
+
+    Ok(Some(client))
+}
+
+/// Rebuild webhook clients for a set of contracts whose delivery config
+/// changed (Issue #742).
+///
+/// `entries` maps contract label → (old snapshot, new snapshot). Contracts
+/// whose delivery fields are unchanged are skipped without logging a rebuild.
+/// Returns the labels of contracts that were rebuilt, along with their new
+/// clients.
+pub fn rebuild_webhook_clients(
+    entries: &[(String, DeliveryConfigSnapshot, DeliveryConfigSnapshot)],
+    settings: &HttpClientSettings,
+) -> Result<Vec<(String, Client)>> {
+    let mut rebuilt = Vec::new();
+    for (label, old, new) in entries {
+        if let Some(client) = rebuild_webhook_client(label, old, new, settings)? {
+            rebuilt.push((label.clone(), client));
+        }
+    }
+    Ok(rebuilt)
+}
+
 /// Build an HTTP client configured with a pinned TLS root certificate (Issue #362).
 pub fn build_pinned_cert_client(cert_pem: &str) -> Result<Client> {
     build_pinned_cert_client_with_settings(cert_pem, &HttpClientSettings::default())
@@ -1701,6 +1843,131 @@ mod tests {
             assert!(body.get("rules_triggered").is_none());
             assert_eq!(body["transaction_hash"], "tx1");
         }
+    }
+
+    // ── Reload / rebuild tests (Issue #742) ───────────────────────────────────
+
+    #[test]
+    fn delivery_config_changed_detects_url_and_tls_changes() {
+        let base = DeliveryConfigSnapshot::new(
+            "https://a.example/hook",
+            None,
+            None,
+            None,
+        );
+        let same = DeliveryConfigSnapshot::new(
+            "https://a.example/hook",
+            None,
+            None,
+            None,
+        );
+        assert!(!delivery_config_changed(&base, &same));
+
+        let url_changed = DeliveryConfigSnapshot::new(
+            "https://b.example/hook",
+            None,
+            None,
+            None,
+        );
+        assert!(delivery_config_changed(&base, &url_changed));
+
+        let tls = TlsConfig {
+            client_cert: "/tmp/c.crt".into(),
+            client_key: "/tmp/c.key".into(),
+            ca_cert: None,
+        };
+        let tls_changed = DeliveryConfigSnapshot::new(
+            "https://a.example/hook",
+            None,
+            Some(&tls),
+            None,
+        );
+        assert!(delivery_config_changed(&base, &tls_changed));
+    }
+
+    #[test]
+    fn rebuild_webhook_client_skips_when_unchanged() {
+        let settings = HttpClientSettings::default();
+        let snap = DeliveryConfigSnapshot::new("https://a.example/hook", None, None, None);
+        let rebuilt = rebuild_webhook_client("ContractA", &snap, &snap, &settings).unwrap();
+        assert!(rebuilt.is_none(), "unchanged delivery config must not rebuild");
+    }
+
+    #[tokio::test]
+    async fn reload_with_changed_webhook_url_delivers_to_new_receiver() {
+        let old_server = MockServer::start().await;
+        let new_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&new_server)
+            .await;
+
+        let settings = HttpClientSettings::default();
+        let old_snap = DeliveryConfigSnapshot::new(
+            &format!("{}/hook", old_server.uri()),
+            None,
+            None,
+            None,
+        );
+        let new_snap = DeliveryConfigSnapshot::new(
+            &format!("{}/hook", new_server.uri()),
+            None,
+            None,
+            None,
+        );
+
+        let client = rebuild_webhook_client("ContractA", &old_snap, &new_snap, &settings)
+            .unwrap()
+            .expect("URL change must trigger rebuild");
+
+        send_webhook(&client, &new_snap.webhook_url, &sample_payload(), None, dummy_shutdown())
+            .await
+            .expect("delivery to new receiver should succeed");
+
+        assert!(old_server.received_requests().await.unwrap().is_empty());
+        assert_eq!(new_server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reload_with_changed_tls_identity_presents_new_client_cert() {
+        let pki = generate_pki();
+        let server = TlsMockServer::start(&pki).await;
+
+        let dir = TempDir::new();
+        let client_cert = dir.write("client.crt", &pki.client_cert);
+        let client_key = dir.write("client.key", &pki.client_key);
+        let ca_cert = dir.write("ca.crt", &pki.ca_pem);
+
+        let (bad_cert, bad_key) = generate_untrusted_client();
+        let bad_cert_path = dir.write("bad.crt", &bad_cert);
+        let bad_key_path = dir.write("bad.key", &bad_key);
+
+        let old_tls = TlsConfig {
+            client_cert: bad_cert_path.to_string_lossy().into_owned(),
+            client_key: bad_key_path.to_string_lossy().into_owned(),
+            ca_cert: Some(ca_cert.to_string_lossy().into_owned()),
+        };
+        let new_tls = TlsConfig {
+            client_cert: client_cert.to_string_lossy().into_owned(),
+            client_key: client_key.to_string_lossy().into_owned(),
+            ca_cert: Some(ca_cert.to_string_lossy().into_owned()),
+        };
+
+        let url = server.url("/hook");
+        let old_snap = DeliveryConfigSnapshot::new(&url, None, Some(&old_tls), None);
+        let new_snap = DeliveryConfigSnapshot::new(&url, None, Some(&new_tls), None);
+
+        let settings = HttpClientSettings::default();
+        let client = rebuild_webhook_client("ContractA", &old_snap, &new_snap, &settings)
+            .unwrap()
+            .expect("TLS change must trigger rebuild");
+
+        let delivery = send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown())
+            .await
+            .expect("delivery with new client cert should succeed");
+        assert_eq!(delivery.final_status, 200);
     }
 
     #[tokio::test]

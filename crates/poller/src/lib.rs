@@ -839,9 +839,16 @@ async fn poll_contract_with_cooldowns(
         .unwrap_or_else(|| contract.network.horizon_base_url());
     let canonical_base = contract.network.horizon_base_url();
 
-    // Collect all pages of transactions.
-    let mut all_records: Vec<HorizonTransactionWithOps> = Vec::new();
+    // Issue #729: process pages incrementally — fetch a page, advance the cursor
+    // and process every transaction on it, then fetch the continuation page. This
+    // preserves the ADR-001 invariant (cursor advances before enrichment) at page
+    // granularity, so a failure on a later page never discards already-processed
+    // transactions from earlier pages.
     let mut page_cursor = cursor.clone();
+    let mut tx_count    = 0u64;
+    let mut alert_count = 0u64;
+    let mut suppressed  = 0u64;
+    let mut total_fetched = 0usize;
 
     loop {
         // Issue #23: use join=operations to fetch operations inline, eliminating
@@ -866,7 +873,7 @@ async fn poll_contract_with_cooldowns(
                 .unwrap_or(5);
             warn!(contract = %contract.label, retry_after, "Horizon returned 429 — backing off");
             tokio::time::sleep(Duration::from_secs(retry_after)).await;
-            return Ok((0, 0, 0));
+            return Ok((tx_count, alert_count, suppressed));
         }
 
         // Issue #378: Horizon returns 410 Gone once a paging cursor has expired.
@@ -874,7 +881,7 @@ async fn poll_contract_with_cooldowns(
         if response.status() == reqwest::StatusCode::GONE {
             warn!(contract = %contract.label, cursor = %page_cursor, "Horizon returned 410 — cursor expired, resetting to \"now\"");
             cursors.insert(contract.contract_id.clone(), "now".to_string());
-            return Ok((0, 0, 0));
+            return Ok((tx_count, alert_count, suppressed));
         }
 
         if !response.status().is_success() {
@@ -893,7 +900,118 @@ async fn poll_contract_with_cooldowns(
 
         let last_token = records.last().map(|r| r.tx.paging_token.clone());
         let count = records.len();
-        all_records.extend(records);
+        total_fetched += count;
+
+        for record in records {
+            let paging_token = record.tx.paging_token.clone();
+            let tx_hash      = record.tx.hash.clone();
+
+            // Advance cursor before enrichment so the tx is not re-processed even if
+            // op enrichment fails.
+            // See ADR: docs/adr/001-cursor-advance-before-enrichment.md
+            cursors.insert(contract.contract_id.clone(), paging_token.clone());
+
+            // Issue #23: if Horizon returned inline operations, use them directly.
+            // Otherwise fall back to a separate /operations fetch.
+            let (function_names, amount_stroops) = if !record.operations.is_empty() {
+                debug!(contract = %contract.label, tx = %tx_hash, "using inline operations (join=operations)");
+                extract_soroban_details(record.operations)
+            } else {
+                match fetch_soroban_details(client, poll_base, &tx_hash).await {
+                    Ok(details) => details,
+                    Err(e) => {
+                        warn!(
+                            contract = %contract.label, tx = %tx_hash, error = %e,
+                            "could not fetch operation details — evaluating rules without them"
+                        );
+                        (Vec::new(), None)
+                    }
+                }
+            };
+
+            let enriched = match enrich_transaction(contract, record.tx, function_names, amount_stroops)
+            {
+                Ok(t) => t,
+                Err(_) => {
+                    // Skip-and-advance (#305): the cursor was already moved past this
+                    // transaction above. Retrying would pin the cursor on a record that
+                    // can never be parsed and stall every transaction after it, so the
+                    // skip is counted instead and operators can alert on the metric.
+
+                    #[cfg(feature = "metrics")]
+                    metrics::inc_enrichment_errors();
+                    continue;
+                }
+            };
+
+            tx_count += 1;
+
+            let payloads = evaluate(
+                &contract.label,
+                &contract.contract_id,
+                &contract.network,
+                canonical_base,
+                contract.network.explorer_base_url(),
+                &contract.rules,
+                contract.tags.as_ref(),
+                &enriched,
+            );
+
+            if payloads.is_empty() {
+                debug!(contract = %contract.label, tx = %tx_hash, rules = ?contract.rules,
+                    "transaction evaluated but no rules matched");
+            }
+
+            for payload in payloads {
+                if contract.max_alerts_per_cycle.is_some_and(|cap| alert_count >= cap) {
+                    suppressed += 1;
+                    continue;
+                }
+                let cooldown_now = Instant::now();
+                if contract.alert_cooldown_secs.is_some_and(|cooldown_secs| {
+                    cooldowns.is_active(&payload.rule_type, cooldown_secs, cooldown_now)
+                }) {
+                    suppressed += 1;
+                    debug!(
+                        contract = %contract.label,
+                        rule_type = %payload.rule_type,
+                        cooldown_secs = ?contract.alert_cooldown_secs,
+                        "alert suppressed by per-rule cooldown"
+                    );
+                    continue;
+                }
+                alert_count += 1;
+                info!(contract = %contract.label, rule = %payload.rule_triggered,
+                    tx = %payload.transaction_hash, "rule matched");
+
+                if dry_run {
+                    info!(contract = %contract.label, rule = %payload.rule_triggered,
+                        tx = %payload.transaction_hash, "[dry-run] rule matched; not sending webhook");
+                } else {
+                    if contract.alert_cooldown_secs.is_some() {
+                        // Start cooldown on alert dispatch, even if delivery ultimately fails,
+                        // so repeated matches do not amplify webhook outages.
+                        cooldowns.record(&payload.rule_type, cooldown_now);
+                    }
+                    info!(contract = %contract.label, rule = %payload.rule_triggered,
+                        tx = %payload.transaction_hash, "rule fired — sending webhook");
+                    // #260: create a per-delivery oneshot. The sender is kept alive so the
+                    // backoff is never interrupted. To abort in-flight retries on shutdown,
+                    // drop the sender externally.
+                    let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+                    std::mem::forget(_shutdown_tx);
+                    if let Err(e) = send_webhook_with_headers(
+                        webhook_client, &contract.webhook_url, &payload, contract.webhook_secret.as_deref(), &contract.webhook_headers, contract.webhook_compress,
+                        shutdown_rx,
+                    ).await {
+                        error!(contract = %contract.label, rule = %payload.rule_triggered,
+                            tx = %payload.transaction_hash, error = %e, "webhook delivery failed");
+                        #[cfg(feature = "metrics")]
+                        metrics::inc_webhook_failures();
+                    }
+                }
+            }
+        }
 
         if count < 200 {
             break;
@@ -907,146 +1025,11 @@ async fn poll_contract_with_cooldowns(
         }
     }
 
-static IDLE_CYCLE_COUNTERS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, u64>>> = std::sync::OnceLock::new();
-
-fn should_log_idle(contract_id: &str) -> bool {
-    let mut map = IDLE_CYCLE_COUNTERS
-        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    let count = map.entry(contract_id.to_string()).or_insert(0);
-    *count += 1;
-    *count == 1 || (*count % 60 == 0)
-}
-
-fn reset_idle_counter(contract_id: &str) {
-    let mut map = IDLE_CYCLE_COUNTERS
-        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    map.insert(contract_id.to_string(), 0);
-}
-
-    if !all_records.is_empty() {
+    if total_fetched > 0 {
         reset_idle_counter(&contract.contract_id);
-        info!(contract = %contract.label, count = all_records.len(), "fetched new transactions");
+        info!(contract = %contract.label, count = total_fetched, "fetched new transactions");
     } else if should_log_idle(&contract.contract_id) {
         debug!(contract = %contract.label, cursor = %cursor, "no new transactions");
-    }
-
-    let mut tx_count    = 0u64;
-    let mut alert_count = 0u64;
-    let mut suppressed  = 0u64;
-
-    for record in all_records {
-        let paging_token = record.tx.paging_token.clone();
-        let tx_hash      = record.tx.hash.clone();
-
-        // Advance cursor before enrichment so the tx is not re-processed even if
-        // op enrichment fails.
-        // See ADR: docs/adr/001-cursor-advance-before-enrichment.md
-        cursors.insert(contract.contract_id.clone(), paging_token.clone());
-
-        // Issue #23: if Horizon returned inline operations, use them directly.
-        // Otherwise fall back to a separate /operations fetch.
-        let (function_names, amount_stroops) = if !record.operations.is_empty() {
-            debug!(contract = %contract.label, tx = %tx_hash, "using inline operations (join=operations)");
-            extract_soroban_details(record.operations)
-        } else {
-            match fetch_soroban_details(client, poll_base, &tx_hash).await {
-                Ok(details) => details,
-                Err(e) => {
-                    warn!(
-                        contract = %contract.label, tx = %tx_hash, error = %e,
-                        "could not fetch operation details — evaluating rules without them"
-                    );
-                    (Vec::new(), None)
-                }
-            }
-        };
-
-        let enriched = match enrich_transaction(contract, record.tx, function_names, amount_stroops)
-        {
-            Ok(t) => t,
-            Err(_) => {
-                // Skip-and-advance (#305): the cursor was already moved past this
-                // transaction above. Retrying would pin the cursor on a record that
-                // can never be parsed and stall every transaction after it, so the
-                // skip is counted instead and operators can alert on the metric.
-
-                #[cfg(feature = "metrics")]
-                metrics::inc_enrichment_errors();
-                continue;
-            }
-        };
-
-        tx_count += 1;
-
-        let payloads = evaluate(
-            &contract.label,
-            &contract.contract_id,
-            &contract.network,
-            canonical_base,
-            contract.network.explorer_base_url(),
-            &contract.rules,
-            contract.tags.as_ref(),
-            &enriched,
-        );
-
-        if payloads.is_empty() {
-            debug!(contract = %contract.label, tx = %tx_hash, rules = ?contract.rules,
-                "transaction evaluated but no rules matched");
-        }
-
-        for payload in payloads {
-            if contract.max_alerts_per_cycle.is_some_and(|cap| alert_count >= cap) {
-                suppressed += 1;
-                continue;
-            }
-            let cooldown_now = Instant::now();
-            if contract.alert_cooldown_secs.is_some_and(|cooldown_secs| {
-                cooldowns.is_active(&payload.rule_type, cooldown_secs, cooldown_now)
-            }) {
-                suppressed += 1;
-                debug!(
-                    contract = %contract.label,
-                    rule_type = %payload.rule_type,
-                    cooldown_secs = ?contract.alert_cooldown_secs,
-                    "alert suppressed by per-rule cooldown"
-                );
-                continue;
-            }
-            alert_count += 1;
-            info!(contract = %contract.label, rule = %payload.rule_triggered,
-                tx = %payload.transaction_hash, "rule matched");
-
-            if dry_run {
-                info!(contract = %contract.label, rule = %payload.rule_triggered,
-                    tx = %payload.transaction_hash, "[dry-run] rule matched; not sending webhook");
-            } else {
-                if contract.alert_cooldown_secs.is_some() {
-                    // Start cooldown on alert dispatch, even if delivery ultimately fails,
-                    // so repeated matches do not amplify webhook outages.
-                    cooldowns.record(&payload.rule_type, cooldown_now);
-                }
-                info!(contract = %contract.label, rule = %payload.rule_triggered,
-                    tx = %payload.transaction_hash, "rule fired — sending webhook");
-                // #260: create a per-delivery oneshot. The sender is kept alive so the
-                // backoff is never interrupted. To abort in-flight retries on shutdown,
-                // drop the sender externally.
-                let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
-                std::mem::forget(_shutdown_tx);
-                if let Err(e) = send_webhook_with_headers(
-                    webhook_client, &contract.webhook_url, &payload, contract.webhook_secret.as_deref(), &contract.webhook_headers, contract.webhook_compress,
-                    shutdown_rx,
-                ).await {
-                    error!(contract = %contract.label, rule = %payload.rule_triggered,
-                        tx = %payload.transaction_hash, error = %e, "webhook delivery failed");
-                    #[cfg(feature = "metrics")]
-                    metrics::inc_webhook_failures();
-                }
-            }
-        }
     }
 
     if suppressed > 0 {
@@ -1073,6 +1056,26 @@ fn reset_idle_counter(contract_id: &str) {
     span.record("outcome", "ok");
 
     Ok((tx_count, alert_count, suppressed))
+}
+
+static IDLE_CYCLE_COUNTERS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, u64>>> = std::sync::OnceLock::new();
+
+fn should_log_idle(contract_id: &str) -> bool {
+    let mut map = IDLE_CYCLE_COUNTERS
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let count = map.entry(contract_id.to_string()).or_insert(0);
+    *count += 1;
+    *count == 1 || (*count % 60 == 0)
+}
+
+fn reset_idle_counter(contract_id: &str) {
+    let mut map = IDLE_CYCLE_COUNTERS
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    map.insert(contract_id.to_string(), 0);
 }
 
 // ── Soroban operation enrichment ──────────────────────────────────────────────

@@ -11,6 +11,80 @@ use std::{
     time::{Duration, Instant},
 };
 
+/// #742: delivery-related fields of a contract that require rebuilding the
+/// per-contract webhook/TLS client when they change on reload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DeliveryFingerprint {
+    pub webhook_url: String,
+    pub webhook_secret: Option<String>,
+    pub tls_ca_cert_path: Option<String>,
+    pub tls_client_cert_path: Option<String>,
+    pub tls_client_key_path: Option<String>,
+    pub tls_insecure: bool,
+}
+
+impl DeliveryFingerprint {
+    pub(crate) fn from_contract(contract: &WatchedContract) -> Self {
+        Self {
+            webhook_url: contract.webhook_url.clone(),
+            webhook_secret: contract.webhook_secret.clone(),
+            tls_ca_cert_path: contract.tls_ca_cert_path.clone(),
+            tls_client_cert_path: contract.tls_client_cert_path.clone(),
+            tls_client_key_path: contract.tls_client_key_path.clone(),
+            tls_insecure: contract.tls_insecure,
+        }
+    }
+}
+
+/// #742: per-contract webhook/TLS clients, rebuilt only when the contract's
+/// delivery fingerprint changes on reload.
+pub(crate) struct WebhookClientCache {
+    clients: HashMap<String, (DeliveryFingerprint, Client)>,
+}
+
+impl WebhookClientCache {
+    pub(crate) fn new() -> Self {
+        Self {
+            clients: HashMap::new(),
+        }
+    }
+
+    /// Return the cached client for `contract`, rebuilding it if the delivery
+    /// fingerprint changed (or if no client exists yet). Logs rebuild events
+    /// with the contract label; does not log when the client is reused.
+    pub(crate) fn client_for(
+        &mut self,
+        contract: &WatchedContract,
+        http: &txwatch_notifier::WebhookHttpConfig,
+    ) -> Result<&Client> {
+        let fingerprint = DeliveryFingerprint::from_contract(contract);
+        let needs_rebuild = match self.clients.get(&contract.label) {
+            Some((existing, _)) => existing != &fingerprint,
+            None => true,
+        };
+
+        if needs_rebuild {
+            let client = txwatch_notifier::build_webhook_client(http, contract)
+                .with_context(|| {
+                    format!(
+                        "failed to build webhook client for contract {}",
+                        contract.label
+                    )
+                })?;
+            info!(
+                contract = %contract.label,
+                webhook_url = %contract.webhook_url,
+                tls_client_cert = ?contract.tls_client_cert_path,
+                "rebuilt per-contract webhook/TLS client"
+            );
+            self.clients
+                .insert(contract.label.clone(), (fingerprint, client));
+        }
+
+        Ok(&self.clients.get(&contract.label).expect("just inserted").1)
+    }
+}
+
 use anyhow::{Context, Result};
 use reqwest::Client;
 use tokio::sync::{oneshot, watch};
@@ -189,6 +263,9 @@ pub async fn run_with_shutdown(
     // #374: per-contract circuit breaker state, keyed by contract label.
     let mut breakers = CircuitBreakerMap::new();
 
+    // #742: per-contract webhook/TLS clients, rebuilt on delivery-field change.
+    let mut webhook_clients = WebhookClientCache::new();
+
     // #543: per-contract alert rate limiter state, persisted across cycles.
     let mut limiters = AlertRateLimiters::new();
 
@@ -302,6 +379,20 @@ pub async fn run_with_shutdown(
                 break;
             }
 
+            // #742: refresh the per-contract webhook/TLS client if delivery
+            // fields changed since the last cycle.
+            let webhook_client = match webhook_clients.client_for(contract, &webhook_http) {
+                Ok(c) => c,
+                Err(e) => {
+                    error!(
+                        contract = %contract.label,
+                        error = %e,
+                        "failed to build webhook client; skipping contract this cycle"
+                    );
+                    continue;
+                }
+            };
+
             let result = poll_contract_with_http_limited(
                 &client,
                 contract,
@@ -392,9 +483,71 @@ pub(crate) async fn poll_contract_with_http_limited(
     limiters: &mut AlertRateLimiters,
 ) -> Result<(u64, u64)> {
     let start_time = std::time::Instant::now();
-    let cursor = cursors.get(&contract.contract_id).to_string();
-    let page = fetch_page(client, contract, Some(&cursor)).await?;
+    let mut txs_processed: u64 = 0;
+    let mut alerts_fired: u64 = 0;
 
+    // #729: process pages incrementally. Each page is fetched, its cursor is
+    // advanced, and its transactions are enriched/delivered before the
+    // continuation page is requested. A failure mid-batch therefore leaves
+    // the cursor at the last fully-processed page rather than losing all
+    // progress made before the failure.
+    let mut cursor = cursors.get(&contract.contract_id).to_string();
+    loop {
+        let page = fetch_page(client, contract, Some(&cursor)).await?;
+
+        // Advance the cursor to the page's continuation token *before*
+        // enrichment/delivery so the ADR-001 invariant holds at page
+        // granularity: a crash mid-page resumes from the next page rather
+        // than re-processing the whole page.
+        if let Some(entry) = cursors.get_mut(&contract.contract_id) {
+            entry.paging_token = page.next_cursor.clone();
+        }
+
+        let (page_txs, page_alerts) = process_page(
+            client,
+            contract,
+            &page,
+            counters,
+            dry_run,
+            webhook_http,
+            limiters,
+            shutdown_rx,
+        )
+        .await?;
+        txs_processed += page_txs;
+        alerts_fired += page_alerts;
+
+        match page.next_cursor.clone() {
+            Some(next) if next != cursor => cursor = next,
+            _ => break,
+        }
+    }
+
+    debug!(
+        contract = %contract.label,
+        txs_processed,
+        alerts_fired,
+        elapsed_ms = start_time.elapsed().as_millis() as u64,
+        "poll cycle complete"
+    );
+
+    Ok((txs_processed, alerts_fired))
+}
+
+/// Process a single Horizon page: enrich each transaction, evaluate rules,
+/// and dispatch alerts. Exposed as `pub(crate)` so failure-injection tests
+/// can drive per-page processing directly (#729).
+pub(crate) async fn process_page(
+    client: &Client,
+    contract: &WatchedContract,
+    page: &HorizonPage,
+    counters: &Arc<Counters>,
+    dry_run: bool,
+    webhook_http: &txwatch_notifier::WebhookHttpConfig,
+    limiters: &mut AlertRateLimiters,
+    shutdown_rx: oneshot::Receiver<()>,
+) -> Result<(u64, u64)> {
+    let _ = webhook_http;
     let mut txs_processed: u64 = 0;
     let mut alerts_fired: u64 = 0;
 
@@ -422,16 +575,11 @@ pub(crate) async fn poll_contract_with_http_limited(
             None,
         )?;
 
-    let cursor = cursors.get(&contract.label).cloned().unwrap_or_default();
-    let page = fetch_page(client, contract, cursor.paging_token.as_deref()).await?;
-
-    for tx in &page.records {
         counters.transactions.fetch_add(1, Ordering::Relaxed);
-        let enriched = EnrichedTransaction::from(tx.clone());
-        let _ = extract_soroban_details(&enriched);
+        txs_processed += 1;
 
         let alerts = evaluate(&enriched, &contract.rules);
-        for alert in alerts {
+        for rule in alerts {
             counters.alerts.fetch_add(1, Ordering::Relaxed);
             if dry_run {
                 info!(rule = %rule.name, hash = %record.hash, "[dry-run] alert would fire");
@@ -457,7 +605,7 @@ pub(crate) async fn poll_contract_with_http_limited(
                     horizon_base: contract.network.horizon_base_url().to_string(),
                     explorer_base: contract.network.explorer_base_url().to_string(),
                 };
-                let payload = AlertPayload::new(&payload_ctx, &enriched, rule);
+                let payload = AlertPayload::new(&payload_ctx, &enriched, &rule);
                 match send_webhook(
                     client,
                     &contract.webhook_url,
@@ -474,11 +622,7 @@ pub(crate) async fn poll_contract_with_http_limited(
         }
     }
 
-    if let Some(entry) = cursors.get_mut(&contract.label) {
-        entry.paging_token = page.next_cursor.clone();
-    }
-
-    Ok(())
+    Ok((txs_processed, alerts_fired))
 }
 
 async fn fetch_page(
@@ -618,5 +762,34 @@ mod tests {
         assert!(!limiter.try_acquire_at(start + Duration::from_millis(500)));
         // Another half second completes the token.
         assert!(limiter.try_acquire_at(start + Duration::from_secs(1)));
+    }
+
+    // ── #742: delivery fingerprint / client rebuild ──────────────────────────
+
+    #[test]
+    fn delivery_fingerprint_changes_on_webhook_url() {
+        let mut contract = WatchedContract::default();
+        contract.webhook_url = "https://a.example/hook".to_string();
+        let before = DeliveryFingerprint::from_contract(&contract);
+        contract.webhook_url = "https://b.example/hook".to_string();
+        let after = DeliveryFingerprint::from_contract(&contract);
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn delivery_fingerprint_changes_on_tls_identity() {
+        let mut contract = WatchedContract::default();
+        let before = DeliveryFingerprint::from_contract(&contract);
+        contract.tls_client_cert_path = Some("/tmp/new-cert.pem".to_string());
+        let after = DeliveryFingerprint::from_contract(&contract);
+        assert_ne!(before, after);
+    }
+
+    #[test]
+    fn delivery_fingerprint_stable_when_delivery_unchanged() {
+        let contract = WatchedContract::default();
+        let a = DeliveryFingerprint::from_contract(&contract);
+        let b = DeliveryFingerprint::from_contract(&contract);
+        assert_eq!(a, b);
     }
 }
