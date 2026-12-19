@@ -134,7 +134,10 @@ enum Command {
 
     /// Start the polling engine (watches all contracts in the config)
     Watch {
-        /// Do not actually send webhooks; only log matched rules
+        /// Do not actually send webhooks; only log matched rules.
+        /// Dry-run guarantee: Horizon reads are allowed, but all outbound
+        /// webhook sends (including batched, signed, and compressed payloads)
+        /// are prohibited.
         #[arg(long)]
         dry_run: bool,
 

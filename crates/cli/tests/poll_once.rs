@@ -17,6 +17,130 @@ fn watch_help_documents_poll_once_flag() {
 }
 
 #[test]
+fn watch_help_documents_dry_run_guarantee() {
+    let output = txwatch_bin()
+        .args(["watch", "--help"])
+        .output()
+        .expect("failed to run txwatch");
+
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let lower = stdout.to_lowercase();
+    assert!(
+        lower.contains("dry-run") || lower.contains("dry_run"),
+        "help should document --dry-run:\n{}",
+        stdout
+    );
+    assert!(
+        lower.contains("no webhook") || lower.contains("zero") || lower.contains("no outbound"),
+        "help should state the dry-run no-send guarantee:\n{}",
+        stdout
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_once_dry_run_sends_zero_receiver_requests() {
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let account = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
+    let tx_hash = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
+
+    // Mock Horizon: return a single matching transaction so delivery would fire
+    // if dry-run were not honored.
+    let horizon = MockServer::start().await;
+    let tx_json = serde_json::json!({
+        "_links": {},
+        "id": tx_hash,
+        "paging_token": "1",
+        "successful": true,
+        "hash": tx_hash,
+        "ledger": 1,
+        "created_at": "2024-01-01T00:00:00Z",
+        "source_account": account,
+        "source_account_sequence": "1",
+        "fee_account": account,
+        "fee_charged": "100",
+        "max_fee": "100",
+        "operation_count": 1,
+        "envelope_xdr": "",
+        "result_xdr": "",
+        "result_meta_xdr": "",
+        "fee_meta_xdr": "",
+        "memo_type": "none",
+        "signatures": [],
+        "valid_after": null,
+        "valid_before": null,
+        "fee_bump_transaction": null,
+        "inner_transaction": null,
+        "preconditions": null
+    });
+    let records = serde_json::json!({
+        "_links": {},
+        "_embedded": { "records": [tx_json] }
+    });
+    Mock::given(method("GET"))
+        .and(path(format!("/accounts/{}/transactions", account)))
+        .respond_with(ResponseTemplate::new(200).set_body_json(records))
+        .mount(&horizon)
+        .await;
+
+    // Receiver: must observe zero requests in dry-run mode.
+    let receiver = MockServer::start().await;
+
+    let config_path = env::temp_dir().join(format!(
+        "txwatch_dry_run_zero_sends_{}.toml",
+        std::process::id()
+    ));
+    let config = format!(
+        r#"
+horizon_url = "{horizon}"
+poll_interval_seconds = 1
+
+[[rules]]
+name = "dry-run-audit"
+account = "{account}"
+
+[[notifiers]]
+name = "receiver"
+type = "webhook"
+url = "{receiver}"
+"#,
+        horizon = horizon.uri(),
+        account = account,
+        receiver = receiver.uri(),
+    );
+    fs::write(&config_path, &config).unwrap();
+
+    let output = txwatch_bin()
+        .arg("--config")
+        .arg(&config_path)
+        .args(["watch", "--poll-once", "--dry-run"])
+        .output()
+        .expect("failed to run txwatch");
+    let _ = fs::remove_file(&config_path);
+
+    assert!(
+        output.status.success(),
+        "dry-run poll-once should succeed, stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let receiver_requests = receiver.received_requests().await.unwrap_or_default();
+    assert!(
+        receiver_requests.is_empty(),
+        "dry-run must send zero receiver requests, got {} request(s)",
+        receiver_requests.len()
+    );
+
+    let horizon_requests = horizon.received_requests().await.unwrap_or_default();
+    assert!(
+        !horizon_requests.is_empty(),
+        "dry-run must still perform Horizon reads"
+    );
+}
+
+#[test]
 fn poll_once_still_validates_config_and_exits_one_when_invalid() {
     let path = env::temp_dir().join("txwatch_poll_once_invalid_config.toml");
     fs::write(&path, "poll_interval_seconds = 1\n").unwrap();

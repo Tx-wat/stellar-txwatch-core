@@ -280,6 +280,22 @@ All matching rules fire; there is no short-circuit.
 
 > `horizon_link` and `explorer_link` are always present in every alert payload, even when `function_name` is `null` for a non-Soroban transaction.
 
+### `network_passphrase`
+
+`network_passphrase` carries the canonical Stellar chain identity string for the network the
+alert was produced on, sourced from the same `Network` mapping used for config validation.
+Receivers can use it to bind a payload to a chain identity (e.g. when re-deriving links or
+verifying transaction signatures) without maintaining their own network-name mapping.
+
+| `network`   | `network_passphrase` |
+|-------------|----------------------|
+| `mainnet`   | `Public Global Stellar Network ; September 2015` |
+| `testnet`   | `Test SDF Network ; September 2015` |
+| `futurenet` | `Test SDF Future Network ; October 2022` |
+
+The field is a plain string and is treated as optional-safe by consumers for forward
+compatibility with future networks.
+
 > **Canonical field list:** the root [`README.md`](../README.md#webhook-payload) "Webhook payload"
 > section is the single source of truth for the payload schema. The table above mirrors it; if the
 > two ever disagree, trust the README.

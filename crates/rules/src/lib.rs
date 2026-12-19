@@ -22,6 +22,29 @@ use txwatch_config::{AlertRule, ContractType, Network};
 /// amount, since 500 trillion is well below u64::MAX (18.4 quintillion).
 pub const MAX_XLM_SUPPLY_STROOPS: u64 = 500_000_000_000_000_000;
 
+// ── Network passphrase mapping ────────────────────────────────────────────────
+
+/// Canonical Stellar network passphrases, used as the chain identity string for
+/// receiver-side verification (transaction parsing, signature scoping).
+///
+/// This mirrors the passphrase mapping used by config validation (#525) so that
+/// payloads and config agree on the authoritative chain identity.
+pub const MAINNET_PASSPHRASE: &str = "Public Global Stellar Network ; September 2015";
+pub const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
+pub const FUTURENET_PASSPHRASE: &str = "Test SDF Future Network ; October 2022";
+
+/// Return the canonical passphrase for a [`Network`].
+///
+/// Kept as a free function so it can be reused by payload construction and by
+/// tests without depending on any config-side helper being public.
+pub fn network_passphrase(network: &Network) -> String {
+    match network {
+        Network::Mainnet => MAINNET_PASSPHRASE.to_string(),
+        Network::Testnet => TESTNET_PASSPHRASE.to_string(),
+        Network::Futurenet => FUTURENET_PASSPHRASE.to_string(),
+    }
+}
+
 // ── Horizon operation shape ───────────────────────────────────────────────────
 
 /// A single Horizon operation record.
@@ -330,6 +353,11 @@ pub struct AlertPayload {
     /// Serialises as the lowercase name (`"mainnet"`, `"testnet"`, `"futurenet"`),
     /// so the webhook wire format is unchanged from the old `String` field.
     pub network: Network,
+    /// Canonical Stellar network passphrase for the `network` above, so receivers
+    /// can bind a payload to a chain identity string without their own mapping.
+    /// Optional-safe: defaults to the empty string when absent from older payloads.
+    #[serde(default)]
+    pub network_passphrase: String,
     /// Stable machine-readable rule variant (e.g. `"LargeTransfer"`).
     pub rule_type: String,
     pub rule_triggered: String,
@@ -461,6 +489,7 @@ pub fn evaluate_with_tracker(
     let explorer_link = format!("{}/tx/{}", explorer_base, tx.hash);
     let timestamp = tx.timestamp.timestamp();
     let timestamp_iso = tx.timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string();
+    let passphrase = network_passphrase(network);
 
     rules
         .iter()
@@ -471,6 +500,7 @@ pub fn evaluate_with_tracker(
                 contract_type: ContractType::from_contract_id(contract_id)
                     .unwrap_or(ContractType::Soroban),
                 network: network.clone(),
+                network_passphrase: passphrase.clone(),
                 rule_type: rule.rule_type(),
                 rule_triggered: rule.label(),
                 transaction_hash: tx.hash.clone(),
@@ -681,6 +711,7 @@ impl AlertPayload {
             contract_type: ContractType::from_contract_id(ctx.contract_id)
                 .unwrap_or(ContractType::Soroban),
             network: ctx.network.clone(),
+            network_passphrase: network_passphrase(ctx.network),
             rule_type: rule.rule_type(),
             rule_triggered: rule.label(),
             transaction_hash: tx.hash.clone(),
