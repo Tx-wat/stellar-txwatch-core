@@ -806,7 +806,7 @@ fn validate_webhook_headers_for(
     contract_label: Option<&str>,
     headers: &HashMap<String, String>,
 ) -> Result<()> {
-    let mut seen = std::collections::HashSet::new();
+    let mut seen: std::collections::HashMap<String, String> = std::collections::HashMap::new();
     for (name, value) in headers {
         let fail = |constraint: String| -> anyhow::Error {
             match contract_label {
@@ -827,8 +827,11 @@ fn validate_webhook_headers_for(
         {
             return Err(fail(format!("webhook header '{}' is reserved", name)));
         }
-        if !seen.insert(canonical) {
-            return Err(fail(format!("duplicate webhook header '{}'", name)));
+        if let Some(previous_name) = seen.insert(canonical.clone(), name.clone()) {
+            return Err(fail(format!(
+                "duplicate webhook header '{}' and '{}' (differ only in case)",
+                previous_name, name
+            )));
         }
         if value.bytes().any(|b| b < 32 && b != b'\t' || b == 127) {
             return Err(fail(format!("webhook header '{}' has an invalid value", name)));
@@ -3508,8 +3511,13 @@ mod issue_regressions {
             assert!(validate_webhook_headers(&HashMap::from([(name.into(), value.into())])).is_err());
         }
         assert!(validate_webhook_headers(&HashMap::from([("X-Api-Key".into(), "secret".into())])).is_ok());
-        assert!(validate_webhook_headers(&HashMap::from([
+        
+        // Test case-insensitive duplicate detection with both spellings in error message
+        let dup_error = validate_webhook_headers(&HashMap::from([
             ("X-Api-Key".into(), "first".into()), ("x-api-key".into(), "second".into()),
-        ])).is_err());
+        ])).unwrap_err();
+        let err_msg = dup_error.to_string();
+        assert!(err_msg.contains("X-Api-Key") && err_msg.contains("x-api-key"),
+            "error should mention both header spellings, got: {}", err_msg);
     }
 }
