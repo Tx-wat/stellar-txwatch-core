@@ -6,8 +6,8 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_path_to_error::Deserializer as PathDeserializer;
 use std::collections::HashMap;
+use std::ops::Range;
 use std::str::FromStr;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -620,6 +620,7 @@ pub struct WatchedContract {
     /// Optional secret sent as X-TxWatch-Secret header on every webhook POST.
     /// Supports `${ENV_VAR}` interpolation (e.g. `webhook_secret = "${MY_SECRET}"`).
     /// Wrapped in [`SecretString`] so `{:?}` formatting never prints the value.
+    #[schemars(with = "Option<String>")]
     pub webhook_secret: Option<SecretString>,
     #[serde(default)]
     pub webhook_headers: HashMap<String, String>,
@@ -1042,6 +1043,7 @@ where
 {
     let deserializer = toml::Deserializer::new(raw);
     serde_path_to_error::deserialize(deserializer).map_err(|error| {
+        let span = error.inner().span();
         let path = error.path().to_string();
         let inner = error.into_inner();
         let message = if path.is_empty() {
@@ -1049,9 +1051,29 @@ where
         } else {
             format!("{} (field: {})", inner, path)
         };
-        anyhow!(message)
+        match span {
+            Some(range) => anyhow::Error::new(TomlSourceSpan { range }).context(message),
+            None => anyhow!(message),
+        }
     })
 }
+
+/// Byte range in the TOML source associated with a deserialization failure.
+///
+/// CLI callers can use this context to render a source excerpt without changing
+/// the public shape of configuration errors.
+#[derive(Debug)]
+pub struct TomlSourceSpan {
+    pub range: Range<usize>,
+}
+
+impl std::fmt::Display for TomlSourceSpan {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("TOML source span")
+    }
+}
+
+impl std::error::Error for TomlSourceSpan {}
 
 /// Checks `cursor_file` before polling starts (#279).
 ///
@@ -3113,5 +3135,23 @@ mod issue_regressions {
         assert!(validate_webhook_headers(&HashMap::from([
             ("X-Api-Key".into(), "first".into()), ("x-api-key".into(), "second".into()),
         ])).is_err());
+    }
+
+    #[test]
+    fn toml_deserialization_errors_retain_source_spans() {
+        for source in [
+            include_str!("../tests/fixtures/type-mismatch.toml"),
+            include_str!("../tests/fixtures/duplicate-key.toml"),
+            include_str!("../tests/fixtures/malformed-toml.toml"),
+        ] {
+            let error = deserialize_toml_with_field_context::<AppConfig>(source)
+                .expect_err("fixture should fail to deserialize");
+            let span = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<TomlSourceSpan>())
+                .expect("deserialization error should retain its source span");
+            assert!(span.range.start <= span.range.end);
+            assert!(span.range.end <= source.len());
+        }
     }
 }

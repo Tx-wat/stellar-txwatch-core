@@ -1,11 +1,11 @@
-use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
+use std::{fmt, path::{Path, PathBuf}, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use reqwest::Client;
 use tokio::sync::{watch, RwLock};
 use tracing::{info, warn};
-use txwatch_config::AppConfig;
+use txwatch_config::{AppConfig, TomlSourceSpan};
 use serde::Deserialize;
 use txwatch_notifier::{build_client, send_webhook_once, test_payload_with_network};
 
@@ -71,7 +71,7 @@ fn spawn_config_watcher(
                     tokio::time::sleep(CONFIG_WATCH_DEBOUNCE).await;
                     while event_rx.try_recv().is_ok() {}
 
-                    match AppConfig::from_file(&path) {
+                    match load_config(&path) {
                         Ok(new_cfg) => {
                             let mut guard = shared.write().await;
                             *guard = new_cfg;
@@ -383,6 +383,52 @@ fn check_container_process() -> Result<()> {
     Ok(())
 }
 
+fn load_config(path: &Path) -> Result<AppConfig> {
+    let config_error = match AppConfig::from_file(path) {
+        Ok(config) => return Ok(config),
+        Err(error) => error,
+    };
+
+    let span = config_error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<TomlSourceSpan>())
+        .map(|span| span.range.clone());
+    let Some(span) = span else {
+        return Err(config_error);
+    };
+
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read config file '{}' to render its error", path.display()))?;
+    let source = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    if span.start > span.end
+        || span.end > source.len()
+        || !source.is_char_boundary(span.start)
+        || !source.is_char_boundary(span.end)
+    {
+        return Err(config_error);
+    }
+
+    let line_start = source[..span.start]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let line_end = source[span.start..]
+        .find('\n')
+        .map_or(source.len(), |offset| span.start + offset);
+    let line_number = source[..line_start].bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let column = source[line_start..span.start].chars().count() + 1;
+    let excerpt = &source[line_start..line_end];
+    let diagnostic = format!(
+        "{:#}\n{}:{}:{}\n{}\n{}^",
+        config_error,
+        path.display(),
+        line_number,
+        column,
+        excerpt,
+        " ".repeat(column.saturating_sub(1))
+    );
+    Err(anyhow::anyhow!(diagnostic))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -399,7 +445,7 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Validate { check_webhooks, check_contracts, output } => {
-            let cfg = AppConfig::from_file(&cli.config)
+            let cfg = load_config(&cli.config)
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
             match output {
                 OutputFormat::Text => print!("{}", ValidateSummary { config: &cfg }),
@@ -462,7 +508,7 @@ async fn main() -> Result<()> {
         }
 
         Command::TestWebhook { url, label, secret, timeout } => {
-            let cfg = AppConfig::from_file(&cli.config)
+            let cfg = load_config(&cli.config)
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
             let first_contract = cfg.contracts.first().ok_or_else(|| {
                 anyhow::anyhow!("config has no contracts; cannot derive network for test-webhook")
@@ -547,7 +593,7 @@ async fn main() -> Result<()> {
             stream_token,
             contracts,
         } => {
-            let mut cfg = AppConfig::from_file(&cli.config)
+            let mut cfg = load_config(&cli.config)
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
 
             if let Some(labels) = &contracts {
@@ -597,7 +643,7 @@ async fn run_watch(
     stream_token: Option<String>,
 ) -> Result<()> {
     // The hot-reload watcher keeps its own copy (AppConfig is not Clone).
-    let shared = Arc::new(RwLock::new(AppConfig::from_file(&config_path)?));
+    let shared = Arc::new(RwLock::new(load_config(&config_path)?));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     spawn_config_watcher(config_path, Arc::clone(&shared), shutdown_rx.clone());
