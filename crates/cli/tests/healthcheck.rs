@@ -32,13 +32,10 @@ fn healthcheck_succeeds_when_metrics_and_stream_respond() {
     let (stream_addr, stream_server) = spawn_http_response("200 OK");
 
     let output = txwatch_bin()
-        .args([
-            "healthcheck",
-            "--metrics-addr",
-            &metrics_addr.to_string(),
-            "--stream-addr",
-            &stream_addr.to_string(),
-        ])
+        .args(["healthcheck", "--metrics-addr"])
+        .arg(metrics_addr.to_string())
+        .arg("--stream-addr")
+        .arg(stream_addr.to_string())
         .output()
         .expect("failed to run healthcheck");
 
@@ -56,7 +53,8 @@ fn healthcheck_fails_and_names_an_unhealthy_endpoint() {
     let (metrics_addr, metrics_server) = spawn_http_response("503 Service Unavailable");
 
     let output = txwatch_bin()
-        .args(["healthcheck", "--metrics-addr", &metrics_addr.to_string()])
+        .args(["healthcheck", "--metrics-addr"])
+        .arg(metrics_addr.to_string())
         .output()
         .expect("failed to run healthcheck");
 
@@ -74,7 +72,8 @@ fn healthcheck_accepts_an_authenticated_stream_endpoint() {
     let (stream_addr, stream_server) = spawn_http_response("401 Unauthorized");
 
     let output = txwatch_bin()
-        .args(["healthcheck", "--stream-addr", &stream_addr.to_string()])
+        .args(["healthcheck", "--stream-addr"])
+        .arg(stream_addr.to_string())
         .output()
         .expect("failed to run healthcheck");
 
