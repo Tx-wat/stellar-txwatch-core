@@ -309,6 +309,45 @@ fn schema_is_byte_identical_across_feature_extremes() {
 }
 
 #[test]
+fn schema_marks_webhook_secret_as_write_only_with_env_interpolation_guidance() {
+    let schema = schema();
+    let secret = &schema["definitions"]["WatchedContract"]["properties"]["webhook_secret"];
+
+    assert_eq!(
+        secret["type"], "string",
+        "webhook_secret should remain a string property"
+    );
+    assert_eq!(
+        secret["writeOnly"], true,
+        "webhook_secret must be annotated as write-only so schema consumers never display it"
+    );
+    assert_eq!(
+        secret["x-secret"], true,
+        "webhook_secret must carry the agreed secret annotation"
+    );
+    assert_eq!(
+        secret["format"], "env-interpolation",
+        "webhook_secret format should point at ${{VAR_NAME}} interpolation"
+    );
+
+    let description = secret["description"]
+        .as_str()
+        .expect("webhook_secret should document its secret semantics");
+    assert!(
+        description.contains("${VAR_NAME}"),
+        "webhook_secret description should document ${{VAR_NAME}} interpolation, got: {description}"
+    );
+    assert!(
+        description.to_lowercase().contains("secret"),
+        "webhook_secret description should explain that the value is a secret, got: {description}"
+    );
+    assert!(
+        secret.get("examples").is_none(),
+        "webhook_secret must not document example values that could look like real secrets"
+    );
+}
+
+#[test]
 fn schema_documents_rule_templates_and_expansion_target_shape() {
     let schema = schema();
     let properties = schema["properties"]

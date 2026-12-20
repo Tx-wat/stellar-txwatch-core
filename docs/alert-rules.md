@@ -212,6 +212,30 @@ min_success_rate = 0.95
 window_size      = 100
 ```
 
+### `FirstActivityAfterIdle`
+
+| Field        | Type | Required | Description                                              |
+|--------------|------|----------|----------------------------------------------------------|
+| `idle_hours` | u64  | yes      | Minimum idle duration in hours before activity fires (≥ 1) |
+
+Matches when a contract has had no observed transactions for at least `idle_hours` hours
+and a new transaction then arrives. The `idle_secs` field in the webhook payload contains
+the measured idle duration in seconds for context.
+
+**Use case:** watch escrow/vault contracts where silence is normal and the first activity
+after a long pause is the interesting event.
+
+**Startup behaviour:** idle duration is derived from poller state, so a contract with no
+prior observed transaction (e.g. the first poll after startup) never fires — there is no
+history to measure an idle period against. Only transactions observed after a previously
+seen transaction can trigger this rule.
+
+```toml
+[[contracts.rules]]
+type       = "FirstActivityAfterIdle"
+idle_hours = 24
+```
+
 ### `TimeWindow`
 Restricts alert firing to specific UTC hours and weekdays to prevent alert fatigue outside business hours. Can optionally wrap another rule via `wrap_rule`.
 

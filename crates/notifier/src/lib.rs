@@ -74,6 +74,13 @@ impl BatchedAlertPayload {
 
 /// Group `AlertPayload`s by `transaction_hash`, preserving first-seen order of
 /// transactions and of rules within each transaction (Issue #557).
+///
+/// Deterministic ordering (Issue #648): transactions appear in the order their
+/// hash is first seen in `payloads`, and within each transaction the rule
+/// payloads appear in the order they were first seen in `payloads`. This is the
+/// same order in which non-batched dispatch sends the individual POSTs, so
+/// batched and per-rule delivery carry identical member payloads in identical
+/// order.
 pub fn group_by_transaction(payloads: &[AlertPayload]) -> Vec<BatchedAlertPayload> {
     let mut order: Vec<String> = Vec::new();
     let mut groups: BTreeMap<String, Vec<AlertPayload>> = BTreeMap::new();
@@ -2244,6 +2251,193 @@ mod tests {
             .await
             .expect("delivery with new client cert should succeed");
         assert_eq!(delivery.final_status, 200);
+    }
+
+    // ── Batched vs per-rule delivery parity (Issue #648) ──────────────────────
+    //
+    // Deterministic rule order: `dispatch_alerts` (and `group_by_transaction`)
+    // preserve the first-seen order of payloads as supplied by the caller. For a
+    // single transaction firing three rules, non-batch mode sends three POSTs in
+    // that order and batch mode sends one POST whose `rules_triggered` array
+    // lists the same three payloads in the same order. The parity test below
+    // asserts that both modes deliver identical information: same rule types,
+    // transaction hashes, counts, per-payload idempotency material, and
+    // signature headers, with no payload dropped or duplicated.
+
+    /// Issue #648: batched and per-rule delivery must carry identical member
+    /// payloads (same rule types, transaction hashes, counts, idempotency
+    /// material, and signatures) in deterministic first-seen rule order.
+    #[tokio::test]
+    async fn batched_and_per_rule_delivery_have_content_parity() {
+        let secret = "parity-test-secret";
+        let tx_hash = "tx-parity-0001";
+        let payloads = vec![
+            payload_with_rule(tx_hash, "RuleA"),
+            payload_with_rule(tx_hash, "RuleB"),
+            payload_with_rule(tx_hash, "RuleC"),
+        ];
+
+        // ── Non-batch mode: expect three POSTs, one per rule ──────────────────
+        let per_rule_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(3)
+            .mount(&per_rule_server)
+            .await;
+
+        let client = build_client().unwrap();
+        let per_rule_url = format!("{}/hook", per_rule_server.uri());
+        let per_rule_results = dispatch_alerts(
+            &client,
+            &per_rule_url,
+            &payloads,
+            Some(secret),
+            false,
+            dummy_shutdown(),
+        )
+        .await;
+        assert_eq!(per_rule_results.len(), 3, "non-batch mode must send one POST per rule");
+        assert!(per_rule_results.iter().all(|r| r.is_ok()));
+
+        let per_rule_requests = per_rule_server.received_requests().await.unwrap();
+        assert_eq!(per_rule_requests.len(), 3, "non-batch mode must send exactly three POSTs");
+
+        // ── Batch mode: expect one POST containing all three rules ────────────
+        let batch_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&batch_server)
+            .await;
+
+        let batch_url = format!("{}/hook", batch_server.uri());
+        let batch_results = dispatch_alerts(
+            &client,
+            &batch_url,
+            &payloads,
+            Some(secret),
+            true,
+            dummy_shutdown(),
+        )
+        .await;
+        assert_eq!(batch_results.len(), 1, "batch mode must send one POST per transaction");
+        assert!(batch_results[0].is_ok());
+
+        let batch_requests = batch_server.received_requests().await.unwrap();
+        assert_eq!(batch_requests.len(), 1, "batch mode must send exactly one POST");
+
+        // ── Extract per-rule payloads from non-batch mode ─────────────────────
+        let per_rule_bodies: Vec<serde_json::Value> = per_rule_requests
+            .iter()
+            .map(|req| serde_json::from_slice(&req.body).unwrap())
+            .collect();
+
+        // ── Extract member payloads from batch mode ───────────────────────────
+        let batch_body: serde_json::Value =
+            serde_json::from_slice(&batch_requests[0].body).unwrap();
+        assert_eq!(batch_body["transaction_hash"], tx_hash);
+        assert_eq!(batch_body["rule_count"], 3);
+        let batch_rules = batch_body["rules_triggered"]
+            .as_array()
+            .expect("batch body must contain rules_triggered array");
+        assert_eq!(batch_rules.len(), 3, "batch must contain all three rule payloads");
+
+        // ── Parity: rule types, transaction hashes, counts, order ─────────────
+        let per_rule_types: Vec<&str> = per_rule_bodies
+            .iter()
+            .map(|b| b["rule_triggered"].as_str().unwrap())
+            .collect();
+        let batch_types: Vec<&str> = batch_rules
+            .iter()
+            .map(|b| b["rule_triggered"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            per_rule_types,
+            vec!["RuleA", "RuleB", "RuleC"],
+            "non-batch mode must deliver rules in first-seen order"
+        );
+        assert_eq!(
+            batch_types, per_rule_types,
+            "batch mode must deliver the same rule types in the same order"
+        );
+
+        for body in per_rule_bodies.iter().chain(batch_rules.iter()) {
+            assert_eq!(body["transaction_hash"], tx_hash);
+        }
+
+        // No payload dropped or duplicated: each rule type appears exactly once.
+        for rule in ["RuleA", "RuleB", "RuleC"] {
+            assert_eq!(
+                per_rule_types.iter().filter(|&&r| r == rule).count(),
+                1,
+                "non-batch mode must contain {} exactly once",
+                rule
+            );
+            assert_eq!(
+                batch_types.iter().filter(|&&r| r == rule).count(),
+                1,
+                "batch mode must contain {} exactly once",
+                rule
+            );
+        }
+
+        // ── Parity: per-payload idempotency material and signatures ───────────
+        // Non-batch mode sends an idempotency key and signature per rule; batch
+        // mode sends one batch-level idempotency key and a signature over the
+        // whole batch body. Both must be present and verifiable.
+        for (req, body) in per_rule_requests.iter().zip(per_rule_bodies.iter()) {
+            let idem = req
+                .headers
+                .get("x-txwatch-idempotency-key")
+                .expect("non-batch request must carry idempotency key")
+                .to_str()
+                .unwrap();
+            let expected_idem = format!(
+                "{}:{}:{}",
+                body["contract_id"].as_str().unwrap(),
+                tx_hash,
+                body["rule_type"].as_str().unwrap()
+            );
+            assert_eq!(idem, expected_idem, "per-rule idempotency key must match payload");
+
+            let sig = req
+                .headers
+                .get("x-txwatch-signature")
+                .expect("non-batch request must carry signature")
+                .to_str()
+                .unwrap();
+            assert!(verify_signature_constant_time(
+                secret.as_bytes(),
+                &req.body,
+                sig
+            ));
+        }
+
+        let batch_req = &batch_requests[0];
+        let batch_idem = batch_req
+            .headers
+            .get("x-txwatch-idempotency-key")
+            .expect("batch request must carry idempotency key")
+            .to_str()
+            .unwrap();
+        assert_eq!(batch_idem, format!("{}:batch", tx_hash));
+        assert_eq!(
+            batch_req.headers.get("x-txwatch-batched").unwrap(),
+            "true"
+        );
+        let batch_sig = batch_req
+            .headers
+            .get("x-txwatch-signature")
+            .expect("batch request must carry signature")
+            .to_str()
+            .unwrap();
+        assert!(verify_signature_constant_time(
+            secret.as_bytes(),
+            &batch_req.body,
+            batch_sig
+        ));
     }
 
     #[tokio::test]

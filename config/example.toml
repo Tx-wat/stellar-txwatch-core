@@ -1,6 +1,12 @@
 poll_interval_seconds = 10
 # webhook_timeout_seconds = 15   # optional: per-request webhook delivery timeout in seconds (default: 15)
 # batch_alerts_per_tx = true     # optional: group alerts by transaction hash and send a single webhook POST (default: false)
+# horizon_page_size = 200        # optional: number of transactions requested per Horizon page (default: 200, valid range: 50-200)
+#                                #   Smaller pages lower peak memory and latency per request for busy contracts on
+#                                #   constrained hosts, at the cost of more requests. Larger pages reduce the number of
+#                                #   requests needed for batch catch-up runs, at the cost of higher peak memory.
+#                                #   Values outside 50-200 are rejected with a validation error naming `horizon_page_size`.
+=======
 
 # ---------------------------------------------------------------------------
 # Multi-file contract assembly (optional)
@@ -80,7 +86,7 @@ label       = "My Escrow Contract"
 contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 network     = "testnet"
 webhook_url = "https://hooks.example.com/my-webhook"
-# webhook_secret = "my-secret-token"   # optional: HMAC-SHA256 signature sent as X-TxWatch-Signature header
+# webhook_secret = "${TXWATCH_WEBHOOK_SECRET}"   # optional: HMAC-SHA256 signature sent as X-TxWatch-Signature header (load secrets via ${VAR} interpolation, never inline literals)
 # horizon_url = "https://horizon-testnet.stellar.org"   # optional: per-contract Horizon URL override (defaults to the network's public Horizon)
 # webhook_rule_filter = ["LargeTransfer", "TransactionFailed"]   # optional: only deliver alerts whose rule_type is in this list; empty list (default) delivers all rule types
 # alert_cooldown_secs = 300   # optional: suppress repeated alerts of the same rule type for 5 minutes
@@ -131,7 +137,7 @@ contract_id = "CDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
 network     = "mainnet"
 # webhook_url can differ per contract — this allows routing alerts to different endpoints
 webhook_url = "https://hooks.example.com/bridge-webhook"
-# webhook_secret = "another-secret-token"
+# webhook_secret = "${TXWATCH_BRIDGE_WEBHOOK_SECRET}"   # optional: load secrets via ${VAR} interpolation, never inline literals
 # horizon_url = "https://horizon.stellar.org"   # optional: per-contract Horizon URL override
 # webhook_rule_filter = ["HighFee"]   # optional: only deliver HighFee alerts to this webhook
 

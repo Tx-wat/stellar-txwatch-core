@@ -192,8 +192,15 @@ enum Command {
         #[arg(long)]
         poll_once: bool,
 
-        /// Optional address to bind the SSE /stream alert server (e.g. 127.0.0.1:8088)
+        /// Address to bind the combined operational endpoints (/metrics, /stream)
+        /// on a single listener (e.g. 127.0.0.1:9090). Preferred over the
+        /// deprecated --stream-addr / metrics listener flags.
         #[arg(long)]
+        ops_addr: Option<std::net::SocketAddr>,
+
+        /// Deprecated: use --ops-addr instead. Optional address to bind the
+        /// SSE /stream alert server (e.g. 127.0.0.1:8088)
+        #[arg(long, conflicts_with = "ops_addr")]
         stream_addr: Option<std::net::SocketAddr>,
 
         /// Optional bearer token for SSE /stream endpoint authentication
@@ -203,6 +210,10 @@ enum Command {
         /// Only watch contracts whose label matches one of these (comma-separated)
         #[arg(long, value_delimiter = ',')]
         contracts: Option<Vec<String>>,
+
+        /// Output format for the `--poll-once --dry-run` report: `text` (default) or `json`.
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        report: OutputFormat,
     },
 
     /// Parse and validate the config file, then print a summary
@@ -287,6 +298,74 @@ enum Command {
 enum OutputFormat {
     Text,
     Json,
+}
+
+/// Builds the machine-readable `--poll-once --dry-run --report json` document.
+fn dry_run_report_json(report: &txwatch_poller::DryRunReport) -> serde_json::Value {
+    let contracts: Vec<_> = report
+        .contracts
+        .iter()
+        .map(|c| {
+            let rules: Vec<_> = c
+                .rules
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "rule": r.rule,
+                        "matches": r.matches,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "label": c.label,
+                "contract_id": c.contract_id,
+                "transactions": c.transactions,
+                "rules": rules,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "dry_run": true,
+        "failed_contracts": report.failed_contracts,
+        "contracts": contracts,
+    })
+}
+
+/// Renders the human-readable `--poll-once --dry-run` report table.
+fn render_dry_run_report(report: &txwatch_poller::DryRunReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{:<24} {:<24} {:<12} {:<24} {}\n",
+        "CONTRACT", "CONTRACT_ID", "TRANSACTIONS", "RULE", "MATCHES"
+    ));
+    out.push_str(&format!("{}\n", "-".repeat(100)));
+    for c in &report.contracts {
+        if c.rules.is_empty() {
+            out.push_str(&format!(
+                "{:<24} {:<24} {:<12} {:<24} {}\n",
+                c.label, c.contract_id, c.transactions, "-", "-"
+            ));
+            continue;
+        }
+        for (i, r) in c.rules.iter().enumerate() {
+            let label = if i == 0 { c.label.as_str() } else { "" };
+            let contract_id = if i == 0 { c.contract_id.as_str() } else { "" };
+            let txs = if i == 0 {
+                c.transactions.to_string()
+            } else {
+                String::new()
+            };
+            out.push_str(&format!(
+                "{:<24} {:<24} {:<12} {:<24} {}\n",
+                label, contract_id, txs, r.rule, r.matches
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "\nfailed_contracts: {}\n",
+        report.failed_contracts
+    ));
+    out
 }
 
 /// Builds the machine-readable `validate --output json` document.
@@ -653,7 +732,12 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Schema and list-rules output are machine-readable: do not initialize stdout logging for them.
-    if !matches!(&cli.command, Command::Schema | Command::ListRules { .. }) {
+    // A JSON dry-run report must also keep stdout free of log lines.
+    let json_report = matches!(
+        &cli.command,
+        Command::Watch { poll_once: true, dry_run: true, report: OutputFormat::Json, .. }
+    );
+    if !matches!(&cli.command, Command::Schema | Command::ListRules { .. }) && !json_report {
         tracing_subscriber::fmt()
             .with_env_filter(
                 tracing_subscriber::EnvFilter::try_from_default_env()
@@ -844,9 +928,11 @@ async fn main() -> Result<()> {
             dry_run,
             from_beginning,
             poll_once,
+            ops_addr,
             stream_addr,
             stream_token,
             contracts,
+            report,
         } => {
             let mut cfg = AppConfig::from_file(&cli.config)
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
@@ -855,13 +941,35 @@ async fn main() -> Result<()> {
                 cfg.contracts.retain(|c| labels.iter().any(|l| l == &c.label));
             }
 
+            if stream_addr.is_some() {
+                warn!("--stream-addr is deprecated; use --ops-addr to serve /metrics and /stream on one listener");
+            }
+
             if poll_once {
                 let failed = txwatch_poller::run_once(cfg, dry_run).await?;
                 info!(failed, "poll-once: single cycle complete");
+                if dry_run {
+                    let report = txwatch_poller::last_dry_run_report();
+                    match report {
+                        OutputFormat::Text => print!("{}", render_dry_run_report(&report)),
+                        OutputFormat::Json => {
+                            println!("{}", serde_json::to_string_pretty(&dry_run_report_json(&report))?)
+                        }
+                    }
+                }
                 return Ok(());
             }
 
-            run_watch(cli.config, cfg, dry_run, from_beginning, stream_addr, stream_token).await
+            run_watch(
+                cli.config,
+                cfg,
+                dry_run,
+                from_beginning,
+                ops_addr,
+                stream_addr,
+                stream_token,
+            )
+            .await
         }
     }
 }
@@ -894,6 +1002,7 @@ async fn run_watch(
     cfg: AppConfig,
     dry_run: bool,
     from_beginning: bool,
+    ops_addr: Option<std::net::SocketAddr>,
     stream_addr: Option<std::net::SocketAddr>,
     stream_token: Option<String>,
 ) -> Result<()> {
@@ -905,9 +1014,29 @@ async fn run_watch(
 
     // Keep the sender alive for the lifetime of the watch loop.
     let (_alert_tx, alert_rx) = tokio::sync::broadcast::channel::<String>(256);
-    if let Some(addr) = stream_addr {
-        stream::run_sse_server(addr, stream_token, alert_rx).await?;
-    }
+
+    // Single-listener operational endpoints: /metrics (feature-gated) and /stream.
+    let ops_task = if let Some(addr) = ops_addr {
+        Some(stream::run_ops_server(
+            addr,
+            stream_token.clone(),
+            alert_rx.clone(),
+            shutdown_rx.clone(),
+        ))
+    } else {
+        None
+    };
+
+    // Legacy flag: SSE-only listener, kept for backwards compatibility.
+    let sse_task = if ops_task.is_none() {
+        if let Some(addr) = stream_addr {
+            Some(stream::run_sse_server(addr, stream_token, alert_rx))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let poller = tokio::spawn(txwatch_poller::run_with_options(
         cfg,
@@ -919,5 +1048,15 @@ async fn run_watch(
     tokio::signal::ctrl_c().await.ok();
     info!("shutdown signal received");
     let _ = shutdown_tx.send(true);
+
+    // Drain operational listeners so in-flight connections (including SSE
+    // writes) finish before the process exits.
+    if let Some(task) = ops_task {
+        task.await.context("ops server task panicked")??;
+    }
+    if let Some(task) = sse_task {
+        task.await.context("sse server task panicked")??;
+    }
+
     poller.await.context("poller task panicked")?
 }

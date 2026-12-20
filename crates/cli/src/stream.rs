@@ -5,6 +5,13 @@ use tokio::net::TcpListener;
 use tokio::sync::broadcast;
 use tracing::{error, info};
 
+/// Shared shutdown signal used by the operational listeners.
+///
+/// The listener task stops accepting new connections once the watch value
+/// becomes `true`, then waits for in-flight connections (including SSE
+/// streams) to drain before returning.
+pub type ShutdownRx = tokio::sync::watch::Receiver<bool>;
+
 /// Records an SSE client connection (gauge increment).
 #[cfg(feature = "metrics")]
 fn record_sse_client_connected() {
@@ -230,6 +237,130 @@ pub async fn run_sse_server(
     run_sse_server_with_dry_run(addr, expected_token, alert_rx, false).await
 }
 
+/// Serves the SSE stream on an already-bound listener, stopping accept once
+/// `shutdown` flips to `true` and draining in-flight connections.
+///
+/// This is the mountable form used by the single-socket `--ops-addr` server
+/// (Issue #654) so `/stream` can share a listener with `/metrics`.
+pub async fn serve_sse_on_listener(
+    listener: TcpListener,
+    expected_token: Option<String>,
+    alert_rx: broadcast::Receiver<String>,
+    dry_run: bool,
+    mut shutdown: ShutdownRx,
+) -> anyhow::Result<()> {
+    let addr = listener.local_addr()?;
+    info!(%addr, dry_run, "SSE streaming server listening on GET /stream");
+
+    let expected_token = expected_token.map(Arc::new);
+    let mut connections = tokio::task::JoinSet::new();
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                let (socket, _peer) = match accepted {
+                    Ok(conn) => conn,
+                    Err(e) => {
+                        error!(error = %e, "SSE listener accept failed");
+                        continue;
+                    }
+                };
+                let token = expected_token.clone();
+                let client_rx = alert_rx.resubscribe();
+                connections.spawn(async move {
+                    handle_sse_connection(socket, token, client_rx, dry_run, false).await;
+                });
+            }
+        }
+    }
+
+    // Drain in-flight connections: each handler finishes its current write
+    // before returning, so no SSE frame is dropped mid-flight.
+    while connections.join_next().await.is_some() {}
+
+    Ok(())
+}
+
+/// Handles a single SSE client connection.
+///
+/// `delivery` selects whether the connection streams plain alert payloads
+/// (`false`) or typed [`SseEvent`] frames (`true`).
+async fn handle_sse_connection(
+    socket: tokio::net::TcpStream,
+    token: Option<Arc<String>>,
+    mut client_rx: broadcast::Receiver<String>,
+    dry_run: bool,
+    _delivery: bool,
+) {
+    let (reader, mut writer) = tokio::io::split(socket);
+    let mut buf_reader = BufReader::new(reader);
+
+    let mut request_line = String::new();
+    if buf_reader.read_line(&mut request_line).await.is_err() || request_line.is_empty() {
+        return;
+    }
+
+    let mut auth_ok = token.is_none();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if buf_reader.read_line(&mut line).await.is_err() || line.trim().is_empty() {
+            break;
+        }
+        if let Some(ref expected) = token {
+            if line.to_lowercase().starts_with("authorization:") {
+                let value = line["authorization:".len()..].trim();
+                if value == format!("Bearer {}", expected) || value == expected.as_str() {
+                    auth_ok = true;
+                }
+            }
+        }
+    }
+
+    if !auth_ok {
+        let _ = writer
+            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nUnauthorized")
+            .await;
+        return;
+    }
+
+    if !request_line.starts_with("GET /stream") {
+        let _ = writer
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found")
+            .await;
+        return;
+    }
+
+    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+    if writer.write_all(headers.as_bytes()).await.is_err() {
+        return;
+    }
+    let _ = writer.flush().await;
+
+    let _client_guard = SseClientGuard::new();
+
+    while let Ok(msg) = client_rx.recv().await {
+        let sse_msg = if dry_run {
+            build_dry_run_suppressed_event(&msg)
+        } else {
+            build_sse_event(&msg)
+        };
+        if writer.write_all(sse_msg.as_bytes()).await.is_err() {
+            break;
+        }
+        if writer.flush().await.is_err() {
+            break;
+        }
+        record_sse_event_sent("alert");
+    }
+}
+
 /// Same as [`run_sse_server`], but with an explicit `dry_run` flag.
 ///
 /// When `dry_run` is `true`, alert events are suppressed and replaced with an
@@ -242,86 +373,11 @@ pub async fn run_sse_server_with_dry_run(
     dry_run: bool,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr).await?;
-    info!(%addr, dry_run, "SSE streaming server listening on GET /stream");
-
-    let expected_token = expected_token.map(Arc::new);
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
     tokio::spawn(async move {
-        loop {
-            let (mut socket, _peer) = match listener.accept().await {
-                Ok(conn) => conn,
-                Err(e) => {
-                    error!(error = %e, "SSE listener accept failed");
-                    continue;
-                }
-            };
-
-            let token = expected_token.clone();
-            let mut client_rx = alert_rx.resubscribe();
-
-            tokio::spawn(async move {
-                let (reader, mut writer) = tokio::io::split(socket);
-                let mut buf_reader = BufReader::new(reader);
-
-                let mut request_line = String::new();
-                if buf_reader.read_line(&mut request_line).await.is_err() || request_line.is_empty() {
-                    return;
-                }
-
-                let mut auth_ok = token.is_none();
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    if buf_reader.read_line(&mut line).await.is_err() || line.trim().is_empty() {
-                        break;
-                    }
-                    if let Some(ref expected) = token {
-                        if line.to_lowercase().starts_with("authorization:") {
-                            let value = line["authorization:".len()..].trim();
-                            if value == format!("Bearer {}", expected) || value == expected.as_str() {
-                                auth_ok = true;
-                            }
-                        }
-                    }
-                }
-
-                if !auth_ok {
-                    let _ = writer
-                        .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nUnauthorized")
-                        .await;
-                    return;
-                }
-
-                if !request_line.starts_with("GET /stream") {
-                    let _ = writer
-                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found")
-                        .await;
-                    return;
-                }
-
-                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
-                if writer.write_all(headers.as_bytes()).await.is_err() {
-                    return;
-                }
-                let _ = writer.flush().await;
-
-                let _client_guard = SseClientGuard::new();
-
-                while let Ok(msg) = client_rx.recv().await {
-                    let sse_msg = if dry_run {
-                        build_dry_run_suppressed_event(&msg)
-                    } else {
-                        build_sse_event(&msg)
-                    };
-                    if writer.write_all(sse_msg.as_bytes()).await.is_err() {
-                        break;
-                    }
-                    if writer.flush().await.is_err() {
-                        break;
-                    }
-                    record_sse_event_sent("alert");
-                }
-            });
+        if let Err(e) = serve_sse_on_listener(listener, expected_token, alert_rx, dry_run, shutdown_rx).await {
+            error!(error = %e, "SSE server exited with error");
         }
     });
 
@@ -363,99 +419,145 @@ pub async fn run_sse_server_with_delivery(
 pub async fn run_sse_server_with_delivery_and_dry_run(
     addr: SocketAddr,
     expected_token: Option<String>,
-    mut event_rx: broadcast::Receiver<SseEvent>,
+    event_rx: broadcast::Receiver<SseEvent>,
     dry_run: bool,
 ) -> anyhow::Result<()> {
     let listener = TcpListener::bind(addr).await?;
-    info!(%addr, dry_run, "SSE streaming server listening on GET /stream");
-
-    let expected_token = expected_token.map(Arc::new);
+    let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
 
     tokio::spawn(async move {
-        loop {
-            let (mut socket, _peer) = match listener.accept().await {
-                Ok(conn) => conn,
-                Err(e) => {
-                    error!(error = %e, "SSE listener accept failed");
-                    continue;
-                }
-            };
-
-            let token = expected_token.clone();
-            let mut client_rx = event_rx.resubscribe();
-
-            tokio::spawn(async move {
-                let (reader, mut writer) = tokio::io::split(socket);
-                let mut buf_reader = BufReader::new(reader);
-
-                let mut request_line = String::new();
-                if buf_reader.read_line(&mut request_line).await.is_err() || request_line.is_empty() {
-                    return;
-                }
-
-                let mut auth_ok = token.is_none();
-                let mut line = String::new();
-                loop {
-                    line.clear();
-                    if buf_reader.read_line(&mut line).await.is_err() || line.trim().is_empty() {
-                        break;
-                    }
-                    if let Some(ref expected) = token {
-                        if line.to_lowercase().starts_with("authorization:") {
-                            let value = line["authorization:".len()..].trim();
-                            if value == format!("Bearer {}", expected) || value == expected.as_str() {
-                                auth_ok = true;
-                            }
-                        }
-                    }
-                }
-
-                if !auth_ok {
-                    let _ = writer
-                        .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nUnauthorized")
-                        .await;
-                    return;
-                }
-
-                if !request_line.starts_with("GET /stream") {
-                    let _ = writer
-                        .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found")
-                        .await;
-                    return;
-                }
-
-                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
-                if writer.write_all(headers.as_bytes()).await.is_err() {
-                    return;
-                }
-                let _ = writer.flush().await;
-
-                let _client_guard = SseClientGuard::new();
-
-                while let Ok(event) = client_rx.recv().await {
-                    let sse_msg = if dry_run {
-                        match &event {
-                            SseEvent::Alert(payload) => build_dry_run_suppressed_event(payload),
-                            SseEvent::Delivery { .. } => {
-                                build_dry_run_suppressed_event("delivery")
-                            }
-                        }
-                    } else {
-                        event.to_sse_frame()
-                    };
-                    if writer.write_all(sse_msg.as_bytes()).await.is_err() {
-                        break;
-                    }
-                    if writer.flush().await.is_err() {
-                        break;
-                    }
-                    record_sse_event_sent(event.event_name());
-                }
-            });
+        if let Err(e) =
+            serve_sse_events_on_listener(listener, expected_token, event_rx, dry_run, shutdown_rx)
+                .await
+        {
+            error!(error = %e, "SSE server exited with error");
         }
     });
 
     Ok(())
+}
+
+/// Serves typed [`SseEvent`] frames on an already-bound listener, stopping
+/// accept once `shutdown` flips to `true` and draining in-flight connections.
+///
+/// This is the mountable form used by the single-socket `--ops-addr` server
+/// (Issue #654) so `/stream` can share a listener with `/metrics`.
+pub async fn serve_sse_events_on_listener(
+    listener: TcpListener,
+    expected_token: Option<String>,
+    event_rx: broadcast::Receiver<SseEvent>,
+    dry_run: bool,
+    mut shutdown: ShutdownRx,
+) -> anyhow::Result<()> {
+    let addr = listener.local_addr()?;
+    info!(%addr, dry_run, "SSE streaming server listening on GET /stream");
+
+    let expected_token = expected_token.map(Arc::new);
+    let mut connections = tokio::task::JoinSet::new();
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = shutdown.changed() => {
+                if *shutdown.borrow() {
+                    break;
+                }
+            }
+            accepted = listener.accept() => {
+                let (socket, _peer) = match accepted {
+                    Ok(conn) => conn,
+                    Err(e) => {
+                        error!(error = %e, "SSE listener accept failed");
+                        continue;
+                    }
+                };
+                let token = expected_token.clone();
+                let client_rx = event_rx.resubscribe();
+                connections.spawn(async move {
+                    handle_sse_event_connection(socket, token, client_rx, dry_run).await;
+                });
+            }
+        }
+    }
+
+    // Drain in-flight connections: each handler finishes its current write
+    // before returning, so no SSE frame is dropped mid-flight.
+    while connections.join_next().await.is_some() {}
+
+    Ok(())
+}
+
+/// Handles a single SSE client connection streaming typed [`SseEvent`] frames.
+async fn handle_sse_event_connection(
+    socket: tokio::net::TcpStream,
+    token: Option<Arc<String>>,
+    mut client_rx: broadcast::Receiver<SseEvent>,
+    dry_run: bool,
+) {
+    let (reader, mut writer) = tokio::io::split(socket);
+    let mut buf_reader = BufReader::new(reader);
+
+    let mut request_line = String::new();
+    if buf_reader.read_line(&mut request_line).await.is_err() || request_line.is_empty() {
+        return;
+    }
+
+    let mut auth_ok = token.is_none();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if buf_reader.read_line(&mut line).await.is_err() || line.trim().is_empty() {
+            break;
+        }
+        if let Some(ref expected) = token {
+            if line.to_lowercase().starts_with("authorization:") {
+                let value = line["authorization:".len()..].trim();
+                if value == format!("Bearer {}", expected) || value == expected.as_str() {
+                    auth_ok = true;
+                }
+            }
+        }
+    }
+
+    if !auth_ok {
+        let _ = writer
+            .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nUnauthorized")
+            .await;
+        return;
+    }
+
+    if !request_line.starts_with("GET /stream") {
+        let _ = writer
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found")
+            .await;
+        return;
+    }
+
+    let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nAccess-Control-Allow-Origin: *\r\n\r\n";
+    if writer.write_all(headers.as_bytes()).await.is_err() {
+        return;
+    }
+    let _ = writer.flush().await;
+
+    let _client_guard = SseClientGuard::new();
+
+    while let Ok(event) = client_rx.recv().await {
+        let sse_msg = if dry_run {
+            match &event {
+                SseEvent::Alert(payload) => build_dry_run_suppressed_event(payload),
+                SseEvent::Delivery { .. } => build_dry_run_suppressed_event("delivery"),
+            }
+        } else {
+            event.to_sse_frame()
+        };
+        if writer.write_all(sse_msg.as_bytes()).await.is_err() {
+            break;
+        }
+        if writer.flush().await.is_err() {
+            break;
+        }
+        record_sse_event_sent(event.event_name());
+    }
 }
 
 #[cfg(test)]
