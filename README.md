@@ -354,16 +354,54 @@ in fixtures and docs, except documented placeholders.
 
 ### SSE stream format
 
-With `--stream-addr`, `GET /stream` emits one Server-Sent Event per alert. Each event has
-the type `alert` and a single `data:` line holding a JSON object. `data` contains the
-alert payload (the same JSON as the webhook body) as a string, and `idempotency_key`
-(`{contract_id}:{transaction_hash}:{rule_type}`) lets clients deduplicate.
+With `--stream-addr`, `GET /stream` emits Server-Sent Events. Every event carries a
+monotonically increasing sequence id (`id: <seq>`) so reconnecting clients can resume
+from where they left off by sending the standard `Last-Event-ID` request header. The
+server keeps a bounded in-memory replay buffer of recent events (default 1,024, see
+[docs/configuration.md](docs/configuration.md)) and replays buffered events with ids
+greater than the client's before switching to live delivery. An unknown or stale id
+simply yields live events from "now" without error.
+
+#### Event taxonomy
+
+| Event name | `data:` payload | Meaning |
+|---|---|---|
+| `alert` | `{"idempotency_key":"{contract_id}:{transaction_hash}:{rule_type}","data":"<alert payload JSON>"}` | A rule matched a transaction. `data` is the same JSON as the webhook body, as a string; `idempotency_key` lets clients deduplicate. |
+| `delivery:success` | JSON object describing a successful webhook delivery (including the idempotency key and any receiver ack id). | A webhook was accepted by the receiver. |
+| `delivery:failed` | JSON object describing a permanently failed webhook delivery (after all retries). | A webhook could not be delivered. |
+| `dry_run:suppressed` | JSON object describing an alert that matched but was not sent because the run is in `--dry-run` mode. | Dry-run suppression notice. |
+| `lagged` | `{"dropped":n}` | The client fell behind the broadcast channel and `n` events were dropped. Clients should resync (e.g. refetch alert history) and rely on `idempotency_key` to deduplicate. |
+
+Example alert frame:
 
 ```
+id: 42
 event: alert
 data: {"idempotency_key":"CAAA...:abc123:LargeTransfer","data":"{\"label\":\"My Escrow Contract\", ...}"}
 
 ```
+
+Example lagged frame:
+
+```
+id: 43
+event: lagged
+data: {"dropped":12}
+
+```
+
+#### Keepalive comments
+
+While a connection is idle, the server emits an SSE comment frame every ~15 seconds so
+reverse proxies and load balancers do not close the connection as idle:
+
+```
+: keepalive
+
+```
+
+Comments are ignored by `EventSource` clients and carry no `id`, so they do not affect
+`Last-Event-ID` resumption.
 
 ---
 

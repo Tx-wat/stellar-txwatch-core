@@ -96,6 +96,13 @@
         }
       }
     },
+    "sse_replay_buffer_size": {
+      "description": "Maximum number of recent SSE events retained in the in-memory replay ring buffer (Issue #637). Reconnecting clients that send a `Last-Event-ID` header are replayed buffered events with higher ids before switching to live delivery. Set to 0 to disable replay. Default: 1024.",
+      "default": 1024,
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0.0
+    },
     "webhook_timeout_seconds": {
       "description": "Webhook delivery timeout in seconds (Issue #462). Applies to every contract unless overridden by a contract's own `webhook_timeout_seconds`. Defaults to 15 seconds for backward compatibility.",
       "default": 15,

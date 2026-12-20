@@ -96,6 +96,34 @@ not exercising the intended path.
 | `allow_internal_webhook_urls` | boolean (optional) | Global opt-out of SSRF protection for webhook URLs, allowing internal/private addresses. Can be overridden per contract (default: `false`). |
 | `tls` | table (optional) | TLS settings for the webhook HTTP client. See [TLS settings](#tls-settings). |
 | `webhook_tls_cert_pem` | string (optional) | Path to a PEM-encoded client certificate (or CA bundle) used for webhook TLS connections. |
+| `sse_replay_buffer_size` | integer (optional) | Number of most recent SSE events kept in memory for `Last-Event-ID` replay (default: `1024`). See [SSE replay buffer](#sse-replay-buffer). |
+
+### SSE replay buffer
+
+The SSE stream assigns every broadcast event a monotonically increasing
+sequence id and emits it as an `id: <seq>` frame. Reconnecting clients can send
+the `Last-Event-ID` header; TxWatch then replays buffered events with ids
+greater than the client's before switching to live delivery.
+
+`sse_replay_buffer_size` bounds how many of the most recent events are retained
+in memory for this replay:
+
+```toml
+sse_replay_buffer_size = 1024
+```
+
+Behavior:
+
+- The default is `1024` events. The buffer is in-memory only and is cleared on
+  restart.
+- Replayed events carry their original ids and are delivered before any new
+  live events.
+- When more events have been emitted than the buffer can hold, the oldest are
+  dropped. A reconnecting client whose `Last-Event-ID` predates the retained
+  window receives only the events that remain, and the truncation is logged
+  and counted in metrics so the gap is observable.
+- A client presenting an unknown or stale `Last-Event-ID` (for example, one
+  from before a restart) still receives live events without error.
 
 ### Horizon request budget
 

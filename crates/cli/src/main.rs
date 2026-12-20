@@ -167,6 +167,10 @@ enum Command {
         #[arg(long, env = "TXWATCH_STREAM_TOKEN")]
         stream_token: Option<String>,
 
+        /// Number of recent SSE events retained for `Last-Event-ID` replay
+        #[arg(long, env = "TXWATCH_STREAM_REPLAY_BUFFER", default_value_t = 1024)]
+        stream_replay_buffer: usize,
+
         /// Only watch contracts whose label matches one of these (comma-separated)
         #[arg(long, value_delimiter = ',')]
         contracts: Option<Vec<String>>,
@@ -891,6 +895,7 @@ async fn main() -> Result<()> {
             ops_addr,
             stream_addr,
             stream_token,
+            stream_replay_buffer,
             contracts,
             report,
         } => {
@@ -928,6 +933,7 @@ async fn main() -> Result<()> {
                 ops_addr,
                 stream_addr,
                 stream_token,
+                stream_replay_buffer,
             )
             .await
         }
@@ -965,6 +971,7 @@ async fn run_watch(
     ops_addr: Option<std::net::SocketAddr>,
     stream_addr: Option<std::net::SocketAddr>,
     stream_token: Option<String>,
+    stream_replay_buffer: usize,
 ) -> Result<()> {
     // The hot-reload watcher keeps its own copy (AppConfig is not Clone).
     let shared = Arc::new(RwLock::new(AppConfig::from_file(&config_path)?));
@@ -977,11 +984,18 @@ async fn run_watch(
 
     // Single-listener operational endpoints: /metrics (feature-gated) and /stream.
     let ops_task = if let Some(addr) = ops_addr {
+        info!(
+            addr = %addr,
+            auth = stream_token.is_some(),
+            replay_buffer = stream_replay_buffer,
+            "starting ops server"
+        );
         Some(stream::run_ops_server(
             addr,
             stream_token.clone(),
             alert_rx.clone(),
             shutdown_rx.clone(),
+            stream_replay_buffer,
         ))
     } else {
         None
@@ -990,7 +1004,18 @@ async fn run_watch(
     // Legacy flag: SSE-only listener, kept for backwards compatibility.
     let sse_task = if ops_task.is_none() {
         if let Some(addr) = stream_addr {
-            Some(stream::run_sse_server(addr, stream_token, alert_rx))
+            info!(
+                addr = %addr,
+                auth = stream_token.is_some(),
+                replay_buffer = stream_replay_buffer,
+                "starting SSE server"
+            );
+            Some(stream::run_sse_server(
+                addr,
+                stream_token,
+                alert_rx,
+                stream_replay_buffer,
+            ))
         } else {
             None
         }
