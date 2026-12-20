@@ -354,14 +354,26 @@ in fixtures and docs, except documented placeholders.
 
 ### SSE stream format
 
-With `--stream-addr`, `GET /stream` emits one Server-Sent Event per alert. Each event has
-the type `alert` and a single `data:` line holding a JSON object. `data` contains the
-alert payload (the same JSON as the webhook body) as a string, and `idempotency_key`
-(`{contract_id}:{transaction_hash}:{rule_type}`) lets clients deduplicate.
+With `--stream-addr`, `GET /stream` emits Server-Sent Events for alerts and webhook
+delivery outcomes. The authoritative protocol contract — event taxonomy, envelope shapes,
+auth model, delivery guarantees, and reconnection guidance — is
+[docs/adr/002-sse-alert-stream.md](docs/adr/002-sse-alert-stream.md).
+
+Each alert is sent as an unnamed (default `message`) event whose `data:` line holds a JSON
+envelope: `data` contains the alert payload (the same JSON as the webhook body) as a
+string, and `idempotency_key` (`{contract_id}:{transaction_hash}:{rule_type}`) lets
+clients deduplicate. Delivery outcomes are emitted as named events `delivery:success` and
+`delivery:failed`, carrying the same `idempotency_key` so they can be correlated with the
+alert that triggered them.
 
 ```
-event: alert
 data: {"idempotency_key":"CAAA...:abc123:LargeTransfer","data":"{\"label\":\"My Escrow Contract\", ...}"}
+
+event: delivery:success
+data: {"idempotency_key":"CAAA...:abc123:LargeTransfer","status":200,...}
+
+event: delivery:failed
+data: {"idempotency_key":"CAAA...:abc123:LargeTransfer","error":"...",...}
 
 ```
 
