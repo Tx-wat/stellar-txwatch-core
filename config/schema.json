@@ -117,6 +117,14 @@
             "type"
           ],
           "properties": {
+            "name": {
+              "description": "Optional human-readable rule name (Issue #633). Echoed as `rule_name` in alert payloads. Must be at most 60 characters and unique within a contract.",
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "type": {
               "type": "string",
               "enum": [
@@ -131,6 +139,14 @@
             "type"
           ],
           "properties": {
+            "name": {
+              "description": "Optional human-readable rule name (Issue #633). Echoed as `rule_name` in alert payloads. Must be at most 60 characters and unique within a contract.",
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "type": {
               "type": "string",
               "enum": [
@@ -146,6 +162,14 @@
             "type"
           ],
           "properties": {
+            "name": {
+              "description": "Optional human-readable rule name (Issue #633). Echoed as `rule_name` in alert payloads. Must be at most 60 characters and unique within a contract.",
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "type": {
               "type": "string",
               "enum": [
@@ -161,6 +185,14 @@
             "type"
           ],
           "properties": {
+            "name": {
+              "description": "Optional human-readable rule name (Issue #633). Echoed as `rule_name` in alert payloads. Must be at most 60 characters and unique within a contract.",
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "type": {
               "type": "string",
               "enum": [
@@ -176,6 +208,14 @@
             "type"
           ],
           "properties": {
+            "name": {
+              "description": "Optional human-readable rule name (Issue #633). Echoed as `rule_name` in alert payloads. Must be at most 60 characters and unique within a contract.",
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "threshold_stroops": {
               "default": null,
               "type": [
@@ -212,6 +252,14 @@
             "function_name": {
               "type": "string"
             },
+            "name": {
+              "description": "Optional human-readable rule name (Issue #633). Echoed as `rule_name` in alert payloads. Must be at most 60 characters and unique within a contract.",
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "type": {
               "type": "string",
               "enum": [
@@ -236,6 +284,14 @@
               "format": "uint32",
               "minimum": 0.0
             },
+            "name": {
+              "description": "Optional human-readable rule name (Issue #633). Echoed as `rule_name` in alert payloads. Must be at most 60 characters and unique within a contract.",
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "type": {
               "type": "string",
               "enum": [
@@ -257,6 +313,14 @@
                 "type": "string"
               }
             },
+            "name": {
+              "description": "Optional human-readable rule name (Issue #633). Echoed as `rule_name` in alert payloads. Must be at most 60 characters and unique within a contract.",
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "type": {
               "type": "string",
               "enum": [
@@ -272,6 +336,14 @@
             "type"
           ],
           "properties": {
+            "name": {
+              "description": "Optional human-readable rule name (Issue #633). Echoed as `rule_name` in alert payloads. Must be at most 60 characters and unique within a contract.",
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "threshold_stroops": {
               "default": 0,
               "type": "integer",
@@ -303,6 +375,14 @@
             "type"
           ],
           "properties": {
+            "name": {
+              "description": "Optional human-readable rule name (Issue #633). Echoed as `rule_name` in alert payloads. Must be at most 60 characters and unique within a contract.",
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "source_account": {
               "type": "string"
             },
@@ -324,6 +404,14 @@
           "properties": {
             "hours_utc": {
               "type": "string"
+            },
+            "name": {
+              "description": "Optional human-readable rule name (Issue #633). Echoed as `rule_name` in alert payloads. Must be at most 60 characters and unique within a contract.",
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "type": {
               "type": "string",
@@ -360,6 +448,14 @@
               "type": "integer",
               "format": "uint32",
               "minimum": 0.0
+            },
+            "name": {
+              "description": "Optional human-readable rule name (Issue #633). Echoed as `rule_name` in alert payloads. Must be at most 60 characters and unique within a contract.",
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "to": {
               "type": "integer",

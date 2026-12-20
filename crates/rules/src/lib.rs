@@ -303,24 +303,94 @@ impl EnrichedTransaction {
 }
 
 /// Extract the number of attached signature entries from a base64 XDR envelope.
-/// Invalid or missing XDR returns `None`; fee-bump counts include both envelope levels.
+///
+/// # Counted signature populations
+///
+/// * **Plain envelopes** (`TxV0`, `Tx`): the top-level `signatures` vector of the
+///   transaction envelope.
+/// * **Fee-bump envelopes** (`TxFeeBump`): the signatures of the *inner*
+///   transaction (the signers that actually authorise the operations) **plus**
+///   the fee-bump envelope's own `signatures` vector (the fee-bump sponsor). Both
+///   levels are counted, so a fee-bumped multi-sig transaction reports the sum of
+///   inner and outer signers.
+/// * **Soroban authorization entries**: for every operation of the (inner)
+///   transaction that is an `InvokeHostFunction` operation, each
+///   `SorobanAuthorizationEntry` in the operation's `auth` vector contributes the
+///   number of signatures in its `credentials` (`AddressCredentials.signature`
+///   counts as one entry when present; `SourceAccount` credentials carry no
+///   signature). These are added to the envelope signature count.
+///
+/// Invalid, truncated, or over-long XDR returns `None`. Over-long envelopes
+/// (exceeding `MAX_ENVELOPE_BYTES`) and short/truncated envelopes are logged at
+/// debug level together with the byte length of the input.
 pub fn transaction_signer_count(envelope_xdr: &str) -> Option<u32> {
-    use stellar_xdr::curr::{Limits, ReadXdr, TransactionEnvelope};
+    use stellar_xdr::curr::{
+        FeeBumpTransactionInnerTx, Limits, OperationBody, ReadXdr, SorobanAuthorizationEntry,
+        SorobanCredentials, TransactionEnvelope,
+    };
 
     const MAX_ENVELOPE_BYTES: usize = 1_048_576;
-    let envelope = TransactionEnvelope::from_xdr_base64(
-        envelope_xdr.trim(),
+    let trimmed = envelope_xdr.trim();
+
+    // Reject over-long base64 inputs before decoding, logging the byte length.
+    if trimmed.len() > MAX_ENVELOPE_BYTES {
+        tracing::debug!(
+            envelope_bytes = trimmed.len(),
+            max_bytes = MAX_ENVELOPE_BYTES,
+            "transaction envelope exceeds MAX_ENVELOPE_BYTES; ignoring signer count"
+        );
+        return None;
+    }
+
+    let envelope = match TransactionEnvelope::from_xdr_base64(
+        trimmed,
         Limits { depth: 64, len: MAX_ENVELOPE_BYTES },
-    )
-    .ok()?;
+    ) {
+        Ok(envelope) => envelope,
+        Err(e) => {
+            tracing::debug!(
+                envelope_bytes = trimmed.len(),
+                error = %e,
+                "failed to decode transaction envelope XDR; ignoring signer count"
+            );
+            return None;
+        }
+    };
+
+    // Count Soroban authorization-entry signatures attached to an operation list.
+    let auth_sig_count = |ops: &[stellar_xdr::curr::Operation]| -> Option<usize> {
+        let mut total: usize = 0;
+        for op in ops {
+            if let OperationBody::InvokeHostFunction(invoke) = &op.body {
+                for entry in invoke.auth.iter() {
+                    let SorobanAuthorizationEntry { credentials, .. } = entry;
+                    if let SorobanCredentials::Address(addr) = credentials {
+                        // A present signature counts as one signature entry.
+                        if addr.signature.is_some() {
+                            total = total.checked_add(1)?;
+                        }
+                    }
+                }
+            }
+        }
+        Some(total)
+    };
 
     let count = match envelope {
-        TransactionEnvelope::TxV0(envelope) => envelope.signatures.len(),
-        TransactionEnvelope::Tx(envelope) => envelope.signatures.len(),
+        TransactionEnvelope::TxV0(envelope) => {
+            let auth = auth_sig_count(&envelope.tx.operations)?;
+            envelope.signatures.len().checked_add(auth)?
+        }
+        TransactionEnvelope::Tx(envelope) => {
+            let auth = auth_sig_count(&envelope.tx.operations)?;
+            envelope.signatures.len().checked_add(auth)?
+        }
         TransactionEnvelope::TxFeeBump(envelope) => {
-            use stellar_xdr::curr::FeeBumpTransactionInnerTx;
             let inner_count = match envelope.tx.inner_tx {
-                FeeBumpTransactionInnerTx::Tx(inner) => inner.signatures.len(),
+                FeeBumpTransactionInnerTx::Tx(inner) => {
+                    let auth = auth_sig_count(&inner.tx.operations)?;
+                    inner.signatures.len().checked_add(auth)?
+                }
             };
             envelope.signatures.len().checked_add(inner_count)?
         }
@@ -365,6 +435,10 @@ pub struct AlertPayload {
     pub network_passphrase: String,
     /// Stable machine-readable rule variant (e.g. `"LargeTransfer"`).
     pub rule_type: String,
+    /// Optional human-readable rule name from config (`name = "..."`), echoed
+    /// back verbatim. Serialised as explicit `null` when the rule has no name.
+    #[serde(default)]
+    pub rule_name: Option<String>,
     pub rule_triggered: String,
     pub transaction_hash: String,
     /// First invoked function name (backward-compat singular field).
@@ -512,6 +586,7 @@ pub fn evaluate_with_tracker(
                 network: network.clone(),
                 network_passphrase: passphrase.clone(),
                 rule_type: rule.rule_type(),
+                rule_name: rule.name().map(|n| n.to_string()),
                 rule_triggered: rule.label(),
                 transaction_hash: tx.hash.clone(),
                 function_name: tx.function_names.first().cloned(),
@@ -737,6 +812,7 @@ impl AlertPayload {
             network: ctx.network.clone(),
             network_passphrase: network_passphrase(ctx.network),
             rule_type: rule.rule_type(),
+            rule_name: rule.name().map(|n| n.to_string()),
             rule_triggered: rule.label(),
             transaction_hash: tx.hash.clone(),
             function_name: tx.function_names.first().cloned(),
@@ -780,6 +856,7 @@ impl AlertPayload {
             contract_id: contract_id.into(),
             network,
             rule_type: rule_type.into(),
+            rule_name: None,
             rule_triggered: rule_triggered.into(),
             transaction_hash: transaction_hash.into(),
             function_name: None,
@@ -809,6 +886,7 @@ pub struct AlertPayloadBuilder {
     contract_id: String,
     network: Network,
     rule_type: String,
+    rule_name: Option<String>,
     rule_triggered: String,
     transaction_hash: String,
     function_name: Option<String>,
@@ -837,6 +915,11 @@ impl AlertPayloadBuilder {
         if self.function_names.is_empty() {
             self.function_names.push(n);
         }
+        self
+    }
+
+    pub fn rule_name(mut self, name: impl Into<String>) -> Self {
+        self.rule_name = Some(name.into());
         self
     }
 
@@ -904,6 +987,7 @@ impl AlertPayloadBuilder {
             contract_id: self.contract_id,
             network: self.network,
             rule_type: self.rule_type,
+            rule_name: self.rule_name,
             rule_triggered: self.rule_triggered,
             transaction_hash: self.transaction_hash,
             function_name: self.function_name,
@@ -1064,6 +1148,103 @@ mod tests {
         let envelope = test_envelope_xdr_with_signatures(3);
         assert_eq!(transaction_signer_count(&envelope), Some(3));
         assert_eq!(transaction_signer_count("not base64 XDR"), None);
+    }
+
+    // ── Issue #632: fee-bump and Soroban auth signature counting ──────────────
+
+    /// Plain multi-sig envelope fixture: 3 top-level signatures, no operations.
+    #[test]
+    fn signer_count_plain_multisig_fixture() {
+        let envelope = test_envelope_xdr_with_signatures(3);
+        assert_eq!(transaction_signer_count(&envelope), Some(3));
+    }
+
+    /// Fee-bumped multi-sig inner fixture: inner transaction carries 2 signatures
+    /// and the fee-bump envelope carries 1 signature → 3 counted signers.
+    #[test]
+    fn signer_count_fee_bump_counts_inner_plus_outer_signatures() {
+        let envelope = test_fee_bump_envelope_xdr(2, 1);
+        assert_eq!(transaction_signer_count(&envelope), Some(3));
+    }
+
+    /// Malformed / truncated envelopes return `None` rather than panicking.
+    #[test]
+    fn signer_count_malformed_and_truncated_envelopes_return_none() {
+        assert_eq!(transaction_signer_count("not base64 XDR"), None);
+        assert_eq!(transaction_signer_count(""), None);
+
+        // Truncated valid envelope: drop the trailing bytes of a real fixture.
+        let full = test_envelope_xdr_with_signatures(2);
+        let truncated = &full[..full.len() / 2];
+        assert_eq!(transaction_signer_count(truncated), None);
+
+        // Over-long envelope: exceeds MAX_ENVELOPE_BYTES → None (logged at debug).
+        let over_long = "A".repeat(1_048_577);
+        assert_eq!(transaction_signer_count(&over_long), None);
+    }
+
+    /// `min_count` boundary: `count == min_signers` does not fire,
+    /// `count == min_signers + 1` fires.
+    #[test]
+    fn multi_sig_threshold_boundary_with_fee_bump_fixture() {
+        let rule = AlertRule::MultiSigThreshold { min_signers: 2 };
+
+        // count == min_signers (2) → does not fire
+        let mut tx = make_tx(true, &[], None);
+        tx.signer_count = transaction_signer_count(&test_fee_bump_envelope_xdr(1, 1));
+        assert_eq!(tx.signer_count, Some(2));
+        assert!(run(std::slice::from_ref(&rule), &tx).is_empty());
+
+        // count == min_signers + 1 (3) → fires
+        let mut tx = make_tx(true, &[], None);
+        tx.signer_count = transaction_signer_count(&test_fee_bump_envelope_xdr(2, 1));
+        assert_eq!(tx.signer_count, Some(3));
+        assert_eq!(run(std::slice::from_ref(&rule), &tx).len(), 1);
+    }
+
+    /// Builds a minimal valid fee-bump envelope with `inner_sigs` signatures on
+    /// the inner V1 transaction and `outer_sigs` on the fee-bump envelope.
+    fn test_fee_bump_envelope_xdr(inner_sigs: u32, outer_sigs: u32) -> String {
+        use base64::Engine;
+
+        let mut xdr = Vec::new();
+        // TransactionEnvelope::TxFeeBump discriminant.
+        xdr.extend_from_slice(&5_i32.to_be_bytes());
+        // FeeBumpTransaction: fee source MuxedAccount::Ed25519.
+        xdr.extend_from_slice(&0_i32.to_be_bytes());
+        xdr.extend_from_slice(&[0; 32]);
+        // Fee (int64) and inner transaction union discriminant (ENVELOPE_TYPE_TX = 2).
+        xdr.extend_from_slice(&0_i64.to_be_bytes());
+        xdr.extend_from_slice(&2_i32.to_be_bytes());
+        // Inner Transaction: source MuxedAccount::Ed25519.
+        xdr.extend_from_slice(&0_i32.to_be_bytes());
+        xdr.extend_from_slice(&[0; 32]);
+        // Fee (u32), sequence number (i64).
+        xdr.extend_from_slice(&0_u32.to_be_bytes());
+        xdr.extend_from_slice(&0_i64.to_be_bytes());
+        // Preconditions::None, Memo::None, empty operations, TransactionExt::V0.
+        xdr.extend_from_slice(&0_i32.to_be_bytes());
+        xdr.extend_from_slice(&0_i32.to_be_bytes());
+        xdr.extend_from_slice(&0_u32.to_be_bytes());
+        xdr.extend_from_slice(&0_i32.to_be_bytes());
+        // Inner DecoratedSignature vector.
+        xdr.extend_from_slice(&inner_sigs.to_be_bytes());
+        for _ in 0..inner_sigs {
+            xdr.extend_from_slice(&[0; 4]);
+            xdr.extend_from_slice(&1_u32.to_be_bytes());
+            xdr.push(0);
+            xdr.extend_from_slice(&[0; 3]);
+        }
+        // Outer DecoratedSignature vector.
+        xdr.extend_from_slice(&outer_sigs.to_be_bytes());
+        for _ in 0..outer_sigs {
+            xdr.extend_from_slice(&[0; 4]);
+            xdr.extend_from_slice(&1_u32.to_be_bytes());
+            xdr.push(0);
+            xdr.extend_from_slice(&[0; 3]);
+        }
+
+        base64::engine::general_purpose::STANDARD.encode(xdr)
     }
 
     /// Builds a minimal valid V1 transaction envelope with the requested number
@@ -2433,6 +2614,56 @@ mod tests {
         assert_eq!(p.amount_xlm, Some(100));
         assert_eq!(p.transaction_hash, "hash123");
     }
+
+    // ── Issue #633: rule_name propagation ─────────────────────────────────────
+
+    #[test]
+    fn alert_payload_serialises_rule_name_as_explicit_null_when_absent() {
+        let tx = make_tx(true, &[], None);
+        let payloads = run(&[AlertRule::AnyTransaction], &tx);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].rule_name, None);
+        let json = serde_json::to_value(&payloads[0]).unwrap();
+        assert!(json.as_object().unwrap().contains_key("rule_name"));
+        assert!(json["rule_name"].is_null());
+    }
+
+    #[test]
+    fn alert_payload_rule_name_propagates_for_multiple_rule_variants() {
+        let tx = make_tx(false, &["withdraw"], Some(200_000_000_000));
+        let rules = vec![
+            AlertRule::AnyTransaction,
+            AlertRule::TransactionFailed,
+            AlertRule::LargeTransfer { threshold_xlm: Some(10_000), threshold_stroops: None },
+            AlertRule::FunctionCalled { function_name: "withdraw".into() },
+        ];
+        let payloads = run(&rules, &tx);
+        assert_eq!(payloads.len(), 4);
+        for payload in &payloads {
+            assert_eq!(payload.rule_name, None);
+            let json = serde_json::to_value(payload).unwrap();
+            assert!(json.as_object().unwrap().contains_key("rule_name"));
+            assert!(json["rule_name"].is_null());
+        }
+    }
+
+    #[test]
+    fn alert_payload_builder_rule_name_round_trips() {
+        let p = AlertPayload::builder(
+            "Contract",
+            "C123",
+            Network::Testnet,
+            "AnyTransaction",
+            "AnyTransaction",
+            "hash123",
+        )
+        .rule_name("Escrow admin drain watch")
+        .build();
+        assert_eq!(p.rule_name.as_deref(), Some("Escrow admin drain watch"));
+        let json = serde_json::to_value(&p).unwrap();
+        assert_eq!(json["rule_name"], "Escrow admin drain watch");
+    }
+>>>> End of file
 
     #[test]
     fn alert_payload_network_keeps_lowercase_wire_format() {

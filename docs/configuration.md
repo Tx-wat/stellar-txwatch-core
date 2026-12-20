@@ -92,7 +92,7 @@ not exercising the intended path.
 | `http_user_agent` | string (optional) | Custom HTTP User-Agent header for Horizon requests (default: `txwatch/<version>`). |
 | `webhook_timeout_seconds` | integer (optional) | Timeout for each webhook delivery attempt, in seconds (default: `15`). Applies to all webhook deliveries, including contracts using TLS or pinned-certificate clients. |
 | `max_alerts_per_cycle` | integer (optional) | Upper bound on the number of alerts dispatched per polling cycle (default: `100`). |
-| `batch_alerts_per_tx` | boolean (optional) | When `true`, alerts from multiple rules firing on the same transaction are grouped and delivered as a single webhook POST containing a `rules_triggered` array instead of one POST per rule (default: `false`). |
+| `batch_alerts_per_tx` | boolean (optional) | When `true`, alerts from multiple rules firing on the same transaction are grouped and delivered as a single webhook POST containing a `rules_triggered` array instead of one POST per rule (default: `false`). See [Batched webhook deliveries](#batched-webhook-deliveries). |
 | `allow_internal_webhook_urls` | boolean (optional) | Global opt-out of SSRF protection for webhook URLs, allowing internal/private addresses. Can be overridden per contract (default: `false`). |
 | `tls` | table (optional) | TLS settings for the webhook HTTP client. See [TLS settings](#tls-settings). |
 | `webhook_tls_cert_pem` | string (optional) | Path to a PEM-encoded client certificate (or CA bundle) used for webhook TLS connections. |
@@ -298,6 +298,89 @@ persisted under the new key. A subsequent restart (with or without
 `cursor_alias`) resumes from that persisted position rather than re-adopting
 the old cursor, so no transactions are replayed and none are skipped.
 
+### Webhook payload contract
+
+Each alert delivery is an HTTP `POST` with a JSON body. The single-payload shape
+(used when `batch_alerts_per_tx` is `false`, or when only one rule fires on a
+transaction) is:
+
+```json
+{
+  "contract_id": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "contract_label": "Mainnet Vault",
+  "transaction_hash": "3f2a...",
+  "rule_type": "LargeTransfer",
+  "rule_triggered": "Large transfer of 5000 XLM",
+  "rule_name": "Escrow admin drain watch",
+  "timestamp": "2024-01-01T00:00:00Z"
+}
+```
+
+`rule_name` is the optional human-readable `name` configured on the matching
+rule (see [`[[contracts.rules]]`](#contractsrules)); it is `null` when the rule
+has no `name`.
+
+Headers sent with every delivery:
+
+| Header | Description |
+| --- | --- |
+| `Content-Type` | `application/json`. |
+| `X-TxWatch-Signature` | `sha256=<hex>` HMAC-SHA256 of the raw request body bytes, keyed with the contract's `webhook_secret`. Omitted when no secret is configured. |
+| `X-TxWatch-Idempotency-Key` | Deterministic key for deduplicating retries. Single-payload deliveries use `{contract_id}:{transaction_hash}:{rule_type}`. |
+
+The signature covers the **entire raw request body** exactly as sent — for
+batched deliveries that means the whole batch JSON document, not individual
+member payloads. Verify the signature against the raw bytes before parsing JSON.
+
+### Batched webhook deliveries
+
+When `batch_alerts_per_tx = true`, all rules that fire on the same transaction
+are grouped into one `POST` per transaction. The batched body shape is:
+
+```json
+{
+  "contract_id": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+  "contract_label": "Mainnet Vault",
+  "transaction_hash": "3f2a...",
+  "rule_count": 2,
+  "rules_triggered": [
+    {
+      "rule_type": "LargeTransfer",
+      "rule_triggered": "Large transfer of 5000 XLM",
+      "rule_name": "Escrow admin drain watch"
+    },
+    {
+      "rule_type": "FunctionCalled",
+      "rule_triggered": "Function `withdraw` called",
+      "rule_name": null
+    }
+  ],
+  "timestamp": "2024-01-01T00:00:00Z"
+}
+```
+
+- `transaction_hash` identifies the transaction the batch belongs to.
+- `rule_count` is the number of entries in `rules_triggered` (always `>= 2`
+  for a batch; a single firing rule is delivered as a single payload).
+- `rules_triggered[]` holds one member per firing rule, each carrying
+  `rule_type`, `rule_triggered`, and `rule_name` (or `null`).
+
+Batched deliveries use a **batch-specific idempotency key** so they can never
+collide with a single-rule key for the same transaction:
+
+```
+{contract_id}:{transaction_hash}:batch[{rule_count}]
+```
+
+The key is deterministic: retrying the same batch produces the identical key,
+so receivers can deduplicate retries by storing the key. Because the key
+encodes the member count rather than the member rule types, a batch of N rules
+is distinct from any single-rule key (`{contract_id}:{transaction_hash}:{rule_type}`)
+and from batches of a different size.
+
+Headers and signature coverage are the same as for single-payload deliveries:
+`X-TxWatch-Signature` is the HMAC-SHA256 of the raw batched JSON body bytes.
+
 ### Webhook Signature Verification Security Notice
 When verifying the `X-TxWatch-Signature` header, receivers **must** use constant-time comparison (e.g. `hmac.compare_digest` in Python or `crypto.timingSafeEqual` in Node.js) rather than naive string comparison (`==`). Standard equality operators leak timing information through byte-by-byte short-circuiting, exposing endpoints to timing attacks.
 
@@ -328,6 +411,22 @@ function verifySignature(secret, body, signatureHeader) {
 Rules are declared as an array of tables using double brackets. Each rule has a
 `type` plus type-specific fields (e.g. `threshold_xlm`, `function_names`).
 
+Every rule also accepts an optional human-readable `name`:
+
+| Key | Type | Description |
+| --- | --- | --- |
+| `name` | string (optional) | Human-readable label for this rule instance, at most 60 characters. Must be unique within the contract. Echoed back as `rule_name` in alert payloads (single and batched) and SSE events. |
+
+```toml
+[[contracts.rules]]
+type = "LargeTransfer"
+name = "Escrow admin drain watch"
+threshold_xlm = 5000
+```
+
+Validation rejects a `name` longer than 60 characters and rejects duplicate
+`name` values within the same contract with a labelled validation error.
+
 The supported rule types are:
 
 | `type` | Description |
@@ -336,6 +435,29 @@ The supported rule types are:
 | `LargeTransfer` | Fires when a transfer exceeds `threshold_xlm`. |
 | `FunctionCalled` | Fires when any of the functions listed in `function_names` is invoked. |
 | `SourceAccountMatch` | Fires when the transaction source account matches one of the configured accounts. |
+| `MultiSigThreshold` | Fires when the transaction envelope carries more than `min_signers` signature entries. See [MultiSigThreshold signer counting](#multisigthreshold-signer-counting). |
+
+### MultiSigThreshold signer counting
+
+`MultiSigThreshold` counts signature entries attached to the transaction
+envelope. The populations counted depend on the envelope shape:
+
+- **Plain transaction envelope** — the signature entries of the transaction
+  envelope itself are counted.
+- **Fee-bump transaction envelope** — the outer fee-bump envelope wraps an inner
+  transaction. The signatures counted are the signature entries of the **inner
+  transaction**, plus the fee-bump signer's signature entry. The outer
+  fee-bump envelope's own signature list is not counted separately, so a
+  fee-bumped transaction is not double-counted.
+- **Soroban authorization entries** — signatures carried by Soroban
+  authorization entries are not counted; only envelope signature entries are
+  considered.
+
+The rule fires when the counted total is strictly greater than `min_signers`
+(`count == min_signers` does not fire; `count == min_signers + 1` does).
+Envelopes that are too long (above `MAX_ENVELOPE_BYTES`) or truncated/malformed
+are treated as having no countable signatures (`None`) and are logged at debug
+level with the envelope byte length.
 
 ## Common configuration errors
 

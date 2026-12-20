@@ -451,3 +451,87 @@ rules = ["admin-watch"]
         msg
     );
 }
+
+#[test]
+fn rule_with_human_readable_name_parses_and_validates() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+label = "treasury"
+threshold_xlm = 100
+rules = [
+  { name = "admin-watch", rule_type = "admin_call", enabled = true },
+  { name = "Escrow admin drain watch", rule_type = "large_transfer", threshold_xlm = 500.0, enabled = true },
+]
+"#;
+    let cfg = AppConfig::from_str(toml).expect("named rules should parse and validate");
+    assert_eq!(cfg.contracts.len(), 1);
+    assert_eq!(cfg.contracts[0].rules.len(), 2);
+    assert_eq!(cfg.contracts[0].rules[0].name, "admin-watch");
+    assert_eq!(
+        cfg.contracts[0].rules[1].name,
+        "Escrow admin drain watch"
+    );
+}
+
+#[test]
+fn rule_name_longer_than_60_chars_is_rejected_with_labelled_error() {
+    let long_name = "x".repeat(61);
+    let toml = format!(
+        r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+label = "treasury"
+threshold_xlm = 100
+rules = [
+  {{ name = "{}", rule_type = "admin_call", enabled = true }},
+]
+"#,
+        long_name
+    );
+    let err = AppConfig::from_str(&toml)
+        .expect_err("rule name longer than 60 chars should fail validation");
+    let msg = err.to_string();
+
+    assert_normalized_validation_error(&msg, "treasury", "rules");
+    assert!(
+        msg.contains("60") || msg.to_lowercase().contains("name"),
+        "failure should mention the name length constraint, got: {}",
+        msg
+    );
+}
+
+#[test]
+fn duplicate_rule_names_within_contract_are_rejected_with_labelled_error() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+label = "treasury"
+threshold_xlm = 100
+rules = [
+  { name = "admin-watch", rule_type = "admin_call", enabled = true },
+  { name = "admin-watch", rule_type = "large_transfer", threshold_xlm = 500.0, enabled = true },
+]
+"#;
+    let err = AppConfig::from_str(toml)
+        .expect_err("duplicate rule names within one contract should fail validation");
+    let msg = err.to_string();
+
+    assert_normalized_validation_error(&msg, "treasury", "rules");
+    assert!(
+        msg.contains("admin-watch"),
+        "failure should name the duplicated rule, got: {}",
+        msg
+    );
+    assert!(
+        msg.to_lowercase().contains("duplicate"),
+        "failure should be labelled as a duplicate, got: {}",
+        msg
+    );
+}
