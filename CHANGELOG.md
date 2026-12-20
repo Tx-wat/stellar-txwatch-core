@@ -25,6 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Extracted poll-cycle task dispatch and cursor/state merging behind testable helpers (#698)
 - Webhook delivery now applies the SSRF guard and mTLS/pinned-cert settings to all outbound requests
 - Cursor state is persisted so polling resumes from the last processed ledger on restart
 

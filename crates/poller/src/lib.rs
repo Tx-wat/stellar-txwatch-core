@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     sync::atomic::Ordering,
     sync::Arc,
     time::{Duration, Instant},
@@ -492,70 +493,176 @@ async fn poll_cycle(
         let counters  = Arc::clone(counters);
         let semaphore = Arc::clone(&semaphore);
         let cursor    = cursors.get(&contract.contract_id).cloned();
-        let mut local_cooldowns = alert_cooldowns
+        let local_cooldowns = alert_cooldowns
             .get(&contract.contract_id)
             .cloned()
             .unwrap_or_default();
-        set.spawn(async move {
-            let _permit = semaphore.acquire_owned().await.ok();
-            let mut local: HashMap<String, String> = HashMap::new();
-            if let Some(c) = cursor {
-                local.insert(contract.contract_id.clone(), c);
-            }
-            let result = poll_contract_with_cooldowns(
-                &client,
-                &client,
-                &contract,
-                &mut local,
-                &mut local_cooldowns,
-                dry_run,
-            )
-            .await;
-            match &result {
-                Ok((txs, alerts, suppressed)) => {
-                    counters.interval_suppressed.fetch_add(*suppressed, Ordering::Relaxed);
-                    counters.transactions.fetch_add(*txs, Ordering::Relaxed);
-                    counters.alerts.fetch_add(*alerts, Ordering::Relaxed);
-                    counters.interval_transactions.fetch_add(*txs, Ordering::Relaxed);
-                    counters.interval_alerts.fetch_add(*alerts, Ordering::Relaxed);
-                    counters.record_contract(&contract.label, *txs, *alerts);
-                    // Issue #25: increment Prometheus counters when metrics feature is enabled.
-                    #[cfg(feature = "metrics")]
-                    {
-                        metrics::inc_transactions(*txs);
-                        metrics::inc_alerts(*alerts);
-                    }
-                }
-                Err(e) => error!(error = %e, "contract polling task failed"),
-            }
-            (
-                contract.contract_id.clone(),
-                contract.label.clone(),
-                result.is_ok(),
-                local,
-                local_cooldowns,
-            )
-        });
+        set.spawn(dispatch_contract_poll(
+            client,
+            contract,
+            cursor,
+            local_cooldowns,
+            counters,
+            dry_run,
+            semaphore,
+            |client, contract, mut local, mut cooldowns, dry_run| async move {
+                let result = poll_contract_with_cooldowns(
+                    &client,
+                    &client,
+                    &contract,
+                    &mut local,
+                    &mut cooldowns,
+                    dry_run,
+                )
+                .await;
+                (result, local, cooldowns)
+            },
+        ));
     }
 
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok((contract_id, label, ok, local, local_cooldowns)) => {
-                cursors.extend(local);
-                alert_cooldowns.insert(contract_id.clone(), local_cooldowns);
-                let breaker = breakers.entry(contract_id).or_default();
-                if ok {
-                    if breaker.record_success() {
+            Ok(outcome) => {
+                let (label, transition) =
+                    merge_contract_outcome(outcome, cursors, alert_cooldowns, breakers);
+                match transition {
+                    CircuitBreakerTransition::Recovered => {
                         warn!(contract = %label, "circuit breaker recovered — resuming polling");
                     }
-                } else if breaker.record_failure() {
-                    warn!(contract = %label, "circuit breaker opened after consecutive Horizon failures — backing off");
-                    #[cfg(feature = "metrics")]
-                    metrics::inc_circuit_breaker_open();
+                    CircuitBreakerTransition::Opened => {
+                        warn!(contract = %label, "circuit breaker opened after consecutive Horizon failures — backing off");
+                    }
+                    CircuitBreakerTransition::Unchanged => {}
                 }
             }
             Err(e) => error!(error = ?e, "contract polling task panicked"),
         }
+    }
+}
+
+type ContractCursorMap = HashMap<String, String>;
+type ContractDispatchState = (Result<(u64, u64, u64)>, ContractCursorMap, AlertCooldowns);
+
+struct ContractPollOutcome {
+    contract_id: String,
+    label: String,
+    succeeded: bool,
+    cursor_updates: ContractCursorMap,
+    cooldowns: AlertCooldowns,
+}
+
+async fn dispatch_contract_poll<F, Fut>(
+    client: Client,
+    contract: WatchedContract,
+    cursor: Option<String>,
+    cooldowns: AlertCooldowns,
+    counters: Arc<Counters>,
+    dry_run: bool,
+    semaphore: Arc<tokio::sync::Semaphore>,
+    dispatch: F,
+) -> ContractPollOutcome
+where
+    F: FnOnce(Client, WatchedContract, ContractCursorMap, AlertCooldowns, bool) -> Fut,
+    Fut: Future<Output = ContractDispatchState>,
+{
+    let _permit = semaphore.acquire_owned().await.ok();
+    let mut local = HashMap::new();
+    if let Some(cursor) = cursor {
+        local.insert(contract.contract_id.clone(), cursor);
+    }
+
+    let contract_id = contract.contract_id.clone();
+    let label = contract.label.clone();
+    let (result, cursor_updates, cooldowns) =
+        dispatch(client, contract, local, cooldowns, dry_run).await;
+
+    match &result {
+        Ok((transactions, alerts, suppressed)) => {
+            counters
+                .interval_suppressed
+                .fetch_add(*suppressed, Ordering::Relaxed);
+            counters
+                .transactions
+                .fetch_add(*transactions, Ordering::Relaxed);
+            counters.alerts.fetch_add(*alerts, Ordering::Relaxed);
+            counters
+                .interval_transactions
+                .fetch_add(*transactions, Ordering::Relaxed);
+            counters
+                .interval_alerts
+                .fetch_add(*alerts, Ordering::Relaxed);
+            counters.record_contract(&label, *transactions, *alerts);
+            #[cfg(feature = "metrics")]
+            {
+                metrics::inc_transactions(*transactions);
+                metrics::inc_alerts(*alerts);
+            }
+        }
+        Err(error) => error!(contract = %label, error = %error, "contract polling task failed"),
+    }
+
+    ContractPollOutcome {
+        contract_id,
+        label,
+        succeeded: result.is_ok(),
+        cursor_updates,
+        cooldowns,
+    }
+}
+
+enum CircuitBreakerTransition {
+    Recovered,
+    Opened,
+    Unchanged,
+}
+
+fn merge_contract_outcome(
+    outcome: ContractPollOutcome,
+    cursors: &mut ContractCursorMap,
+    alert_cooldowns: &mut HashMap<String, AlertCooldowns>,
+    breakers: &mut HashMap<String, CircuitBreaker>,
+) -> (String, CircuitBreakerTransition) {
+    cursors.extend(outcome.cursor_updates);
+    alert_cooldowns.insert(outcome.contract_id.clone(), outcome.cooldowns);
+
+    let breaker = breakers.entry(outcome.contract_id).or_default();
+    let transition = if outcome.succeeded {
+        if breaker.record_success() {
+            CircuitBreakerTransition::Recovered
+        } else {
+            CircuitBreakerTransition::Unchanged
+        }
+    } else if breaker.record_failure() {
+        #[cfg(feature = "metrics")]
+        metrics::inc_circuit_breaker_open();
+        CircuitBreakerTransition::Opened
+    } else {
+        CircuitBreakerTransition::Unchanged
+    };
+
+    (outcome.label, transition)
+}
+
+#[cfg(test)]
+mod poll_cycle_outcome_tests {
+    use super::*;
+
+    #[test]
+    fn task_cursor_update_overrides_stale_cycle_entry() {
+        let mut cursors = HashMap::from([("contract-1".into(), "stale".into())]);
+        let mut cooldowns = HashMap::new();
+        let mut breakers = HashMap::new();
+        let outcome = ContractPollOutcome {
+            contract_id: "contract-1".into(),
+            label: "Contract 1".into(),
+            succeeded: true,
+            cursor_updates: HashMap::from([("contract-1".into(), "fresh".into())]),
+            cooldowns: AlertCooldowns::default(),
+        };
+
+        merge_contract_outcome(outcome, &mut cursors, &mut cooldowns, &mut breakers);
+
+        assert_eq!(cursors.get("contract-1").map(String::as_str), Some("fresh"));
     }
 }
 
