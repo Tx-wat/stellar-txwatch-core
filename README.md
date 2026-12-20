@@ -356,14 +356,29 @@ in fixtures and docs, except documented placeholders.
 
 With `--stream-addr`, `GET /stream` emits one Server-Sent Event per alert. Each event has
 the type `alert` and a single `data:` line holding a JSON object. `data` contains the
-alert payload (the same JSON as the webhook body) as a string, and `idempotency_key`
-(`{contract_id}:{transaction_hash}:{rule_type}`) lets clients deduplicate.
+alert payload (the same JSON as the webhook body) as a string, `idempotency_key`
+(`{contract_id}:{transaction_hash}:{rule_type}`) lets clients deduplicate, and `cycle_id`
+identifies the poll cycle that produced the alert (the same value sent in the
+`X-TxWatch-Cycle-Id` webhook header).
 
 ```
 event: alert
-data: {"idempotency_key":"CAAA...:abc123:LargeTransfer","data":"{\"label\":\"My Escrow Contract\", ...}"}
+data: {"idempotency_key":"CAAA...:abc123:LargeTransfer","cycle_id":"c7f3a1b2","data":"{\"label\":\"My Escrow Contract\", ...}"}
 
 ```
+
+### Cycle correlation id
+
+Every poll cycle is assigned a short, opaque `cycle_id`. It is recorded on the poller,
+rule-evaluation, and notifier tracing spans, included in the cycle summary/poll logs, sent
+to webhook receivers as the `X-TxWatch-Cycle-Id` header, and included as `cycle_id` in each
+SSE alert event envelope.
+
+**Stability guarantee:** the id is **per cycle, not per delivery**. All alerts produced by
+the same poll cycle share one `cycle_id`, including retried deliveries and batched webhook
+payloads. It is not a deduplication key — use `X-TxWatch-Idempotency-Key` for that — and
+its format (length, character set) is not part of the API contract; treat it as an opaque
+string. Use it to join receiver-side logs with TxWatch logs and traces for the same cycle.
 
 ---
 
@@ -408,6 +423,14 @@ contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 network     = "testnet"
 webhook_url = "https://hooks.example.com/my-webhook"
 
+# Optional: gzip the webhook request body (default: false).
+# The signature is computed over the compressed bytes; see "Verifying webhook signatures".
+webhook_compress = true
+
+# Optional: only deliver alerts for the listed rule types (default: all rules).
+# Suppressed alerts are counted in txwatch_alerts_suppressed_total{reason="filter"}.
+webhook_rule_filter = ["LargeTransfer", "TransactionFailed"]
+
   [[contracts.rules]]
   type          = "LargeTransfer"
   threshold_xlm = 10000
@@ -418,6 +441,16 @@ webhook_url = "https://hooks.example.com/my-webhook"
 
   [[contracts.rules]]
   type = "TransactionFailed"
+
+  [[contracts.rules]]
+  type = "LedgerSequenceRange"
+  from = 51000000
+  to   = 51001000
+
+  [[contracts.rules]]
+  type          = "FunctionCallCount"
+  function_name = "mint"
+  min_count     = 3
 ```
 
 ---
@@ -425,6 +458,10 @@ webhook_url = "https://hooks.example.com/my-webhook"
 ## Alert rules
 
 <!-- BEGIN GENERATED: alert-rules-table (run `make docs` to regenerate; do not edit by hand) -->
+| Rule type | Parameters | Description |
+|---|---|---|
+| `LedgerSequenceRange` | `from`, `to` | Fires when the transaction's `ledger_sequence` is within `[from, to]` (inclusive; `from <= to`). Does not fire when Horizon omits `ledger_sequence`. |
+| `FunctionCallCount` | `function_name`, `min_count` | Fires when `function_name` is invoked at least `min_count` times (must be ≥ 1) within a single transaction. |
 <!-- END GENERATED: alert-rules-table -->
 
 See [docs/alert-rules.md](docs/alert-rules.md) for full details.
@@ -469,6 +506,7 @@ See [docs/alert-rules.md](docs/alert-rules.md) for full details.
 - `Content-Length: <length of JSON body in bytes>`
 - `X-TxWatch-Version: <package version>`
 - `X-TxWatch-Idempotency-Key: {contract_id}:{transaction_hash}:{rule_type}` (unique key per contract, transaction, and rule)
+- `X-TxWatch-Cycle-Id: <cycle_id>` (short id of the poll cycle that produced this alert; shared by every delivery from that cycle — see [Cycle correlation id](#cycle-correlation-id))
 - `X-TxWatch-Signature: sha256=<hmac>` (optional, only when `webhook_secret` is configured — HMAC-SHA256 of the request body)
 - `Content-Encoding: gzip` (optional, only when `webhook_compress = true` — the body is gzip-compressed before signing)
 
@@ -656,9 +694,13 @@ txwatch (cli binary)
 ## Tracing and observability
 
 TxWatch uses `tracing` spans to correlate work across each poll cycle and webhook delivery.
-- `txwatch-poller::poll_contract` is instrumented with `contract`, `contract_id`, and `network` fields.
-- `txwatch-poller::fetch_soroban_details` is instrumented with the transaction hash.
-- `txwatch-notifier::send_webhook` creates a span with `contract` and `rule` fields before sending the webhook request.
+- `txwatch-poller::poll_contract` is instrumented with `contract`, `contract_id`, `network`, and `cycle_id` fields.
+- `txwatch-poller::fetch_soroban_details` is instrumented with the transaction hash and `cycle_id`.
+- `txwatch-notifier::send_webhook` creates a span with `contract`, `rule`, and `cycle_id` fields before sending the webhook request.
+
+The `cycle_id` ties a single fired alert from Horizon fetch through rule evaluation to
+webhook delivery and SSE emission; it is also echoed to receivers in the
+`X-TxWatch-Cycle-Id` header (see [Cycle correlation id](#cycle-correlation-id)).
 
 Set `RUST_LOG=info` or a more specific filter to view structured tracing output in the CLI.
 

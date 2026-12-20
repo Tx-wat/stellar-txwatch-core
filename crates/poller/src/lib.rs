@@ -3,7 +3,7 @@
 
 use std::{
     collections::HashMap,
-    sync::atomic::Ordering,
+    sync::atomic::{AtomicU64, Ordering},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -19,6 +19,33 @@ use tracing::{debug, error, info, warn};
 use txwatch_config::{AppConfig, WatchedContract};
 use txwatch_notifier::{build_tls_client, send_webhook_with_headers};
 use txwatch_rules::{evaluate, EnrichedTransaction, HorizonTransaction};
+
+// ── Poll-cycle correlation id (#660) ──────────────────────────────────────────
+
+/// Header name carrying the poll-cycle correlation id on webhook deliveries.
+pub const CYCLE_ID_HEADER: &str = "X-TxWatch-Cycle-Id";
+
+/// JSON field name carrying the poll-cycle correlation id on SSE event envelopes.
+pub const CYCLE_ID_FIELD: &str = "cycle_id";
+
+/// Monotonic counter used to make cycle ids unique within a process.
+static CYCLE_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// Generate a short, unique correlation id for one poll cycle.
+///
+/// The id is stable for the whole cycle (every contract polled in that cycle,
+/// every alert evaluated and every webhook/SSE delivery fired from it share the
+/// same value) and is *not* stable per delivery: retries and duplicate
+/// deliveries of the same alert reuse the id of the cycle that produced it.
+pub fn new_cycle_id() -> String {
+    let seq = CYCLE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    // 48 bits of time + 16 bits of sequence, rendered as 16 hex chars.
+    format!("{:012x}{:04x}", nanos & 0xffff_ffff_ffff, seq & 0xffff)
+}
 
 // ── Circuit breaker ───────────────────────────────────────────────────────────
 
@@ -560,6 +587,7 @@ async fn run_internal(
         if *shutdown_rx.borrow() {
             break;
         }
+        let cycle_id = new_cycle_id();
         poll_cycle(
             &client,
             &cfg.contracts,
@@ -570,6 +598,7 @@ async fn run_internal(
             page_size,
             &mut breakers,
             &mut alert_cooldowns,
+            &cycle_id,
         )
         .await;
         tokio::select! {
@@ -604,6 +633,7 @@ async fn poll_cycle(
     page_size:      usize,
     breakers:       &mut HashMap<String, CircuitBreaker>,
     alert_cooldowns: &mut HashMap<String, AlertCooldowns>,
+    cycle_id:       &str,
 ) {
     let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1)));
     let mut set = tokio::task::JoinSet::new();
@@ -615,7 +645,7 @@ async fn poll_cycle(
         let contract_id = contract.contract_id.clone();
         let breaker = breakers.entry(contract_id.clone()).or_default();
         if breaker.should_skip() {
-            debug!(contract = %contract.label, "circuit breaker open — skipping poll this cycle");
+            debug!(contract = %contract.label, cycle_id = %cycle_id, "circuit breaker open — skipping poll this cycle");
             continue;
         }
 
@@ -624,6 +654,7 @@ async fn poll_cycle(
         let counters  = Arc::clone(counters);
         let semaphore = Arc::clone(&semaphore);
         let cursor    = cursors.get(&contract.contract_id).cloned();
+        let cycle_id  = cycle_id.to_string();
         let mut local_cooldowns = alert_cooldowns
             .get(&contract.contract_id)
             .cloned()
@@ -642,6 +673,7 @@ async fn poll_cycle(
                 &mut local_cooldowns,
                 dry_run,
                 page_size,
+                &cycle_id,
             )
             .await;
             match &result {
@@ -669,7 +701,7 @@ async fn poll_cycle(
                         }
                     }
                 }
-                Err(e) => error!(error = %e, "contract polling task failed"),
+                Err(e) => error!(contract = %contract.label, cycle_id = %cycle_id, error = %e, "contract polling task failed"),
             }
             (
                 contract.contract_id.clone(),
@@ -689,15 +721,15 @@ async fn poll_cycle(
                 let breaker = breakers.entry(contract_id).or_default();
                 if ok {
                     if breaker.record_success() {
-                        warn!(contract = %label, "circuit breaker recovered — resuming polling");
+                        warn!(contract = %label, cycle_id = %cycle_id, "circuit breaker recovered — resuming polling");
                     }
                 } else if breaker.record_failure() {
-                    warn!(contract = %label, "circuit breaker opened after consecutive Horizon failures — backing off");
+                    warn!(contract = %label, cycle_id = %cycle_id, "circuit breaker opened after consecutive Horizon failures — backing off");
                     #[cfg(feature = "metrics")]
                     metrics::inc_circuit_breaker_open();
                 }
             }
-            Err(e) => error!(error = ?e, "contract polling task panicked"),
+            Err(e) => error!(cycle_id = %cycle_id, error = ?e, "contract polling task panicked"),
         }
     }
 }
@@ -846,12 +878,24 @@ pub async fn run_once(cfg: AppConfig, dry_run: bool) -> Result<usize> {
     let page_size = resolve_horizon_page_size(&cfg)?;
     let mut cursors = initial_cursors(&cfg);
     let mut failed = 0;
+    let cycle_id = new_cycle_id();
 
     for contract in cfg.contracts.iter().filter(|c| c.enabled) {
-        match poll_contract(&client, &client, contract, &mut cursors, dry_run, page_size).await {
+        match poll_contract_with_cycle_id(
+            &client,
+            &client,
+            contract,
+            &mut cursors,
+            dry_run,
+            page_size,
+            &cycle_id,
+        )
+        .await
+        {
             Ok((_txs, _alerts, _suppressed, rule_stats)) => {
                 info!(
                     contract         = %contract.label,
+                    cycle_id         = %cycle_id,
                     rule_evaluated   = rule_stats.total_evaluated(),
                     rule_matched     = rule_stats.total_matched(),
                     rule_misses      = rule_stats.total_misses(),
@@ -861,7 +905,7 @@ pub async fn run_once(cfg: AppConfig, dry_run: bool) -> Result<usize> {
                 );
             }
             Err(e) => {
-                error!(contract = %contract.label, error = %e, "contract polling task failed");
+                error!(contract = %contract.label, cycle_id = %cycle_id, error = %e, "contract polling task failed");
                 failed += 1;
             }
         }
@@ -962,6 +1006,29 @@ async fn poll_contract(
     dry_run: bool,
     page_size: usize,
 ) -> Result<(u64, u64, u64, RuleStats)> {
+    let cycle_id = new_cycle_id();
+    poll_contract_with_cycle_id(
+        client,
+        webhook_client,
+        contract,
+        cursors,
+        dry_run,
+        page_size,
+        &cycle_id,
+    )
+    .await
+}
+
+/// Poll a contract once using an explicit poll-cycle correlation id (#660).
+async fn poll_contract_with_cycle_id(
+    client: &Client,
+    webhook_client: &Client,
+    contract: &WatchedContract,
+    cursors: &mut HashMap<String, String>,
+    dry_run: bool,
+    page_size: usize,
+    cycle_id: &str,
+) -> Result<(u64, u64, u64, RuleStats)> {
     poll_contract_with_cooldowns(
         client,
         webhook_client,
@@ -970,6 +1037,7 @@ async fn poll_contract(
         &mut AlertCooldowns::default(),
         dry_run,
         page_size,
+        cycle_id,
     )
     .await
 }
@@ -981,6 +1049,7 @@ async fn poll_contract(
     contract    = %contract.label,
     contract_id = %contract.contract_id,
     network     = %contract.network.as_str(),
+    cycle_id    = %cycle_id,
     tx_count    = tracing::field::Empty,
     alert_count = tracing::field::Empty,
     duration_ms = tracing::field::Empty,
@@ -999,6 +1068,7 @@ async fn poll_contract_with_cooldowns(
     cooldowns:      &mut AlertCooldowns,
     dry_run:        bool,
     page_size:      usize,
+    cycle_id:       &str,
 ) -> Result<(u64, u64, u64, RuleStats)> {
     let protected_client;
     let webhook_client = if contract.webhook_headers.is_empty() {
@@ -1055,7 +1125,7 @@ async fn poll_contract_with_cooldowns(
                 .and_then(|v| v.to_str().ok())
                 .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(5);
-            warn!(contract = %contract.label, retry_after, "Horizon returned 429 — backing off");
+            warn!(contract = %contract.label, cycle_id = %cycle_id, retry_after, "Horizon returned 429 — backing off");
             tokio::time::sleep(Duration::from_secs(retry_after)).await;
             return Ok((tx_count, alert_count, suppressed));
         }
@@ -1063,7 +1133,7 @@ async fn poll_contract_with_cooldowns(
         // Issue #378: Horizon returns 410 Gone once a paging cursor has expired.
         // Reset to "now" so the next poll resumes from the current ledger.
         if response.status() == reqwest::StatusCode::GONE {
-            warn!(contract = %contract.label, cursor = %page_cursor, "Horizon returned 410 — cursor expired, resetting to \"now\"");
+            warn!(contract = %contract.label, cycle_id = %cycle_id, cursor = %page_cursor, "Horizon returned 410 — cursor expired, resetting to \"now\"");
             cursors.insert(contract.contract_id.clone(), "now".to_string());
             return Ok((tx_count, alert_count, suppressed));
         }
@@ -1098,14 +1168,14 @@ async fn poll_contract_with_cooldowns(
             // Issue #23: if Horizon returned inline operations, use them directly.
             // Otherwise fall back to a separate /operations fetch.
             let (function_names, amount_stroops) = if !record.operations.is_empty() {
-                debug!(contract = %contract.label, tx = %tx_hash, "using inline operations (join=operations)");
+                debug!(contract = %contract.label, cycle_id = %cycle_id, tx = %tx_hash, "using inline operations (join=operations)");
                 extract_soroban_details(record.operations)
             } else {
                 match fetch_soroban_details(client, poll_base, &tx_hash).await {
                     Ok(details) => details,
                     Err(e) => {
                         warn!(
-                            contract = %contract.label, tx = %tx_hash, error = %e,
+                            contract = %contract.label, cycle_id = %cycle_id, tx = %tx_hash, error = %e,
                             "could not fetch operation details — evaluating rules without them"
                         );
                         (Vec::new(), None)
@@ -1142,7 +1212,7 @@ async fn poll_contract_with_cooldowns(
             );
 
             if payloads.is_empty() {
-                debug!(contract = %contract.label, tx = %tx_hash, rules = ?contract.rules,
+                debug!(contract = %contract.label, cycle_id = %cycle_id, tx = %tx_hash, rules = ?contract.rules,
                     "transaction evaluated but no rules matched");
             }
 
@@ -1158,6 +1228,7 @@ async fn poll_contract_with_cooldowns(
                     suppressed += 1;
                     debug!(
                         contract = %contract.label,
+                        cycle_id = %cycle_id,
                         rule_type = %payload.rule_type,
                         cooldown_secs = ?contract.alert_cooldown_secs,
                         "alert suppressed by per-rule cooldown"
@@ -1165,11 +1236,11 @@ async fn poll_contract_with_cooldowns(
                     continue;
                 }
                 alert_count += 1;
-                info!(contract = %contract.label, rule = %payload.rule_triggered,
+                info!(contract = %contract.label, cycle_id = %cycle_id, rule = %payload.rule_triggered,
                     tx = %payload.transaction_hash, "rule matched");
 
                 if dry_run {
-                    info!(contract = %contract.label, rule = %payload.rule_triggered,
+                    info!(contract = %contract.label, cycle_id = %cycle_id, rule = %payload.rule_triggered,
                         tx = %payload.transaction_hash, "[dry-run] rule matched; not sending webhook");
                 } else {
                     if contract.alert_cooldown_secs.is_some() {
@@ -1177,18 +1248,22 @@ async fn poll_contract_with_cooldowns(
                         // so repeated matches do not amplify webhook outages.
                         cooldowns.record(&payload.rule_type, cooldown_now);
                     }
-                    info!(contract = %contract.label, rule = %payload.rule_triggered,
+                    info!(contract = %contract.label, cycle_id = %cycle_id, rule = %payload.rule_triggered,
                         tx = %payload.transaction_hash, "rule fired — sending webhook");
                     // #260: create a per-delivery oneshot. The sender is kept alive so the
                     // backoff is never interrupted. To abort in-flight retries on shutdown,
                     // drop the sender externally.
                     let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
                     std::mem::forget(_shutdown_tx);
+                    // #660: echo the poll-cycle correlation id on the delivery so
+                    // receivers can join it with poller logs.
+                    let mut headers = contract.webhook_headers.clone();
+                    headers.insert(CYCLE_ID_HEADER.to_string(), cycle_id.to_string());
                     if let Err(e) = send_webhook_with_headers(
-                        webhook_client, &contract.webhook_url, &payload, contract.webhook_secret.as_deref(), &contract.webhook_headers, contract.webhook_compress,
+                        webhook_client, &contract.webhook_url, &payload, contract.webhook_secret.as_deref(), &headers, contract.webhook_compress,
                         shutdown_rx,
                     ).await {
-                        error!(contract = %contract.label, rule = %payload.rule_triggered,
+                        error!(contract = %contract.label, cycle_id = %cycle_id, rule = %payload.rule_triggered,
                             tx = %payload.transaction_hash, error = %e, "webhook delivery failed");
                         #[cfg(feature = "metrics")]
                         metrics::inc_webhook_failures();
@@ -1211,14 +1286,15 @@ async fn poll_contract_with_cooldowns(
 
     if total_fetched > 0 {
         reset_idle_counter(&contract.contract_id);
-        info!(contract = %contract.label, count = total_fetched, "fetched new transactions");
+        info!(contract = %contract.label, cycle_id = %cycle_id, count = total_fetched, "fetched new transactions");
     } else if should_log_idle(&contract.contract_id) {
-        debug!(contract = %contract.label, cursor = %cursor, "no new transactions");
+        debug!(contract = %contract.label, cycle_id = %cycle_id, cursor = %cursor, "no new transactions");
     }
 
     if suppressed > 0 {
         warn!(
             contract = %contract.label,
+            cycle_id = %cycle_id,
             cap = ?contract.max_alerts_per_cycle,
             cooldown_secs = ?contract.alert_cooldown_secs,
             suppressed,
@@ -1228,7 +1304,7 @@ async fn poll_contract_with_cooldowns(
     }
 
     if tx_count > 0 {
-        info!(contract = %contract.label, transactions = tx_count, alerts = alert_count,
+        info!(contract = %contract.label, cycle_id = %cycle_id, transactions = tx_count, alerts = alert_count,
             "poll cycle complete");
     }
 
@@ -1322,7 +1398,7 @@ fn extract_soroban_details(ops: Vec<HorizonOperation>) -> (Vec<String>, Option<u
 
 /// Fetch operations for a single transaction from Horizon.
 /// Used as a fallback when `join=operations` is not supported or returned no ops.
-#[tracing::instrument(skip(horizon), fields(tx = %tx_hash))]
+#[tracing::instrument(skip(horizon), fields(tx = %tx_hash, cycle_id = tracing::field::Empty))]
 async fn fetch_soroban_details<H: HorizonClient>(
     horizon: &H,
     base:    &str,
@@ -1517,7 +1593,7 @@ mod tests {
         let mut cursors: HashMap<String, String> = HashMap::new();
         cursors.insert(contract.contract_id.clone(), "now".to_string());
 
-        let (txs, alerts, _suppressed) = poll_contract(&client, &client, &contract, &mut cursors, false, DEFAULT_HORIZON_PAGE_SIZE).await.unwrap();
+        let (txs, alerts, _suppressed, _stats) = poll_contract(&client, &client, &contract, &mut cursors, false, DEFAULT_HORIZON_PAGE_SIZE).await.unwrap();
         assert_eq!(txs, 1);
         assert_eq!(alerts, 1, "FunctionCalled(withdraw) should fire from inline operations");
 
@@ -1592,7 +1668,7 @@ mod tests {
         let mut cursors: HashMap<String, String> = HashMap::new();
         cursors.insert(contract.contract_id.clone(), "now".to_string());
 
-        let (txs, alerts, suppressed) =
+        let (txs, alerts, suppressed, _stats) =
             poll_contract(&client, &client, &contract, &mut cursors, false, DEFAULT_HORIZON_PAGE_SIZE).await.unwrap();
         assert_eq!(txs, 3);
         assert_eq!(alerts, 2, "only the first two alerts should be sent");
@@ -1652,7 +1728,7 @@ mod tests {
 
         let mut cursors = HashMap::from([(contract.contract_id.clone(), "now".to_string())]);
         let mut cooldowns = AlertCooldowns::default();
-        let (txs, alerts, suppressed) = poll_contract_with_cooldowns(
+        let (txs, alerts, suppressed, _stats) = poll_contract_with_cooldowns(
             &client,
             &client,
             &contract,
@@ -1660,6 +1736,7 @@ mod tests {
             &mut cooldowns,
             false,
             DEFAULT_HORIZON_PAGE_SIZE,
+            "test-cycle",
         )
         .await
         .unwrap();
@@ -1817,7 +1894,8 @@ mod tests {
         // 429 is handled with a back-off and returns Ok((0,0,0)), not an error
         let result = poll_contract(&client, &client, &contract, &mut cursors, false, DEFAULT_HORIZON_PAGE_SIZE).await;
         assert!(result.is_ok(), "429 should return Ok after back-off");
-        assert_eq!(result.unwrap(), (0, 0, 0));
+        let (txs, alerts, suppressed, _stats) = result.unwrap();
+        assert_eq!((txs, alerts, suppressed), (0, 0, 0));
     }
 
     /// Issue #378: a 410 Gone (expired cursor) resets the cursor to "now".
@@ -1860,7 +1938,8 @@ mod tests {
         };
 
         let result = poll_contract(&client, &client, &contract, &mut cursors, false, DEFAULT_HORIZON_PAGE_SIZE).await;
-        assert_eq!(result.unwrap(), (0, 0, 0));
+        let (txs, alerts, suppressed, _stats) = result.unwrap();
+        assert_eq!((txs, alerts, suppressed), (0, 0, 0));
         assert_eq!(cursors.get(contract_id).map(String::as_str), Some("now"));
     }
 
@@ -1911,7 +1990,8 @@ mod tests {
         let result = poll_contract(&client, &client, &contract, &mut cursors, false, DEFAULT_HORIZON_PAGE_SIZE).await;
         let elapsed = started.elapsed();
 
-        assert_eq!(result.unwrap(), (0, 0, 0));
+        let (txs, alerts, suppressed, _stats) = result.unwrap();
+        assert_eq!((txs, alerts, suppressed), (0, 0, 0));
         assert_eq!(elapsed, Duration::from_secs(expected_secs));
     }
 
@@ -2135,7 +2215,7 @@ mod tests {
             alert_cooldown_secs: None,
         };
 
-        let (tx_count, _alerts, _suppressed) = poll_contract(&client, &client, &contract, &mut cursors, true, DEFAULT_HORIZON_PAGE_SIZE)
+        let (tx_count, _alerts, _suppressed, _stats) = poll_contract(&client, &client, &contract, &mut cursors, true, DEFAULT_HORIZON_PAGE_SIZE)
             .await
             .expect("poll_contract should succeed");
 
@@ -2363,7 +2443,7 @@ mod tests {
         #[cfg(feature = "metrics")]
         let errors_before = counter_value("txwatch_enrichment_errors_total");
 
-        let (txs, alerts, _suppressed) = poll_contract(&client, &client, &contract, &mut cursors, false, DEFAULT_HORIZON_PAGE_SIZE).await.unwrap();
+        let (txs, alerts, _suppressed, _stats) = poll_contract(&client, &client, &contract, &mut cursors, false, DEFAULT_HORIZON_PAGE_SIZE).await.unwrap();
 
         assert_eq!(txs, 1, "only the parseable transaction is counted as processed");
         assert_eq!(alerts, 1);

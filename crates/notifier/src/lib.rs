@@ -115,12 +115,43 @@ pub async fn dispatch_alerts(
     batch_alerts_per_tx: bool,
     shutdown:            oneshot::Receiver<()>,
 ) -> Vec<Result<DeliveryResult>> {
+    dispatch_alerts_with_cycle_id(
+        client,
+        url,
+        payloads,
+        secret,
+        batch_alerts_per_tx,
+        None,
+        shutdown,
+    )
+    .await
+}
+
+/// Like [`dispatch_alerts`], but attaches an optional poll-cycle correlation id
+/// (Issue #660) to every POST sent by this dispatch.
+pub async fn dispatch_alerts_with_cycle_id(
+    client:              &Client,
+    url:                 &str,
+    payloads:            &[AlertPayload],
+    secret:              Option<&str>,
+    batch_alerts_per_tx: bool,
+    cycle_id:            Option<&str>,
+    shutdown:            oneshot::Receiver<()>,
+) -> Vec<Result<DeliveryResult>> {
     if batch_alerts_per_tx {
         let batches = group_by_transaction(payloads);
         let mut results = Vec::with_capacity(batches.len());
         for batch in &batches {
             results.push(
-                send_batched_webhook(client, url, batch, secret, shutdown_reset(&shutdown)).await,
+                send_batched_webhook_with_cycle_id(
+                    client,
+                    url,
+                    batch,
+                    secret,
+                    cycle_id,
+                    shutdown_reset(&shutdown),
+                )
+                .await,
             );
         }
         results
@@ -128,7 +159,15 @@ pub async fn dispatch_alerts(
         let mut results = Vec::with_capacity(payloads.len());
         for payload in payloads {
             results.push(
-                send_webhook(client, url, payload, secret, shutdown_reset(&shutdown)).await,
+                send_webhook_with_cycle_id(
+                    client,
+                    url,
+                    payload,
+                    secret,
+                    cycle_id,
+                    shutdown_reset(&shutdown),
+                )
+                .await,
             );
         }
         results
@@ -249,6 +288,33 @@ pub struct DeliveryResult {
 /// Response header a webhook receiver may set to echo back its own
 /// incident/correlation id (Issue #744).
 pub const RECEIVER_ID_HEADER: &str = "X-TxWatch-Receiver-Id";
+
+/// Request header carrying the poll-cycle correlation id (Issue #660).
+///
+/// The value identifies the poll cycle that produced the alert, so a receiver
+/// can correlate deliveries that were fired by the same cycle. It is stable
+/// per cycle, not per delivery: retries and batched POSTs from the same cycle
+/// carry the same value.
+pub const CYCLE_ID_HEADER: &str = "X-TxWatch-Cycle-Id";
+
+/// Maximum length (in characters) accepted for a cycle correlation id
+/// (Issue #660). Longer values are rejected.
+pub const MAX_CYCLE_ID_LEN: usize = 128;
+
+/// Validate and normalize a candidate cycle correlation id (Issue #660).
+///
+/// Trims surrounding whitespace and rejects empty values, values longer than
+/// [`MAX_CYCLE_ID_LEN`] characters, and values containing control characters.
+fn normalize_cycle_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_CYCLE_ID_LEN {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
 
 /// Maximum length (in characters) accepted for a receiver-supplied id
 /// (Issue #744). Longer values are rejected.
@@ -600,7 +666,29 @@ pub async fn send_webhook(
     secret:   Option<&str>,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
-    send_webhook_with_backoff(client, url, payload, secret, RETRY_BASE_DELAY, shutdown).await
+    send_webhook_with_cycle_id(client, url, payload, secret, None, shutdown).await
+}
+
+/// Like [`send_webhook`], but attaches an optional poll-cycle correlation id
+/// (Issue #660) as the `X-TxWatch-Cycle-Id` header on every attempt.
+pub async fn send_webhook_with_cycle_id(
+    client:   &Client,
+    url:      &str,
+    payload:  &AlertPayload,
+    secret:   Option<&str>,
+    cycle_id: Option<&str>,
+    shutdown: oneshot::Receiver<()>,
+) -> Result<DeliveryResult> {
+    send_webhook_with_backoff_and_cycle_id(
+        client,
+        url,
+        payload,
+        secret,
+        RETRY_BASE_DELAY,
+        cycle_id,
+        shutdown,
+    )
+    .await
 }
 
 /// Deliver an alert with per-contract HTTP headers. Use a redirect-disabled webhook client.
@@ -613,6 +701,24 @@ pub async fn send_webhook_with_headers(
     compress: bool,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
+    send_webhook_with_headers_and_cycle_id(
+        client, url, payload, secret, headers, compress, None, shutdown,
+    )
+    .await
+}
+
+/// Like [`send_webhook_with_headers`], but attaches an optional poll-cycle
+/// correlation id (Issue #660) as the `X-TxWatch-Cycle-Id` header.
+pub async fn send_webhook_with_headers_and_cycle_id(
+    client: &Client,
+    url: &str,
+    payload: &AlertPayload,
+    secret: Option<&str>,
+    headers: &HashMap<String, String>,
+    compress: bool,
+    cycle_id: Option<&str>,
+    shutdown: oneshot::Receiver<()>,
+) -> Result<DeliveryResult> {
     txwatch_config::validate_webhook_headers(headers)?;
     let mut fields = HeaderMap::new();
     for (name, value) in headers {
@@ -621,7 +727,18 @@ pub async fn send_webhook_with_headers(
         value.set_sensitive(true);
         fields.insert(name, value);
     }
-    send_webhook_with_backoff_opts(client, url, payload, secret, compress, fields, RETRY_BASE_DELAY, shutdown).await
+    send_webhook_with_backoff_opts(
+        client,
+        url,
+        payload,
+        secret,
+        compress,
+        fields,
+        RETRY_BASE_DELAY,
+        cycle_id,
+        shutdown,
+    )
+    .await
 }
 
 /// Convenience wrapper around [`send_webhook`] for one-shot callers that have no
@@ -649,10 +766,41 @@ async fn send_webhook_with_backoff(
     payload:       &AlertPayload,
     secret:        Option<&str>,
     backoff_base:  Duration,
-    mut shutdown:  oneshot::Receiver<()>,
+    shutdown:      oneshot::Receiver<()>,
+) -> Result<DeliveryResult> {
+    send_webhook_with_backoff_and_cycle_id(
+        client,
+        url,
+        payload,
+        secret,
+        backoff_base,
+        None,
+        shutdown,
+    )
+    .await
+}
+
+/// Internal variant of [`send_webhook_with_backoff`] that carries an optional
+/// poll-cycle correlation id (Issue #660).
+async fn send_webhook_with_backoff_and_cycle_id(
+    client:        &Client,
+    url:           &str,
+    payload:       &AlertPayload,
+    secret:        Option<&str>,
+    backoff_base:  Duration,
+    cycle_id:      Option<&str>,
+    shutdown:      oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
     send_webhook_with_backoff_opts(
-        client, url, payload, secret, false, HeaderMap::new(), backoff_base, shutdown,
+        client,
+        url,
+        payload,
+        secret,
+        false,
+        HeaderMap::new(),
+        backoff_base,
+        cycle_id,
+        shutdown,
     )
     .await
 }
@@ -678,13 +826,16 @@ async fn send_webhook_with_backoff_opts(
     compress:      bool,
     headers:       HeaderMap,
     backoff_base:  Duration,
+    cycle_id:      Option<&str>,
     mut shutdown:  oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
+    let normalized_cycle_id = cycle_id.and_then(normalize_cycle_id);
     let span = span!(
         Level::INFO,
         "send_webhook",
         contract = %payload.label,
-        rule     = %payload.rule_triggered
+        rule     = %payload.rule_triggered,
+        cycle_id = normalized_cycle_id.as_deref().unwrap_or("")
     );
     let _enter = span.enter();
 
@@ -718,6 +869,10 @@ async fn send_webhook_with_backoff_opts(
             .header("X-TxWatch-Version", env!("CARGO_PKG_VERSION"))
             .header("X-TxWatch-Idempotency-Key", idempotency_key)
             .body(body.clone());
+
+        if let Some(ref cid) = normalized_cycle_id {
+            req = req.header(CYCLE_ID_HEADER, cid);
+        }
 
         if compress {
             req = req.header("Content-Encoding", "gzip");
@@ -899,7 +1054,29 @@ pub async fn send_batched_webhook(
     secret:   Option<&str>,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
-    send_batched_webhook_with_backoff(client, url, batch, secret, RETRY_BASE_DELAY, shutdown).await
+    send_batched_webhook_with_cycle_id(client, url, batch, secret, None, shutdown).await
+}
+
+/// Like [`send_batched_webhook`], but attaches an optional poll-cycle
+/// correlation id (Issue #660) as the `X-TxWatch-Cycle-Id` header.
+pub async fn send_batched_webhook_with_cycle_id(
+    client:   &Client,
+    url:      &str,
+    batch:    &BatchedAlertPayload,
+    secret:   Option<&str>,
+    cycle_id: Option<&str>,
+    shutdown: oneshot::Receiver<()>,
+) -> Result<DeliveryResult> {
+    send_batched_webhook_with_backoff(
+        client,
+        url,
+        batch,
+        secret,
+        RETRY_BASE_DELAY,
+        cycle_id,
+        shutdown,
+    )
+    .await
 }
 
 /// Internal variant of [`send_batched_webhook`] accepting a custom backoff base.
@@ -909,13 +1086,16 @@ async fn send_batched_webhook_with_backoff(
     batch:        &BatchedAlertPayload,
     secret:       Option<&str>,
     backoff_base: Duration,
+    cycle_id:     Option<&str>,
     mut shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
+    let normalized_cycle_id = cycle_id.and_then(normalize_cycle_id);
     let span = span!(
         Level::INFO,
         "send_batched_webhook",
         tx         = %batch.transaction_hash,
-        rule_count = batch.rule_count
+        rule_count = batch.rule_count,
+        cycle_id   = normalized_cycle_id.as_deref().unwrap_or("")
     );
     let _enter = span.enter();
 
@@ -939,6 +1119,10 @@ async fn send_batched_webhook_with_backoff(
             .header("X-TxWatch-Idempotency-Key", idempotency_key)
             .header("X-TxWatch-Batched", "true")
             .body(body.clone());
+
+        if let Some(ref cid) = normalized_cycle_id {
+            req = req.header(CYCLE_ID_HEADER, cid);
+        }
 
         if let Some(s) = secret {
             let mut mac = Hmac::<Sha256>::new_from_slice(s.as_bytes())
@@ -1161,6 +1345,30 @@ pub(crate) async fn send_webhook_with_backoff_test(
     send_webhook_with_backoff(client, url, payload, secret, backoff_base, rx).await
 }
 
+/// Test-only: call the delivery loop with a custom backoff base and cycle id.
+#[cfg(test)]
+pub(crate) async fn send_webhook_with_cycle_id_test(
+    client:       &Client,
+    url:          &str,
+    payload:      &AlertPayload,
+    secret:       Option<&str>,
+    cycle_id:     Option<&str>,
+    backoff_base: Duration,
+) -> Result<DeliveryResult> {
+    let (_tx, rx) = oneshot::channel();
+    std::mem::forget(_tx);
+    send_webhook_with_backoff_and_cycle_id(
+        client,
+        url,
+        payload,
+        secret,
+        backoff_base,
+        cycle_id,
+        rx,
+    )
+    .await
+}
+
 /// Test-only: call the compression-aware delivery loop with a custom backoff base.
 #[cfg(test)]
 pub(crate) async fn send_webhook_with_compression_test(
@@ -1173,7 +1381,18 @@ pub(crate) async fn send_webhook_with_compression_test(
 ) -> Result<DeliveryResult> {
     let (_tx, rx) = oneshot::channel();
     std::mem::forget(_tx);
-    send_webhook_with_backoff_opts(client, url, payload, secret, compress, HeaderMap::new(), backoff_base, rx).await
+    send_webhook_with_backoff_opts(
+        client,
+        url,
+        payload,
+        secret,
+        compress,
+        HeaderMap::new(),
+        backoff_base,
+        None,
+        rx,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -2407,6 +2626,190 @@ mod tests {
             &batch_req.body,
             batch_sig
         ));
+    }
+
+    // ── Cycle correlation id header tests (Issue #660) ────────────────────────
+
+    #[tokio::test]
+    async fn cycle_id_header_is_sent_on_every_attempt() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let cycle_id = "cycle-abc123";
+        let delivery = send_webhook_with_cycle_id_test(
+            &client,
+            &url,
+            &sample_payload(),
+            None,
+            Some(cycle_id),
+            Duration::ZERO,
+        )
+        .await
+        .expect("should succeed on second attempt");
+        assert_eq!(delivery.attempts, 2);
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for req in &requests {
+            let header = req
+                .headers
+                .get("x-txwatch-cycle-id")
+                .expect("cycle id header must be present on every attempt")
+                .to_str()
+                .unwrap();
+            assert_eq!(header, cycle_id);
+        }
+    }
+
+    #[tokio::test]
+    async fn cycle_id_header_is_omitted_when_not_provided() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown())
+            .await
+            .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert!(
+            !requests[0].headers.contains_key("x-txwatch-cycle-id"),
+            "cycle id header must be omitted when no cycle id is supplied"
+        );
+    }
+
+    #[tokio::test]
+    async fn cycle_id_header_is_omitted_for_blank_cycle_id() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        send_webhook_with_cycle_id_test(
+            &client,
+            &url,
+            &sample_payload(),
+            None,
+            Some("   "),
+            Duration::ZERO,
+        )
+        .await
+        .unwrap();
+
+        let requests = server.received_requests().await.unwrap();
+        assert!(
+            !requests[0].headers.contains_key("x-txwatch-cycle-id"),
+            "blank cycle id must not produce an empty header"
+        );
+    }
+
+    #[tokio::test]
+    async fn batched_webhook_carries_cycle_id_header() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let payloads = vec![
+            payload_with_rule("tx1", "RuleA"),
+            payload_with_rule("tx1", "RuleB"),
+        ];
+        let cycle_id = "cycle-batch-42";
+        let results = dispatch_alerts_with_cycle_id(
+            &client,
+            &url,
+            &payloads,
+            None,
+            true,
+            Some(cycle_id),
+            dummy_shutdown(),
+        )
+        .await;
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_ok());
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let header = requests[0]
+            .headers
+            .get("x-txwatch-cycle-id")
+            .expect("batched request must carry cycle id header")
+            .to_str()
+            .unwrap();
+        assert_eq!(header, cycle_id);
+    }
+
+    #[tokio::test]
+    async fn dispatch_with_cycle_id_shares_id_across_per_rule_posts() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(2)
+            .mount(&server)
+            .await;
+
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let payloads = vec![
+            payload_with_rule("tx1", "RuleA"),
+            payload_with_rule("tx1", "RuleB"),
+        ];
+        let cycle_id = "cycle-shared-7";
+        let results = dispatch_alerts_with_cycle_id(
+            &client,
+            &url,
+            &payloads,
+            None,
+            false,
+            Some(cycle_id),
+            dummy_shutdown(),
+        )
+        .await;
+        assert_eq!(results.len(), 2);
+        assert!(results.iter().all(|r| r.is_ok()));
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 2);
+        for req in &requests {
+            assert_eq!(
+                req.headers
+                    .get("x-txwatch-cycle-id")
+                    .expect("cycle id header must be present")
+                    .to_str()
+                    .unwrap(),
+                cycle_id
+            );
+        }
     }
 
     #[tokio::test]
