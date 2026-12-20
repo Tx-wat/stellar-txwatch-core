@@ -73,6 +73,12 @@ fn spawn_config_watcher(
 
                     match load_config(&path) {
                         Ok(new_cfg) => {
+                            if let Err(e) = validate_webhook_dns(&new_cfg).await {
+                                #[cfg(feature = "metrics")]
+                                txwatch_poller::metrics::inc_config_reload_errors();
+                                warn!(error = %e, path = %path.display(), "config reload failed; keeping previous config");
+                                continue;
+                            }
                             let mut guard = shared.write().await;
                             *guard = new_cfg;
                             info!(path = %path.display(), "config reloaded");
@@ -427,6 +433,14 @@ fn load_config(path: &Path) -> Result<AppConfig> {
         " ".repeat(column.saturating_sub(1))
     );
     Err(anyhow::anyhow!(diagnostic))
+}
+
+async fn validate_webhook_dns(config: &AppConfig) -> Result<()> {
+    let contracts = config.contracts.clone();
+    tokio::task::spawn_blocking(move || txwatch_config::resolve_webhook_hosts(&contracts))
+        .await
+        .context("webhook DNS validation task failed")?
+        .map(|_| ())
 }
 
 #[tokio::main]

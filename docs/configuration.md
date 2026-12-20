@@ -45,6 +45,24 @@ to run this command before monitoring:
 txwatch --config config/my-config.toml validate
 ```
 
+### Webhook URL and header security
+
+Webhook URLs are checked twice: literal localhost/private addresses are rejected
+while loading the configuration, then each distinct hostname is resolved once
+when the HTTP client is built. If any resolved address is loopback, private,
+link-local, shared, or otherwise non-public, client creation fails unless
+`allow_internal_webhook_urls = true` is set globally or on that contract.
+Approved DNS results are pinned in the client, so later DNS changes cannot
+redirect deliveries to a different address. The same DNS check is repeated for
+configuration reload candidates; a failed check leaves the previous config in
+place. Client redirects are disabled.
+
+The internal-address option is intended for trusted, controlled networks such
+as local development or private webhook receivers. It bypasses the private-IP
+rejection; it does not enable redirects or relax header validation. Custom
+`webhook_headers` values cannot contain control characters, including tabs,
+carriage returns, or line feeds.
+
 See [CONTRIBUTING.md](../CONTRIBUTING.md#configuration-schema) to regenerate the
 committed schema after configuration changes.
 
@@ -59,7 +77,7 @@ committed schema after configuration changes.
 | `webhook_timeout_seconds` | integer (optional) | Timeout for each webhook delivery attempt, in seconds (default: `15`). Applies to all webhook deliveries, including contracts using TLS or pinned-certificate clients. |
 | `max_alerts_per_cycle` | integer (optional) | Upper bound on the number of alerts dispatched per polling cycle (default: `100`). |
 | `batch_alerts_per_tx` | boolean (optional) | When `true`, alerts from multiple rules firing on the same transaction are grouped and delivered as a single webhook POST containing a `rules_triggered` array instead of one POST per rule (default: `false`). |
-| `allow_internal_webhook_urls` | boolean (optional) | Global opt-out of SSRF protection for webhook URLs, allowing internal/private addresses. Can be overridden per contract (default: `false`). |
+| `allow_internal_webhook_urls` | boolean (optional) | Global opt-in that allows webhook URLs resolving to internal/private addresses. Can be overridden per contract (default: `false`). |
 | `tls` | table (optional) | TLS settings for the webhook HTTP client. See [TLS settings](#tls-settings). |
 | `webhook_tls_cert_pem` | string (optional) | Path to a PEM-encoded client certificate (or CA bundle) used for webhook TLS connections. |
 
@@ -92,7 +110,7 @@ independent: `rules`, `webhook_url`, and `network` apply only to that contract.
 | `network` | yes | One of `mainnet`, `testnet`, `futurenet`. |
 | `webhook_url` | yes | Endpoint that receives alert payloads. |
 | `webhook_secret` | no | HMAC-SHA256 secret sent as `X-TxWatch-Signature`. |
-| `allow_internal_webhook_urls` | no | Per-contract opt-out of SSRF protection for local webhook development. Overrides the top-level setting. |
+| `allow_internal_webhook_urls` | no | Per-contract opt-in for webhook URLs resolving to internal/private addresses. Overrides the top-level setting. |
 | `webhook_timeout_seconds` | no | Per-contract override of the webhook delivery timeout, in seconds. Falls back to the top-level `webhook_timeout_seconds` (default: `15`). |
 | `max_alerts_per_minute` | no | Per-contract alert rate limit, in alerts per minute. When unset, no per-contract limit is applied (only the global `max_alerts_per_cycle` applies). See [Alert rate limiting](#alert-rate-limiting). |
 | `alert_cooldown_secs` | no | Suppress repeated alerts with the same rule type for this many seconds. Unset disables cooldown; cooldown state is in-memory and resets when TxWatch restarts. |

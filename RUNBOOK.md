@@ -19,6 +19,15 @@ three attempts with backoff for retryable failures. Failed webhook attempts do
 not rewind the Horizon cursor. Reconcile missed alerts separately, using the
 idempotency key to deduplicate any replay.
 
+By default, TxWatch rejects webhook hostnames that resolve to loopback,
+private, link-local, or other non-public addresses and pins resolved addresses
+when building its HTTP client. DNS checks run at startup and when a reload
+candidate is validated. To intentionally deliver to an internal receiver, set
+`allow_internal_webhook_urls = true` globally or for that contract; this
+disables the private-address check and should be limited to trusted networks.
+Custom webhook header values reject all control characters to prevent
+CRLF/header injection.
+
 ## Horizon rate limiting (429)
 
 Check the contract and backoff duration in the warning log. TxWatch waits for

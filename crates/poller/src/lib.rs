@@ -17,7 +17,10 @@ use std::fs;
 use tokio::sync::{oneshot, watch};
 use tracing::{debug, error, info, warn};
 use txwatch_config::{AppConfig, WatchedContract};
-use txwatch_notifier::{build_tls_client, send_webhook_with_headers};
+use txwatch_notifier::{
+    build_client_with_settings, build_tls_client_with_settings, send_webhook_with_headers,
+    HttpClientSettings,
+};
 use txwatch_rules::{evaluate, EnrichedTransaction, HorizonTransaction};
 
 // ── Circuit breaker ───────────────────────────────────────────────────────────
@@ -275,7 +278,8 @@ async fn run_internal(
     from_beginning: bool,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    let client = build_http_client(&cfg)?;
+    let webhook_dns_overrides = txwatch_config::resolve_webhook_hosts(&cfg.contracts)?;
+    let client = build_http_client_with_overrides(&cfg, &webhook_dns_overrides)?;
 
     let mut cursors: HashMap<String, String> = if from_beginning {
         // Issue #262: --from-beginning overrides any persisted cursor values.
@@ -408,12 +412,17 @@ async fn run_internal(
     // Contracts with `[contracts.tls]` deliver webhooks through a dedicated client,
     // so their client certificate is never presented to Horizon.
     let mut webhook_clients: HashMap<String, Client> = HashMap::new();
+    let mut webhook_settings = HttpClientSettings::default();
+    webhook_settings.dns_overrides = webhook_dns_overrides;
     for contract in cfg.contracts.iter().filter(|c| !c.enabled) {
         info!(contract = %contract.label, "contract disabled (enabled = false) — skipping");
     }
     for contract in &cfg.contracts {
         if let Some(tls) = &contract.tls {
-            webhook_clients.insert(contract.label.clone(), build_tls_client(tls)?);
+            webhook_clients.insert(
+                contract.label.clone(),
+                build_tls_client_with_settings(tls, &webhook_settings)?,
+            );
         }
     }
 
@@ -701,6 +710,14 @@ pub async fn run_once(cfg: AppConfig, dry_run: bool) -> Result<usize> {
 }
 
 fn build_http_client(cfg: &AppConfig) -> Result<Client> {
+    let dns_overrides = txwatch_config::resolve_webhook_hosts(&cfg.contracts)?;
+    build_http_client_with_overrides(cfg, &dns_overrides)
+}
+
+fn build_http_client_with_overrides(
+    cfg: &AppConfig,
+    dns_overrides: &HashMap<String, Vec<std::net::SocketAddr>>,
+) -> Result<Client> {
     let max_idle       = cfg.http_pool_max_idle_per_host.unwrap_or(10);
     let keepalive_secs = cfg.http_tcp_keepalive_secs.unwrap_or(30);
     let user_agent     = cfg
@@ -708,11 +725,17 @@ fn build_http_client(cfg: &AppConfig) -> Result<Client> {
         .as_deref()
         .unwrap_or(concat!("txwatch/", env!("CARGO_PKG_VERSION")));
 
-    Client::builder()
+    let mut builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(user_agent)
         .timeout(Duration::from_secs(15))
         .pool_max_idle_per_host(max_idle)
-        .tcp_keepalive(Some(Duration::from_secs(keepalive_secs)))
+        .tcp_keepalive(Some(Duration::from_secs(keepalive_secs)));
+    for (domain, addresses) in dns_overrides {
+        builder = builder.resolve_to_addrs(domain, addresses);
+    }
+
+    builder
         .build()
         .context("failed to build HTTP client")
 }
@@ -817,10 +840,16 @@ async fn poll_contract_with_cooldowns(
     let webhook_client = if contract.webhook_headers.is_empty() {
         webhook_client
     } else {
-        // Arbitrary credentials must never be forwarded to a redirect target.
+        // Build a credential-isolated client with the same validated DNS pin.
+        let dns_overrides =
+            txwatch_config::resolve_webhook_hosts(std::slice::from_ref(contract))?;
+        let settings = HttpClientSettings {
+            dns_overrides,
+            ..HttpClientSettings::default()
+        };
         protected_client = match &contract.tls {
-            Some(tls) => build_tls_client(tls)?,
-            None => txwatch_notifier::build_client()?,
+            Some(tls) => build_tls_client_with_settings(tls, &settings)?,
+            None => build_client_with_settings(&settings)?,
         };
         &protected_client
     };

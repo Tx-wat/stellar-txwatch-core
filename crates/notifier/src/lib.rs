@@ -13,6 +13,7 @@ use reqwest::{Certificate, Client, Identity};
 use sha2::Sha256;
 use std::fs;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(feature = "metrics")]
 use std::time::Instant;
@@ -184,6 +185,8 @@ pub struct HttpClientSettings {
     pub tcp_keepalive: Option<Duration>,
     /// Per-request timeout for webhook deliveries.
     pub timeout: Duration,
+    /// Validated DNS results for configured webhook hosts.
+    pub dns_overrides: HashMap<String, Vec<SocketAddr>>,
 }
 
 impl Default for HttpClientSettings {
@@ -193,6 +196,7 @@ impl Default for HttpClientSettings {
             pool_max_idle_per_host: 10,
             tcp_keepalive: Some(Duration::from_secs(60)),
             timeout: Duration::from_secs(DEFAULT_WEBHOOK_TIMEOUT_SECS),
+            dns_overrides: HashMap::new(),
         }
     }
 }
@@ -211,6 +215,9 @@ impl HttpClientSettings {
             .pool_max_idle_per_host(self.pool_max_idle_per_host);
         if let Some(keepalive) = self.tcp_keepalive {
             builder = builder.tcp_keepalive(keepalive);
+        }
+        for (domain, addresses) in &self.dns_overrides {
+            builder = builder.resolve_to_addrs(domain, addresses);
         }
         builder
     }

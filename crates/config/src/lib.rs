@@ -7,6 +7,7 @@ use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::ops::Range;
 use std::str::FromStr;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
@@ -704,11 +705,116 @@ pub fn validate_webhook_headers(headers: &HashMap<String, String>) -> Result<()>
         if !seen.insert(canonical) {
             bail!("duplicate webhook header '{}'", name);
         }
-        if value.bytes().any(|b| b < 32 && b != b'\t' || b == 127) {
-            bail!("webhook header '{}' has an invalid value", name);
+        if value.chars().any(char::is_control) {
+            bail!("webhook header '{}' contains a control character", name);
         }
     }
     Ok(())
+}
+
+/// Resolve each distinct webhook hostname once and pin the resulting addresses
+/// into the HTTP clients built for this configuration.
+pub fn resolve_webhook_hosts(
+    contracts: &[WatchedContract],
+) -> Result<HashMap<String, Vec<SocketAddr>>> {
+    resolve_webhook_hosts_with(contracts, |host| {
+        (host, 0)
+            .to_socket_addrs()
+            .map(|addresses| addresses.map(|address| address.ip()).collect())
+    })
+}
+
+fn resolve_webhook_hosts_with<F>(
+    contracts: &[WatchedContract],
+    mut resolve: F,
+) -> Result<HashMap<String, Vec<SocketAddr>>>
+where
+    F: FnMut(&str) -> std::io::Result<Vec<IpAddr>>,
+{
+    let mut resolved_hosts: HashMap<String, Vec<IpAddr>> = HashMap::new();
+    let mut overrides = HashMap::new();
+
+    for contract in contracts {
+        let url = Url::parse(&contract.webhook_url)
+            .with_context(|| format!("contract '{}': invalid webhook URL", contract.label))?;
+        let host = url
+            .host_str()
+            .with_context(|| format!("contract '{}': webhook URL has no host", contract.label))?;
+        let key = host.to_ascii_lowercase();
+        let addresses = if let Some(addresses) = resolved_hosts.get(&key) {
+            addresses.clone()
+        } else {
+            let addresses = match host.parse::<IpAddr>() {
+                Ok(address) => vec![address],
+                Err(_) => resolve(host).with_context(|| {
+                    format!(
+                        "contract '{}': could not resolve webhook host '{}'",
+                        contract.label, host
+                    )
+                })?,
+            };
+            if addresses.is_empty() {
+                bail!(
+                    "contract '{}': webhook host '{}' resolved to no IP addresses",
+                    contract.label,
+                    host
+                );
+            }
+            resolved_hosts.insert(key.clone(), addresses.clone());
+            addresses
+        };
+
+        if !contract.allow_internal_webhook_urls.unwrap_or(false)
+            && (is_internal_webhook_hostname(host)
+                || addresses.iter().copied().any(is_blocked_webhook_ip))
+        {
+            bail!(
+                "contract '{}': webhook_url '{}' resolves to localhost or a private IP range (SSRF prevention). Set allow_internal_webhook_urls = true to allow.",
+                contract.label,
+                contract.webhook_url
+            );
+        }
+
+        overrides.insert(
+            key,
+            addresses
+                .into_iter()
+                .map(|address| SocketAddr::new(address, 0))
+                .collect(),
+        );
+    }
+
+    Ok(overrides)
+}
+
+fn is_internal_webhook_hostname(host: &str) -> bool {
+    host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local")
+}
+
+fn is_blocked_webhook_ip(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(ipv4) => {
+            ipv4.is_loopback()
+                || ipv4.is_private()
+                || ipv4.is_link_local()
+                || ipv4.is_broadcast()
+                || ipv4.is_unspecified()
+                || ipv4.is_multicast()
+                || ipv4.octets()[0] == 0
+                || ipv4.octets()[0] >= 240
+                || (ipv4.octets()[0] == 100 && (64..=127).contains(&ipv4.octets()[1]))
+        }
+        IpAddr::V6(ipv6) => {
+            ipv6.is_loopback()
+                || ipv6.is_unspecified()
+                || ipv6.is_multicast()
+                || (ipv6.segments()[0] & 0xfe00) == 0xfc00
+                || (ipv6.segments()[0] & 0xffc0) == 0xfe80
+                || ipv6
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| is_blocked_webhook_ip(IpAddr::V4(mapped)))
+        }
+    }
 }
 
 fn default_enabled() -> bool {
@@ -791,31 +897,10 @@ impl WatchedContract {
         let allow_internal = self.allow_internal_webhook_urls.unwrap_or(false);
         if !allow_internal {
             if let Some(host_str) = parsed_url.host_str() {
-                let is_internal = if host_str == "localhost"
-                    || host_str.ends_with(".localhost")
-                    || host_str.ends_with(".local")
-                {
-                    true
-                } else if let Ok(ip) = host_str.parse::<std::net::IpAddr>() {
-                    match ip {
-                        std::net::IpAddr::V4(ipv4) => {
-                            ipv4.is_loopback()
-                                || ipv4.is_private()
-                                || ipv4.is_link_local()
-                                || ipv4.is_broadcast()
-                                || ipv4.is_unspecified()
-                        }
-                        std::net::IpAddr::V6(ipv6) => {
-                            ipv6.is_loopback()
-                                || ipv6.is_unspecified()
-                                || (ipv6.segments()[0] & 0xfe00) == 0xfc00
-                                || (ipv6.segments()[0] & 0xffc0) == 0xfe80
-                        }
-                    }
-                } else {
-                    false
-                };
-
+                let is_internal = is_internal_webhook_hostname(host_str)
+                    || host_str
+                        .parse::<IpAddr>()
+                        .is_ok_and(is_blocked_webhook_ip);
                 if is_internal {
                     bail!(
                         "contract '{}': webhook_url '{}' resolves to localhost or private IP range (SSRF prevention). Set allow_internal_webhook_urls = true to allow.",
@@ -3114,6 +3199,19 @@ webhook_url = "https://example.com/hook"
 mod issue_regressions {
     use super::*;
 
+    fn contract_for_url(webhook_url: &str) -> WatchedContract {
+        toml::from_str(&format!(
+            r#"
+            label = "test"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            network = "testnet"
+            webhook_url = {webhook_url:?}
+            rules = [{{ type = "AnyTransaction" }}]
+            "#
+        ))
+        .expect("test contract should deserialize")
+    }
+
     #[test]
     fn function_call_count_rejects_invalid_configuration() {
         for (name, min_count) in [(" ", 1), ("transfer", 0)] {
@@ -3131,10 +3229,60 @@ mod issue_regressions {
         for (name, value) in [("Bad Name", "x"), ("X-Api-Key", "x\r\ny"), ("X-TxWatch-Signature", "x"), ("Host", "x")] {
             assert!(validate_webhook_headers(&HashMap::from([(name.into(), value.into())])).is_err());
         }
+        for value in [
+            "x\r",
+            "x\n",
+            "x\r\ny",
+            "x\tvalue",
+            "x\0value",
+            "x\u{7f}",
+            "x\u{0085}value",
+        ] {
+            let error = validate_webhook_headers(&HashMap::from([("X-Api-Key".into(), value.into())]))
+                .expect_err("control characters must not be accepted in header values");
+            assert!(error.to_string().contains("X-Api-Key"));
+            assert!(error.to_string().contains("control character"));
+        }
         assert!(validate_webhook_headers(&HashMap::from([("X-Api-Key".into(), "secret".into())])).is_ok());
         assert!(validate_webhook_headers(&HashMap::from([
             ("X-Api-Key".into(), "first".into()), ("x-api-key".into(), "second".into()),
         ])).is_err());
+    }
+
+    #[test]
+    fn rejects_hostname_resolving_to_private_address() {
+        let contract = contract_for_url("https://private-hook.example.test/path");
+        let mut resolutions = 0;
+        let error = resolve_webhook_hosts_with(&[contract], |host| {
+            resolutions += 1;
+            assert_eq!(host, "private-hook.example.test");
+            Ok(vec!["10.23.4.5".parse().expect("valid IP")])
+        })
+        .expect_err("private DNS results should be rejected by default");
+
+        assert!(error.to_string().contains("resolves to localhost or a private IP range"));
+        assert_eq!(resolutions, 1, "the host should be resolved only once");
+    }
+
+    #[test]
+    fn allows_and_pins_internal_dns_results_when_explicitly_enabled() {
+        let mut first = contract_for_url("https://internal-hook.example.test/path");
+        first.allow_internal_webhook_urls = Some(true);
+        let mut second = first.clone();
+        second.label = "second".into();
+
+        let mut resolutions = 0;
+        let overrides = resolve_webhook_hosts_with(&[first, second], |_| {
+            resolutions += 1;
+            Ok(vec!["192.168.10.12".parse().expect("valid IP")])
+        })
+        .expect("internal host should be allowed with explicit opt-in");
+
+        assert_eq!(resolutions, 1, "duplicate hostnames should resolve only once");
+        assert_eq!(
+            overrides["internal-hook.example.test"],
+            vec!["192.168.10.12:0".parse().expect("valid socket address")]
+        );
     }
 
     #[test]
