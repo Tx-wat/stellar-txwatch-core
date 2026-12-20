@@ -494,6 +494,12 @@ fn load_config(path: &Path) -> Result<AppConfig> {
         return Err(config_error);
     }
 
+    let message = config_error
+        .chain()
+        .filter(|cause| cause.downcast_ref::<TomlSourceSpan>().is_none())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ");
     let line_start = source[..span.start]
         .rfind('\n')
         .map_or(0, |index| index + 1);
@@ -504,8 +510,8 @@ fn load_config(path: &Path) -> Result<AppConfig> {
     let column = source[line_start..span.start].chars().count() + 1;
     let excerpt = &source[line_start..line_end];
     let diagnostic = format!(
-        "{:#}\n{}:{}:{}\n{}\n{}^",
-        config_error,
+        "{}\n{}:{}:{}\n{}\n{}^",
+        message,
         path.display(),
         line_number,
         column,
