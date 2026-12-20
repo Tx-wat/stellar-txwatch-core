@@ -87,6 +87,11 @@ impl AlertCooldowns {
     }
 }
 
+// ── Cursor store ──────────────────────────────────────────────────────────────
+
+mod cursor;
+pub use cursor::{ContractState, CursorMap};
+
 // ── Optional Prometheus metrics ───────────────────────────────────────────────
 
 #[cfg(feature = "metrics")]
@@ -267,6 +272,41 @@ fn rule_type_name(rule: &txwatch_config::AlertRule) -> &'static str {
     }
 }
 
+// ── Horizon URL builder (#653) ────────────────────────────────────────────────
+
+/// Default Horizon page size used when `horizon_page_size` is not configured.
+const DEFAULT_HORIZON_PAGE_SIZE: usize = 200;
+
+/// Minimum accepted `horizon_page_size`.
+const MIN_HORIZON_PAGE_SIZE: usize = 50;
+
+/// Maximum accepted `horizon_page_size`.
+const MAX_HORIZON_PAGE_SIZE: usize = 200;
+
+/// Resolve the effective Horizon page size from the configuration, validating
+/// that it lies within [`MIN_HORIZON_PAGE_SIZE`]..=[`MAX_HORIZON_PAGE_SIZE`].
+fn resolve_horizon_page_size(cfg: &AppConfig) -> Result<usize> {
+    let size = cfg.horizon_page_size.unwrap_or(DEFAULT_HORIZON_PAGE_SIZE);
+    if !(MIN_HORIZON_PAGE_SIZE..=MAX_HORIZON_PAGE_SIZE).contains(&size) {
+        anyhow::bail!(
+            "invalid horizon_page_size: {} (must be between {} and {})",
+            size,
+            MIN_HORIZON_PAGE_SIZE,
+            MAX_HORIZON_PAGE_SIZE
+        );
+    }
+    Ok(size)
+}
+
+/// Build the Horizon transactions URL for a contract. This is the single place
+/// where the `limit` query parameter is produced (#653).
+fn transactions_url(base: &str, contract_id: &str, cursor: &str, page_size: usize) -> String {
+    format!(
+        "{}/accounts/{}/transactions?cursor={}&order=asc&limit={}&join=operations",
+        base, contract_id, cursor, page_size
+    )
+}
+
 // ── Pagination helper ─────────────────────────────────────────────────────────
 
 /// Fetches all pages from a paginated Horizon endpoint and collects every record.
@@ -398,6 +438,7 @@ async fn run_internal(
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
     let client = build_http_client(&cfg)?;
+    let page_size = resolve_horizon_page_size(&cfg)?;
 
     let mut cursors: HashMap<String, String> = if from_beginning {
         // Issue #262: --from-beginning overrides any persisted cursor values.
@@ -407,38 +448,8 @@ async fn run_internal(
             .iter()
             .map(|c| (c.contract_id.clone(), "0".to_string()))
             .collect()
-    } else if let Some(path) = &cfg.cursor_file {
-        match fs::read_to_string(path) {
-            Ok(raw) => match serde_json::from_str::<HashMap<String, String>>(&raw) {
-                Ok(mut map) => {
-                    // Ensure every configured contract has a cursor entry.
-                    for c in &cfg.contracts {
-                        map.entry(c.contract_id.clone())
-                            .or_insert_with(|| "now".to_string());
-                    }
-                    map
-                }
-                Err(e) => {
-                    warn!(error = ?e, "failed to parse cursor_file; starting from 'now' for all contracts");
-                    cfg.contracts
-                        .iter()
-                        .map(|c| (c.contract_id.clone(), "now".to_string()))
-                        .collect()
-                }
-            },
-            Err(e) => {
-                debug!(error = ?e, "could not read cursor_file; starting from 'now'");
-                cfg.contracts
-                    .iter()
-                    .map(|c| (c.contract_id.clone(), "now".to_string()))
-                    .collect()
-            }
-        }
     } else {
-        cfg.contracts
-            .iter()
-            .map(|c| (c.contract_id.clone(), "now".to_string()))
-            .collect()
+        initial_cursors(&cfg)
     };
 
     let interval      = Duration::from_secs(cfg.poll_interval_seconds);
@@ -556,6 +567,7 @@ async fn run_internal(
             dry_run,
             &counters,
             MAX_CONCURRENT_POLLS,
+            page_size,
             &mut breakers,
             &mut alert_cooldowns,
         )
@@ -589,6 +601,7 @@ async fn poll_cycle(
     dry_run:        bool,
     counters:       &Arc<Counters>,
     max_concurrent: usize,
+    page_size:      usize,
     breakers:       &mut HashMap<String, CircuitBreaker>,
     alert_cooldowns: &mut HashMap<String, AlertCooldowns>,
 ) {
@@ -628,6 +641,7 @@ async fn poll_cycle(
                 &mut local,
                 &mut local_cooldowns,
                 dry_run,
+                page_size,
             )
             .await;
             match &result {
@@ -761,6 +775,7 @@ trait HorizonClient {
         base:        &str,
         contract_id: &str,
         cursor:      &str,
+        page_size:   usize,
     ) -> Result<TransactionsPage>;
 
     /// Fetch the operations for a single transaction.
@@ -773,13 +788,11 @@ impl HorizonClient for Client {
         base:        &str,
         contract_id: &str,
         cursor:      &str,
+        page_size:   usize,
     ) -> Result<TransactionsPage> {
         // Issue #23: use join=operations to fetch operations inline, eliminating
         // one HTTP request per transaction.
-        let url = format!(
-            "{}/accounts/{}/transactions?cursor={}&order=asc&limit=200&join=operations",
-            base, contract_id, cursor
-        );
+        let url = transactions_url(base, contract_id, cursor, page_size);
 
         let response = self
             .get(&url)
@@ -830,11 +843,12 @@ impl HorizonClient for Client {
 /// poll failed; a contract that fails is logged and does not stop the others.
 pub async fn run_once(cfg: AppConfig, dry_run: bool) -> Result<usize> {
     let client = build_http_client(&cfg)?;
+    let page_size = resolve_horizon_page_size(&cfg)?;
     let mut cursors = initial_cursors(&cfg);
     let mut failed = 0;
 
     for contract in cfg.contracts.iter().filter(|c| c.enabled) {
-        match poll_contract(&client, &client, contract, &mut cursors, dry_run).await {
+        match poll_contract(&client, &client, contract, &mut cursors, dry_run, page_size).await {
             Ok((_txs, _alerts, _suppressed, rule_stats)) => {
                 info!(
                     contract         = %contract.label,
@@ -874,41 +888,50 @@ fn build_http_client(cfg: &AppConfig) -> Result<Client> {
 }
 
 /// Starting cursor for each contract: the value from `cursor_file` when present,
-/// otherwise `"now"`.
+/// otherwise `"now"`. Contracts with a `cursor_alias` adopt the aliased
+/// contract's persisted cursor via [`CursorMap::migrate_alias`] (#646).
 fn initial_cursors(cfg: &AppConfig) -> HashMap<String, String> {
+    let mut store = CursorMap::new();
     if let Some(path) = &cfg.cursor_file {
         match fs::read_to_string(path) {
             Ok(raw) => match serde_json::from_str::<HashMap<String, String>>(&raw) {
-                Ok(mut map) => {
-                    // Ensure every configured contract has a cursor entry.
-                    for c in &cfg.contracts {
-                        map.entry(c.contract_id.clone())
-                            .or_insert_with(|| "now".to_string());
+                Ok(map) => {
+                    for (contract_id, cursor) in map {
+                        store.set(&contract_id, cursor);
                     }
-                    map
                 }
                 Err(e) => {
                     warn!(error = ?e, "failed to parse cursor_file; starting from 'now' for all contracts");
-                    cfg.contracts
-                        .iter()
-                        .map(|c| (c.contract_id.clone(), "now".to_string()))
-                        .collect()
                 }
             },
             Err(e) => {
                 debug!(error = ?e, "could not read cursor_file; starting from 'now'");
-                cfg.contracts
-                    .iter()
-                    .map(|c| (c.contract_id.clone(), "now".to_string()))
-                    .collect()
             }
         }
-    } else {
-        cfg.contracts
-            .iter()
-            .map(|c| (c.contract_id.clone(), "now".to_string()))
-            .collect()
     }
+
+    // Adopt aliased cursors before filling in defaults so a renamed contract
+    // inherits the previous contract's cursor instead of starting at "now".
+    for c in &cfg.contracts {
+        if let Some(alias) = &c.cursor_alias {
+            if let Err(e) = store.migrate_alias(&c.contract_id, alias) {
+                warn!(
+                    contract = %c.label,
+                    contract_id = %c.contract_id,
+                    alias = %alias,
+                    error = %e,
+                    "cursor_alias migration skipped"
+                );
+            }
+        }
+    }
+
+    // Ensure every configured contract has a cursor entry.
+    for c in &cfg.contracts {
+        store.entry_or_insert(&c.contract_id, "now");
+    }
+
+    store.into_map()
 }
 
 // ── Per-contract poll ─────────────────────────────────────────────────────────
@@ -937,6 +960,7 @@ async fn poll_contract(
     contract: &WatchedContract,
     cursors: &mut HashMap<String, String>,
     dry_run: bool,
+    page_size: usize,
 ) -> Result<(u64, u64, u64, RuleStats)> {
     poll_contract_with_cooldowns(
         client,
@@ -945,6 +969,7 @@ async fn poll_contract(
         cursors,
         &mut AlertCooldowns::default(),
         dry_run,
+        page_size,
     )
     .await
 }
@@ -973,6 +998,7 @@ async fn poll_contract_with_cooldowns(
     cursors:        &mut HashMap<String, String>,
     cooldowns:      &mut AlertCooldowns,
     dry_run:        bool,
+    page_size:      usize,
 ) -> Result<(u64, u64, u64, RuleStats)> {
     let protected_client;
     let webhook_client = if contract.webhook_headers.is_empty() {
@@ -1014,10 +1040,7 @@ async fn poll_contract_with_cooldowns(
     loop {
         // Issue #23: use join=operations to fetch operations inline, eliminating
         // one HTTP request per transaction.
-        let url = format!(
-            "{}/accounts/{}/transactions?cursor={}&order=asc&limit=200&join=operations",
-            poll_base, contract.contract_id, page_cursor
-        );
+        let url = transactions_url(poll_base, &contract.contract_id, &page_cursor, page_size);
 
         let response = client
             .get(&url)
@@ -1174,7 +1197,7 @@ async fn poll_contract_with_cooldowns(
             }
         }
 
-        if count < 200 {
+        if count < page_size {
             break;
         }
 
@@ -1560,7 +1583,7 @@ mod tests {
         let mut cursors: HashMap<String, String> = HashMap::new();
         cursors.insert(contract.contract_id.clone(), "now".to_string());
 
-        let (txs, alerts, _suppressed) = poll_contract(&client, &client, &contract, &mut cursors, false).await.unwrap();
+        let (txs, alerts, _suppressed) = poll_contract(&client, &client, &contract, &mut cursors, false, DEFAULT_HORIZON_PAGE_SIZE).await.unwrap();
         assert_eq!(txs, 1);
         assert_eq!(alerts, 1, "FunctionCalled(withdraw) should fire from inline operations");
 
@@ -1636,7 +1659,7 @@ mod tests {
         cursors.insert(contract.contract_id.clone(), "now".to_string());
 
         let (txs, alerts, suppressed) =
-            poll_contract(&client, &client, &contract, &mut cursors, false).await.unwrap();
+            poll_contract(&client, &client, &contract, &mut cursors, false, DEFAULT_HORIZON_PAGE_SIZE).await.unwrap();
         assert_eq!(txs, 3);
         assert_eq!(alerts, 2, "only the first two alerts should be sent");
         assert_eq!(suppressed, 1, "the third alert should be suppressed, not dropped silently");
@@ -1702,6 +1725,7 @@ mod tests {
             &mut cursors,
             &mut cooldowns,
             false,
+            DEFAULT_HORIZON_PAGE_SIZE,
         )
         .await
         .unwrap();
@@ -1789,6 +1813,7 @@ mod tests {
             &mut cursors,
             &mut cooldowns,
             false,
+            DEFAULT_HORIZON_PAGE_SIZE,
         )
         .await
         .unwrap();
@@ -1804,6 +1829,7 @@ mod tests {
             &mut cursors,
             &mut cooldowns,
             false,
+            DEFAULT_HORIZON_PAGE_SIZE,
         )
         .await
         .unwrap();
@@ -1969,7 +1995,7 @@ mod tests {
         };
 
         // 429 is handled with a back-off and returns Ok((0,0,0)), not an error
-        let result = poll_contract(&client, &client, &contract, &mut cursors, false).await;
+        let result = poll_contract(&client, &client, &contract, &mut cursors, false, DEFAULT_HORIZON_PAGE_SIZE).await;
         assert!(result.is_ok(), "429 should return Ok after back-off");
         assert_eq!(result.unwrap(), (0, 0, 0));
     }
@@ -2013,7 +2039,7 @@ mod tests {
             test_horizon_base_url: Some(server.uri()),
         };
 
-        let result = poll_contract(&client, &client, &contract, &mut cursors, false).await;
+        let result = poll_contract(&client, &client, &contract, &mut cursors, false, DEFAULT_HORIZON_PAGE_SIZE).await;
         assert_eq!(result.unwrap(), (0, 0, 0));
         assert_eq!(cursors.get(contract_id).map(String::as_str), Some("now"));
     }
@@ -2062,7 +2088,7 @@ mod tests {
         };
 
         let started = tokio::time::Instant::now();
-        let result = poll_contract(&client, &client, &contract, &mut cursors, false).await;
+        let result = poll_contract(&client, &client, &contract, &mut cursors, false, DEFAULT_HORIZON_PAGE_SIZE).await;
         let elapsed = started.elapsed();
 
         assert_eq!(result.unwrap(), (0, 0, 0));
@@ -2122,7 +2148,7 @@ mod tests {
             alert_cooldown_secs: None,
         };
 
-        let err = poll_contract(&client, &client, &contract, &mut cursors, false).await.unwrap_err();
+        let err = poll_contract(&client, &client, &contract, &mut cursors, false, DEFAULT_HORIZON_PAGE_SIZE).await.unwrap_err();
         assert!(
             err.to_string().contains("503"),
             "error must contain HTTP status 503, got: {}", err
@@ -2136,7 +2162,7 @@ mod tests {
 
     impl HorizonClient for FailingHorizon {
         async fn fetch_transactions(
-            &self, _base: &str, _contract_id: &str, _cursor: &str,
+            &self, _base: &str, _contract_id: &str, _cursor: &str, _page_size: usize,
         ) -> Result<TransactionsPage> {
             anyhow::bail!("simulated Horizon outage")
         }
@@ -2155,7 +2181,7 @@ mod tests {
 
     impl HorizonClient for ScriptedHorizon {
         async fn fetch_transactions(
-            &self, _base: &str, _contract_id: &str, _cursor: &str,
+            &self, _base: &str, _contract_id: &str, _cursor: &str, _page_size: usize,
         ) -> Result<TransactionsPage> {
             let next = self.pages.lock().unwrap().pop_front().unwrap_or_default();
             Ok(TransactionsPage::Records(next))
@@ -2289,7 +2315,7 @@ mod tests {
             alert_cooldown_secs: None,
         };
 
-        let (tx_count, _alerts, _suppressed) = poll_contract(&client, &client, &contract, &mut cursors, true)
+        let (tx_count, _alerts, _suppressed) = poll_contract(&client, &client, &contract, &mut cursors, true, DEFAULT_HORIZON_PAGE_SIZE)
             .await
             .expect("poll_contract should succeed");
 
@@ -2538,7 +2564,7 @@ mod tests {
         #[cfg(feature = "metrics")]
         let errors_before = counter_value("txwatch_enrichment_errors_total");
 
-        let (txs, alerts, _suppressed) = poll_contract(&client, &client, &contract, &mut cursors, false).await.unwrap();
+        let (txs, alerts, _suppressed) = poll_contract(&client, &client, &contract, &mut cursors, false, DEFAULT_HORIZON_PAGE_SIZE).await.unwrap();
 
         assert_eq!(txs, 1, "only the parseable transaction is counted as processed");
         assert_eq!(alerts, 1);

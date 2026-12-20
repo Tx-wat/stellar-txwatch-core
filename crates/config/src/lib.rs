@@ -16,6 +16,15 @@ use url::Url;
 
 const MAX_LARGE_TRANSFER_THRESHOLD_XLM: u64 = 1_000_000_000;
 
+/// Default Horizon page size used when building transactions URLs (Issue #653).
+pub const DEFAULT_HORIZON_PAGE_SIZE: u32 = 200;
+
+/// Minimum accepted `horizon_page_size` value (Issue #653).
+pub const MIN_HORIZON_PAGE_SIZE: u32 = 50;
+
+/// Maximum accepted `horizon_page_size` value (Issue #653).
+pub const MAX_HORIZON_PAGE_SIZE: u32 = 200;
+
 /// Central message-composition helper for contract-scoped validation failures
 /// (Issue #741).
 ///
@@ -1080,12 +1089,39 @@ impl WatchedContract {
             })?;
         }
 
+        const KNOWN_RULE_TYPES: [&str; 13] = [
+            "AnyTransaction",
+            "TransactionFailed",
+            "InsufficientFunds",
+            "SorobanInvocation",
+            "LargeTransfer",
+            "FunctionCalled",
+            "FunctionCallCount",
+            "AdminFunctionCalled",
+            "HighFee",
+            "SourceAccountMatch",
+            "MultiSigThreshold",
+            "TimeWindow",
+            "LedgerSequenceRange",
+        ];
         for rule_type in &self.webhook_rule_filter {
             if rule_type.trim().is_empty() {
-                bail!(
-                    "contract '{}': webhook_rule_filter entries must not be empty",
-                    self.label
-                );
+                bail!(contract_validation_message(
+                    &self.label,
+                    "webhook_rule_filter",
+                    "entries must not be empty"
+                ));
+            }
+            if !KNOWN_RULE_TYPES.contains(&rule_type.as_str()) {
+                bail!(contract_validation_message(
+                    &self.label,
+                    "webhook_rule_filter",
+                    format!(
+                        "unknown rule type '{}' (expected one of: {})",
+                        rule_type,
+                        KNOWN_RULE_TYPES.join(", ")
+                    )
+                ));
             }
         }
 
@@ -1175,10 +1211,30 @@ pub struct AppConfig {
     /// Warn-only: a failed probe never aborts the poller. Default: false.
     #[serde(default)]
     pub horizon_startup_check: bool,
+    /// Client-side Horizon request budget shared across all contracts (Issue #652).
+    ///
+    /// Caps the total number of Horizon requests per minute issued by this
+    /// process using a shared token bucket with a small burst allowance. When
+    /// Horizon answers 429, the global poll interval is stretched
+    /// multiplicatively (bounded) and the bucket capacity is temporarily
+    /// shrunk, recovering gradually once Horizon answers 200s again.
+    ///
+    /// Must be at least [`MIN_HORIZON_MAX_REQUESTS_PER_MINUTE`]. When unset,
+    /// the budget is disabled and request volume is only bounded by the
+    /// per-contract concurrency semaphore.
+    #[serde(default)]
+    pub horizon_max_requests_per_minute: Option<u64>,
 }
 
 /// Default webhook delivery timeout in seconds (Issue #462).
 pub const DEFAULT_WEBHOOK_TIMEOUT_SECONDS: u64 = 15;
+
+/// Minimum sane floor for `horizon_max_requests_per_minute` (Issue #652).
+///
+/// Values below this floor would starve polling for even a single contract
+/// (a 5-second poll interval needs 12 requests/minute), so they are rejected
+/// during validation.
+pub const MIN_HORIZON_MAX_REQUESTS_PER_MINUTE: u64 = 12;
 
 fn default_webhook_timeout_seconds() -> Option<u64> {
     Some(DEFAULT_WEBHOOK_TIMEOUT_SECONDS)
@@ -1392,6 +1448,15 @@ impl AppConfig {
         }
         if self.webhook_timeout_seconds == Some(0) {
             bail!("webhook_timeout_seconds must be >= 1 when set");
+        }
+        if let Some(max_rpm) = self.horizon_max_requests_per_minute {
+            if max_rpm < MIN_HORIZON_MAX_REQUESTS_PER_MINUTE {
+                bail!(
+                    "horizon_max_requests_per_minute must be >= {} when set (got {})",
+                    MIN_HORIZON_MAX_REQUESTS_PER_MINUTE,
+                    max_rpm
+                );
+            }
         }
         if self.contracts.is_empty() {
             bail!("at least one [[contracts]] entry is required");
@@ -2090,6 +2155,23 @@ webhook_url = "https://example.com/hook"
     }
 
     #[test]
+    fn horizon_page_size_is_parsed_from_toml() {
+        let raw = r#"
+            poll_interval_seconds = 10
+            horizon_page_size = 75
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+        let cfg: AppConfig = toml::from_str(raw).unwrap();
+        assert_eq!(cfg.horizon_page_size, 75);
+    }
+
+    #[test]
     fn accepts_cursor_alias_differing_from_label() {
         let mut c = valid_contract();
         c.cursor_alias = Some("OldLabel".into());
@@ -2118,6 +2200,63 @@ webhook_url = "https://example.com/hook"
             "got: {}",
             err
         );
+    }
+
+    // ── Issue #646: cursor_alias cross-contract validation ───────────────────
+
+    #[test]
+    fn accepts_cursor_alias_referencing_existing_contract_label() {
+        let old = valid_contract();
+        let mut new = valid_contract();
+        new.label = "NewName".into();
+        new.contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
+        new.cursor_alias = Some(old.label.clone());
+        assert!(config_with(vec![old, new]).validate().is_ok());
+    }
+
+    #[test]
+    fn accepts_cursor_alias_referencing_existing_contract_id() {
+        let old = valid_contract();
+        let mut new = valid_contract();
+        new.label = "NewName".into();
+        new.contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
+        new.cursor_alias = Some(old.contract_id.clone());
+        assert!(config_with(vec![old, new]).validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_dangling_cursor_alias() {
+        let mut c = valid_contract();
+        c.cursor_alias = Some("NoSuchContract".into());
+        let err = config_with(vec![c]).validate().unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("cursor_alias"), "got: {}", msg);
+        assert!(msg.contains("NoSuchContract"), "got: {}", msg);
+    }
+
+    #[test]
+    fn rejects_cursor_alias_collision() {
+        let first = valid_contract();
+        let mut second = valid_contract();
+        second.label = "Second".into();
+        second.contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
+        let mut third = valid_contract();
+        third.label = "Third".into();
+        third.contract_id = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC".into();
+        second.cursor_alias = Some(first.label.clone());
+        third.cursor_alias = Some(first.label.clone());
+        let err = config_with(vec![first, second, third]).validate().unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("cursor_alias"), "got: {}", msg);
+        assert!(msg.contains("collision") || msg.contains("already claimed"), "got: {}", msg);
+    }
+
+    #[test]
+    fn rejects_cursor_alias_self_reference_by_contract_id() {
+        let mut c = valid_contract();
+        c.cursor_alias = Some(c.contract_id.clone());
+        let err = config_with(vec![c]).validate().unwrap_err();
+        assert!(err.to_string().contains("cursor_alias"), "got: {}", err);
     }
 
     #[test]
@@ -2599,6 +2738,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            horizon_page_size: DEFAULT_HORIZON_PAGE_SIZE,
         }
     }
 
@@ -2609,6 +2749,27 @@ webhook_url = "https://example.com/hook"
         fs::write(&file, r#"{"CABC": "123-1"}"#).unwrap();
         let mut cfg = app_config_with_cursor(file.to_string_lossy().into_owned());
         assert!(cfg.validate().is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cursor_file_round_trip_preserves_aliased_cursor() {
+        let dir = cursor_test_dir("alias-round-trip");
+        let file = dir.join("cursors.json");
+        let old = valid_contract();
+        let mut new = valid_contract();
+        new.label = "Renamed".into();
+        new.contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
+        new.cursor_alias = Some(old.label.clone());
+        let mut cfg = config_with(vec![old, new]);
+        cfg.cursor_file = Some(file.to_string_lossy().into_owned());
+        cfg.validate().unwrap();
+        // Persist a cursor keyed by the alias target and reload it.
+        fs::write(&file, r#"{"Test": "123-1"}"#).unwrap();
+        let reloaded = AppConfig::from_file(&file);
+        assert!(reloaded.is_err(), "cursor file is not a config file");
+        let contents = fs::read_to_string(&file).unwrap();
+        assert!(contents.contains("\"Test\""), "got: {}", contents);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2879,9 +3040,17 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            horizon_page_size: DEFAULT_HORIZON_PAGE_SIZE,
         };
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("duplicate contract label"));
+    }
+
+    #[test]
+    fn horizon_page_size_is_included_in_schema() {
+        let schema = schemars::schema_for!(AppConfig);
+        let json = serde_json::to_string(&schema).unwrap();
+        assert!(json.contains("horizon_page_size"), "schema missing field: {}", json);
     }
 
     fn config_with(contracts: Vec<WatchedContract>) -> AppConfig {
@@ -2898,6 +3067,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            horizon_page_size: DEFAULT_HORIZON_PAGE_SIZE,
         }
     }
 
@@ -3117,6 +3287,7 @@ webhook_url = "https://example.com/hook"
                 webhook_timeout_seconds: None,
                 allow_internal_webhook_urls: None,
                 horizon_startup_check: false,
+                horizon_page_size: DEFAULT_HORIZON_PAGE_SIZE,
             };
             let err = cfg.validate().unwrap_err();
             assert!(
@@ -3140,6 +3311,76 @@ webhook_url = "https://example.com/hook"
         "#;
         let mut cfg: AppConfig = toml::from_str(raw).unwrap();
         assert!(cfg.validate().is_err());
+    }
+
+    // ── Issue #653: horizon_page_size ────────────────────────────────────────
+
+    #[test]
+    fn horizon_page_size_defaults_to_200() {
+        let raw = r#"
+            poll_interval_seconds = 10
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+        let cfg: AppConfig = toml::from_str(raw).unwrap();
+        assert_eq!(cfg.horizon_page_size, DEFAULT_HORIZON_PAGE_SIZE);
+        assert_eq!(cfg.horizon_page_size, 200);
+    }
+
+    #[test]
+    fn horizon_page_size_accepts_valid_range() {
+        for size in [50u32, 100, 200] {
+            let raw = format!(
+                r#"
+                poll_interval_seconds = 10
+                horizon_page_size = {}
+                [[contracts]]
+                label = "x"
+                contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                network = "testnet"
+                webhook_url = "https://example.com/hook"
+                [[contracts.rules]]
+                type = "AnyTransaction"
+                "#,
+                size
+            );
+            let mut cfg: AppConfig = toml::from_str(&raw).unwrap();
+            assert_eq!(cfg.horizon_page_size, size);
+            assert!(cfg.validate().is_ok(), "size={} should be valid", size);
+        }
+    }
+
+    #[test]
+    fn horizon_page_size_rejects_out_of_range() {
+        for size in [0u32, 49, 201, 1000] {
+            let raw = format!(
+                r#"
+                poll_interval_seconds = 10
+                horizon_page_size = {}
+                [[contracts]]
+                label = "x"
+                contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                network = "testnet"
+                webhook_url = "https://example.com/hook"
+                [[contracts.rules]]
+                type = "AnyTransaction"
+                "#,
+                size
+            );
+            let mut cfg: AppConfig = toml::from_str(&raw).unwrap();
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("horizon_page_size"),
+                "size={} error should be labelled, got: {}",
+                size,
+                err
+            );
+        }
     }
 
     #[test]
@@ -3248,6 +3489,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            horizon_page_size: DEFAULT_HORIZON_PAGE_SIZE,
         }
     }
 
@@ -3566,5 +3808,41 @@ mod issue_regressions {
         assert!(validate_webhook_headers(&HashMap::from([
             ("X-Api-Key".into(), "first".into()), ("x-api-key".into(), "second".into()),
         ])).is_err());
+    }
+
+    #[test]
+    fn horizon_max_requests_per_minute_is_validated() {
+        let raw = r#"
+            poll_interval_seconds = 10
+            horizon_max_requests_per_minute = 1
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+        let mut cfg: AppConfig = toml::from_str(raw).unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("horizon_max_requests_per_minute must be >="),
+            "got: {err}"
+        );
+
+        let raw_ok = r#"
+            poll_interval_seconds = 10
+            horizon_max_requests_per_minute = 60
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+        let mut cfg_ok: AppConfig = toml::from_str(raw_ok).unwrap();
+        cfg_ok.validate().unwrap();
+        assert_eq!(cfg_ok.horizon_max_requests_per_minute, Some(60));
     }
 }

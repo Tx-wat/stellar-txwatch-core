@@ -99,6 +99,121 @@ use crate::cursor::CursorMap;
 use crate::enrichment::fetch_soroban_details;
 use crate::horizon::HorizonPage;
 
+// ── #652: shared Horizon request budget + adaptive interval stretching ────────
+
+/// Minimum sane floor for `horizon_max_requests_per_minute`.
+pub(crate) const MIN_HORIZON_REQUESTS_PER_MINUTE: u32 = 10;
+
+/// Maximum number of tokens that may accumulate in the shared bucket (the
+/// "small burst allowance" on top of the steady per-minute budget).
+const HORIZON_BURST_ALLOWANCE: f64 = 5.0;
+
+/// Multiplicative factor applied to the cycle interval on each 429.
+const STRETCH_FACTOR: f64 = 1.5;
+
+/// Upper bound on the stretched interval, as a multiple of the configured one.
+const MAX_STRETCH_MULTIPLIER: f64 = 8.0;
+
+/// Fraction of the bucket capacity retained after a 429 (temporarily shrinks
+/// the burst allowance so bursts are damped while throttled).
+const THROTTLED_CAPACITY_FACTOR: f64 = 0.5;
+
+/// Fraction of the way back to full capacity recovered per successful (200)
+/// Horizon response.
+const CAPACITY_RECOVERY_STEP: f64 = 0.1;
+
+/// Fraction of the stretch removed per successful (200) Horizon response.
+const STRETCH_RECOVERY_STEP: f64 = 0.25;
+
+/// Shared token-bucket limiter for outbound Horizon requests, plus the adaptive
+/// interval-stretching state driven by 429 responses.
+///
+/// One instance is created per poll loop and shared across every contract so
+/// the total request volume (not just per-contract concurrency) is bounded.
+pub(crate) struct HorizonRequestBudget {
+    /// Steady-state refill rate in tokens per second.
+    refill_per_sec: f64,
+    /// Full (unthrottled) bucket capacity, including the burst allowance.
+    base_capacity: f64,
+    /// Current capacity; shrinks on 429 and recovers gradually on 200s.
+    capacity: f64,
+    tokens: f64,
+    last_refill: Instant,
+    /// Current interval stretch multiplier (1.0 == configured interval).
+    stretch: f64,
+}
+
+impl HorizonRequestBudget {
+    pub(crate) fn new(max_requests_per_minute: u32) -> Self {
+        let rate = max_requests_per_minute.max(MIN_HORIZON_REQUESTS_PER_MINUTE) as f64;
+        let base_capacity = rate + HORIZON_BURST_ALLOWANCE;
+        Self {
+            refill_per_sec: rate / 60.0,
+            base_capacity,
+            capacity: base_capacity,
+            tokens: base_capacity,
+            last_refill: Instant::now(),
+            stretch: 1.0,
+        }
+    }
+
+    /// Refill based on elapsed time, then try to consume one token.
+    /// Returns `true` when a request may be sent immediately.
+    pub(crate) fn try_acquire(&mut self) -> bool {
+        self.try_acquire_at(Instant::now())
+    }
+
+    /// Testable variant of [`try_acquire`] with an explicit "now".
+    pub(crate) fn try_acquire_at(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+            self.last_refill = now;
+        }
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Record a Horizon 429: stretch the cycle interval multiplicatively
+    /// (bounded) and temporarily shrink the bucket capacity.
+    pub(crate) fn record_rate_limited(&mut self) {
+        self.stretch = (self.stretch * STRETCH_FACTOR).min(MAX_STRETCH_MULTIPLIER);
+        self.capacity = (self.capacity * THROTTLED_CAPACITY_FACTOR)
+            .max(self.refill_per_sec * 60.0 * 0.25)
+            .min(self.base_capacity);
+        self.tokens = self.tokens.min(self.capacity);
+    }
+
+    /// Record a successful (non-429) Horizon response: recover the stretch and
+    /// bucket capacity gradually toward their configured values.
+    pub(crate) fn record_success(&mut self) {
+        if self.stretch > 1.0 {
+            self.stretch = 1.0 + (self.stretch - 1.0) * (1.0 - STRETCH_RECOVERY_STEP);
+            if self.stretch < 1.0 + 1e-6 {
+                self.stretch = 1.0;
+            }
+        }
+        if self.capacity < self.base_capacity {
+            let step = (self.base_capacity - self.capacity).max(1.0) * CAPACITY_RECOVERY_STEP;
+            self.capacity = (self.capacity + step).min(self.base_capacity);
+        }
+    }
+
+    /// Current stretch multiplier (1.0 when fully recovered).
+    pub(crate) fn stretch_multiplier(&self) -> f64 {
+        self.stretch
+    }
+
+    /// Effective cycle interval given the configured base interval.
+    pub(crate) fn effective_interval(&self, base: Duration) -> Duration {
+        base.mul_f64(self.stretch)
+    }
+}
+
 // ── #732: per-rule-type evaluation accounting ─────────────────────────────────
 
 /// Aggregated per-rule-type evaluation counts for a single poll cycle.
@@ -180,6 +295,49 @@ pub(crate) fn format_rule_eval_counts(counts: &RuleEvalCounts) -> String {
         .map(|(rule_type, evaluated, matched)| format!("{}:{}/{}", rule_type, evaluated, matched))
         .collect::<Vec<_>>()
         .join(",")
+}
+
+// ── #650: per-contract idle tracking ──────────────────────────────────────────
+
+/// Tracks the last time a transaction was seen for each contract, keyed by
+/// contract label. Used to derive `contract_idle_secs` for the
+/// `FirstActivityAfterIdle` rule.
+///
+/// A contract with no entry has no history yet (e.g. the first poll after
+/// startup); in that case the idle duration is `None` and the rule does not
+/// fire.
+#[derive(Debug, Default)]
+pub(crate) struct IdleTracker {
+    last_seen: HashMap<String, Instant>,
+}
+
+impl IdleTracker {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Return the idle duration for `label` at `now` and record `now` as the
+    /// new last-seen time. Returns `None` when the contract has no history.
+    pub(crate) fn idle_secs_and_mark(&mut self, label: &str, now: Instant) -> Option<u64> {
+        let idle = self
+            .last_seen
+            .get(label)
+            .map(|last| now.saturating_duration_since(*last).as_secs());
+        self.last_seen.insert(label.to_string(), now);
+        idle
+    }
+
+    /// Record `now` as the last-seen time for `label` without computing idle.
+    pub(crate) fn mark_seen(&mut self, label: &str, now: Instant) {
+        self.last_seen.insert(label.to_string(), now);
+    }
+
+    /// Idle duration for `label` at `now`, or `None` when there is no history.
+    pub(crate) fn idle_secs(&self, label: &str, now: Instant) -> Option<u64> {
+        self.last_seen
+            .get(label)
+            .map(|last| now.saturating_duration_since(*last).as_secs())
+    }
 }
 
 // ── #543: per-contract alert rate limiting ────────────────────────────────────
@@ -352,6 +510,9 @@ pub async fn run_with_shutdown(
     // #543: per-contract alert rate limiter state, persisted across cycles.
     let mut limiters = AlertRateLimiters::new();
 
+    // #650: per-contract last-seen-transaction timestamps for idle detection.
+    let mut idle_tracker = IdleTracker::new();
+
     let interval      = Duration::from_secs(cfg.poll_interval_seconds);
     let summary_every = Duration::from_secs(60);
     let counters      = Arc::new(Counters::default());
@@ -522,6 +683,7 @@ pub async fn run_with_shutdown(
                 dry_run,
                 &webhook_http,
                 &mut limiters,
+                &mut idle_tracker,
                 shutdown_rx,
             )
             .await
@@ -564,8 +726,20 @@ pub async fn run_with_shutdown(
             crate::metrics::set_cursor_persist_lag_txs(&contract.label, lag);
         }
 
+        // #652: sleep for the adaptively stretched interval. Logs whenever the
+        // stretch changes so operators can see throttling in action.
+        let effective_interval = horizon_budget.effective_interval(interval);
+        if effective_interval > interval {
+            info!(
+                configured_interval_secs = interval.as_secs_f64(),
+                effective_interval_secs = effective_interval.as_secs_f64(),
+                stretch_multiplier = horizon_budget.stretch_multiplier(),
+                "Horizon cycle interval stretched after rate limiting"
+            );
+        }
+
         tokio::select! {
-            _ = tokio::time::sleep(interval) => {}
+            _ = tokio::time::sleep(effective_interval) => {}
             _ = shutdown_rx.changed() => {
                 if *shutdown_rx.borrow() {
                     info!("shutdown signal received, stopping poll loop");
@@ -662,12 +836,22 @@ pub(crate) async fn poll_contract(
     // Standalone callers get a fresh limiter map; the poll loop uses
     // `poll_contract_with_http_limited` to persist limiter state across cycles.
     let mut limiters = AlertRateLimiters::new();
-    poll_contract_with_http_limited(client, contract, cursors, dry_run, webhook_http, &mut limiters)
-        .await
+    let mut idle_tracker = IdleTracker::new();
+    poll_contract_with_http_limited(
+        client,
+        contract,
+        cursors,
+        dry_run,
+        webhook_http,
+        &mut limiters,
+        &mut idle_tracker,
+    )
+    .await
 }
 
 /// Like [`poll_contract_with_http`] but threads the per-contract alert rate
-/// limiter state so token buckets persist across poll cycles (#543).
+/// limiter state so token buckets persist across poll cycles (#543), and the
+/// per-contract idle tracker so `FirstActivityAfterIdle` can evaluate (#650).
 pub(crate) async fn poll_contract_with_http_limited(
     client: &Client,
     contract: &WatchedContract,
@@ -675,6 +859,7 @@ pub(crate) async fn poll_contract_with_http_limited(
     dry_run: bool,
     webhook_http: &txwatch_notifier::WebhookHttpConfig,
     limiters: &mut AlertRateLimiters,
+    idle_tracker: &mut IdleTracker,
 ) -> Result<(u64, u64)> {
     let start_time = std::time::Instant::now();
     let mut txs_processed: u64 = 0;
@@ -687,7 +872,7 @@ pub(crate) async fn poll_contract_with_http_limited(
     // progress made before the failure.
     let mut cursor = cursors.get(&contract.contract_id).to_string();
     loop {
-        let page = fetch_page(client, contract, Some(&cursor)).await?;
+        let page = fetch_page(client, contract, Some(&cursor), budget).await?;
 
         // Advance the cursor to the page's continuation token *before*
         // enrichment/delivery so the ADR-001 invariant holds at page
@@ -705,6 +890,7 @@ pub(crate) async fn poll_contract_with_http_limited(
             dry_run,
             webhook_http,
             limiters,
+            idle_tracker,
             shutdown_rx,
         )
         .await?;
@@ -739,6 +925,7 @@ pub(crate) async fn process_page(
     dry_run: bool,
     webhook_http: &txwatch_notifier::WebhookHttpConfig,
     limiters: &mut AlertRateLimiters,
+    idle_tracker: &mut IdleTracker,
     shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<(u64, u64)> {
     let _ = webhook_http;
@@ -748,6 +935,11 @@ pub(crate) async fn process_page(
     let mut rule_evals = RuleEvalCounts::new();
 
     for record in &page.records {
+        // #650: derive the idle duration since the last transaction seen for
+        // this contract. The first transaction after startup has no history
+        // and yields `None`, so `FirstActivityAfterIdle` does not fire.
+        let contract_idle_secs =
+            idle_tracker.idle_secs_and_mark(&contract.label, Instant::now());
         // Extract enrichment data from inline operations when present,
         // otherwise fall back to a separate operations fetch.
         let (function_names, amount_stroops) = if !record.operations.is_empty() {
@@ -768,7 +960,7 @@ pub(crate) async fn process_page(
             record.tx.clone(),
             function_names,
             amount_stroops,
-            None,
+            contract_idle_secs,
         )?;
 
         counters.transactions.fetch_add(1, Ordering::Relaxed);
@@ -825,6 +1017,7 @@ async fn fetch_page(
     client: &Client,
     contract: &WatchedContract,
     cursor: Option<&str>,
+    budget: &mut HorizonRequestBudget,
 ) -> Result<HorizonPage> {
     let base = horizon_base_url(contract);
     let mut url = format!(
@@ -835,7 +1028,36 @@ async fn fetch_page(
     if let Some(c) = cursor {
         url.push_str(&format!("&cursor={}", c));
     }
+
+    // #652: gate every Horizon request on the shared token bucket. When the
+    // bucket is empty, wait for the next token instead of hammering Horizon.
+    while !budget.try_acquire() {
+        let wait = Duration::from_millis(100);
+        debug!(
+            contract = %contract.label,
+            "Horizon request budget exhausted; waiting for token"
+        );
+        tokio::time::sleep(wait).await;
+    }
+
     let resp = client.get(&url).send().await.context("horizon request failed")?;
+
+    if resp.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
+        budget.record_rate_limited();
+        #[cfg(feature = "metrics")]
+        crate::metrics::inc_horizon_rate_limits();
+        warn!(
+            contract = %contract.label,
+            stretch_multiplier = budget.stretch_multiplier(),
+            "Horizon returned 429; stretching cycle interval and shrinking request budget"
+        );
+        anyhow::bail!("horizon rate limited (429)");
+    }
+
+    if resp.status().is_success() {
+        budget.record_success();
+    }
+
     let page: HorizonPage = resp.json().await.context("failed to decode horizon page")?;
     Ok(page)
 }
@@ -987,5 +1209,55 @@ mod tests {
         let a = DeliveryFingerprint::from_contract(&contract);
         let b = DeliveryFingerprint::from_contract(&contract);
         assert_eq!(a, b);
+    }
+
+    // ── #650: idle tracking ──────────────────────────────────────────────────
+
+    #[test]
+    fn idle_tracker_first_activity_has_no_history() {
+        let mut tracker = IdleTracker::new();
+        let now = Instant::now();
+        // First poll after startup: no prior transaction, so no idle duration.
+        assert_eq!(tracker.idle_secs_and_mark("vault", now), None);
+        // A subsequent activity immediately after reports zero idle seconds.
+        assert_eq!(tracker.idle_secs_and_mark("vault", now), Some(0));
+    }
+
+    #[test]
+    fn idle_tracker_reports_elapsed_secs_between_activities() {
+        let mut tracker = IdleTracker::new();
+        let start = Instant::now();
+        assert_eq!(tracker.idle_secs_and_mark("vault", start), None);
+        let later = start + Duration::from_secs(7200);
+        assert_eq!(tracker.idle_secs_and_mark("vault", later), Some(7200));
+    }
+
+    #[test]
+    fn idle_tracker_is_per_contract() {
+        let mut tracker = IdleTracker::new();
+        let start = Instant::now();
+        assert_eq!(tracker.idle_secs_and_mark("vault-a", start), None);
+        // A different contract has no history yet.
+        assert_eq!(
+            tracker.idle_secs_and_mark("vault-b", start + Duration::from_secs(60)),
+            None
+        );
+        // The original contract still tracks its own last-seen time.
+        assert_eq!(
+            tracker.idle_secs_and_mark("vault-a", start + Duration::from_secs(120)),
+            Some(120)
+        );
+    }
+
+    #[test]
+    fn idle_tracker_mark_seen_updates_baseline() {
+        let mut tracker = IdleTracker::new();
+        let start = Instant::now();
+        tracker.mark_seen("vault", start);
+        assert_eq!(
+            tracker.idle_secs("vault", start + Duration::from_secs(30)),
+            Some(30)
+        );
+        assert_eq!(tracker.idle_secs("unknown", start), None);
     }
 }

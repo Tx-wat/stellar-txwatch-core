@@ -283,9 +283,72 @@ Optional OpenTelemetry trace export: build with `--features opentelemetry` and s
 
 **watch flags:**
 - `--dry-run` — evaluate rules and log matches, but do not send any webhooks
+- `--poll-once` — run a single poll cycle and exit (combine with `--dry-run` for rule calibration)
+- `--report <text|json>` — format of the dry-run report printed on completion (default: `text`)
 - `--from-beginning` — start polling from the earliest available transaction (cursor `0`) instead of `now`. Overrides any persisted `cursor_file` values for this run (does not modify the file). Warning: may generate many alerts for historical transactions.
 - `--stream-addr <ADDR>` — enable Server-Sent Events (SSE) streaming on `GET /stream` (e.g. `127.0.0.1:8088`) for local development without public webhooks.
 - `--stream-token <TOKEN>` — optional bearer authentication token required to connect to the SSE `/stream` endpoint.
+
+### Dry-run report (`--poll-once --dry-run`)
+
+`watch --poll-once --dry-run` evaluates every configured rule against the transactions
+fetched in a single poll cycle and prints an aggregated report instead of sending webhooks.
+The exit code is still keyed to per-contract failures (a non-zero exit means at least one
+contract failed to poll), not to the number of matches.
+
+`--report text` (default) prints one section per contract with its transaction count and a
+row per rule with the number of transactions that matched it. `--report json` prints a
+single JSON object with a stable schema:
+
+```json
+{
+  "contracts": [
+    {
+      "label": "My Escrow Contract",
+      "contract_id": "CAAA...",
+      "network": "testnet",
+      "transactions": 12,
+      "rules": [
+        { "rule_type": "LargeTransfer", "matches": 3 },
+        { "rule_type": "AdminFunctionCalled", "matches": 1 }
+      ]
+    }
+  ]
+}
+```
+
+| Field | Type | Description |
+|---|---|---|
+| `contracts` | array | One entry per enabled contract polled in the cycle |
+| `contracts[].label` | string | Contract label from config |
+| `contracts[].contract_id` | string | Contract address |
+| `contracts[].network` | string | `mainnet`, `testnet`, or `futurenet` |
+| `contracts[].transactions` | integer | Number of transactions fetched for the contract |
+| `contracts[].rules` | array | One entry per configured rule |
+| `contracts[].rules[].rule_type` | string | Rule variant name (e.g. `LargeTransfer`) |
+| `contracts[].rules[].matches` | integer | Number of transactions that matched this rule |
+
+### Horizon request budget
+
+`horizon_max_requests_per_minute` (top-level config key) caps the total number of Horizon
+requests TxWatch issues across all contracts, using a shared token bucket with a small burst
+allowance. When Horizon answers `429`, the global poll interval is stretched multiplicatively
+(bounded) and the bucket capacity is temporarily reduced; both recover gradually once
+Horizon returns `200`s. The stretched interval is logged and each rate-limit response is
+counted in `txwatch_horizon_rate_limits_total`. The value must be at least the documented
+floor; see [docs/configuration.md](docs/configuration.md).
+
+### Secrets in config
+
+Never inline webhook secrets in config files. Use environment interpolation instead:
+
+```toml
+webhook_secret = "${TXWATCH_WEBHOOK_SECRET}"
+```
+
+`config/schema.json` marks `webhook_secret` as write-only/secret and points at `${VAR}`
+interpolation. A CI lint rejects high-entropy literals in fields named `*secret*`/`*token*`
+in fixtures and docs, except documented placeholders.
 
 ---
 
