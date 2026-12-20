@@ -234,6 +234,19 @@ enum Command {
         output: PathBuf,
     },
 
+    /// Replay permanently failed webhook deliveries from the dead-letter file
+    ///
+    /// Exit codes: 0 = all entries replayed (or dry-run listed), 1 = one or more replays failed
+    ReplayDeadLetter {
+        /// Override the destination URL for every replayed entry
+        #[arg(long)]
+        url_override: Option<String>,
+
+        /// List queued entries without making any network calls
+        #[arg(long)]
+        dry_run: bool,
+    },
+
     /// Enumerate every alert rule variant with its parameters and validation bounds
     ///
     /// Exit codes: 0 = success, 1 = docs cross-check mismatch
@@ -823,6 +836,110 @@ async fn main() -> Result<()> {
                 None => {
                     println!("Test webhook delivered successfully to {} (unsigned)", url);
                 }
+            }
+            Ok(())
+        }
+
+        Command::ReplayDeadLetter { url_override, dry_run } => {
+            let cfg = AppConfig::from_file(&cli.config)
+                .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
+            let path = cfg.dead_letter_file.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "dead_letter_file is not configured; enable it in {} to use replay-dead-letter",
+                    cli.config.display()
+                )
+            })?;
+
+            if !path.exists() {
+                println!("No dead-letter entries at {}", path.display());
+                return Ok(());
+            }
+
+            let raw = std::fs::read_to_string(&path)
+                .with_context(|| format!("failed to read dead-letter file '{}'", path.display()))?;
+
+            let mut entries: Vec<(String, txwatch_notifier::DeadLetterEntry)> = Vec::new();
+            for (idx, line) in raw.lines().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<txwatch_notifier::DeadLetterEntry>(line) {
+                    Ok(entry) => entries.push((line.to_string(), entry)),
+                    Err(e) => warn!(line = idx + 1, error = %e, "skipping malformed dead-letter line"),
+                }
+            }
+
+            if entries.is_empty() {
+                println!("No dead-letter entries at {}", path.display());
+                return Ok(());
+            }
+
+            if dry_run {
+                println!("{} queued dead-letter entr{}:", entries.len(), if entries.len() == 1 { "y" } else { "ies" });
+                for (_, entry) in &entries {
+                    let target = url_override.as_deref().unwrap_or(&entry.url);
+                    println!(
+                        "  contract={} attempts={} first_attempt={} target={} last_error={}",
+                        entry.contract_id,
+                        entry.attempts,
+                        entry.first_attempt_iso,
+                        target,
+                        entry.last_error
+                    );
+                }
+                return Ok(());
+            }
+
+            let client = build_client(Duration::from_secs(15))
+                .context("failed to build HTTP client")?;
+
+            let mut remaining: Vec<String> = Vec::new();
+            let mut replayed = 0usize;
+            let mut failed = 0usize;
+
+            for (line, entry) in entries {
+                let target = url_override.as_deref().unwrap_or(&entry.url);
+                // Reuse the original transport settings (secret) when the contract is still configured.
+                let secret = cfg
+                    .contracts
+                    .iter()
+                    .find(|c| c.contract_id == entry.contract_id)
+                    .and_then(|c| c.webhook_secret.as_ref())
+                    .map(|s| s.expose_secret().to_owned());
+
+                match send_webhook_once(&client, target, &entry.payload, secret.as_deref()).await {
+                    Ok(()) => {
+                        replayed += 1;
+                        info!(contract = %entry.contract_id, url = %target, "dead-letter entry replayed");
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        warn!(contract = %entry.contract_id, url = %target, error = %e, "dead-letter replay failed; retaining entry");
+                        remaining.push(line);
+                    }
+                }
+            }
+
+            // Atomically rewrite the dead-letter file with only the entries that failed.
+            let tmp_path = path.with_extension("jsonl.tmp");
+            let mut contents = String::new();
+            for line in &remaining {
+                contents.push_str(line);
+                contents.push('\n');
+            }
+            std::fs::write(&tmp_path, contents)
+                .with_context(|| format!("failed to write temporary dead-letter file '{}'", tmp_path.display()))?;
+            std::fs::rename(&tmp_path, &path)
+                .with_context(|| format!("failed to replace dead-letter file '{}'", path.display()))?;
+
+            println!(
+                "Replayed {} dead-letter entr{}, {} retained",
+                replayed,
+                if replayed == 1 { "y" } else { "ies" },
+                failed
+            );
+            if failed > 0 {
+                return Err(anyhow::anyhow!("{} dead-letter entr{} failed to replay", failed, if failed == 1 { "y" } else { "ies" }));
             }
             Ok(())
         }

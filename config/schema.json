@@ -29,6 +29,24 @@
         "null"
       ]
     },
+    "dead_letter_file": {
+      "description": "Optional path to a JSONL dead-letter file for webhook deliveries that permanently failed after exhausting retries (Issue #634). Each line records the payload, target URL, contract id, first attempt timestamp, attempt count and last error so entries can be replayed with `txwatch replay-dead-letter`. Default: disabled (null).",
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "dead_letter_max_bytes": {
+      "description": "Maximum size in bytes of the dead-letter file before it is rotated/truncated (Issue #634). Rotation is logged. Default: 10485760 (10 MiB).",
+      "default": 10485760,
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    },
     "horizon_startup_check": {
       "description": "Run an optional Horizon connectivity probe at startup (Issue #380). Warn-only: a failed probe never aborts the poller. Default: false.",
       "default": false,
@@ -170,12 +188,28 @@
           }
         },
         {
-          "description": "Fires when a transfer of at least the threshold occurs. Specify either `threshold_stroops` (raw stroops) or `threshold_xlm` (whole XLM, converted to stroops during validation); the two are mutually exclusive.",
+          "description": "Fires when a transfer of at least the threshold occurs. Specify either `threshold_stroops` (raw stroops) or `threshold_xlm` (whole XLM, converted to stroops during validation); the two are mutually exclusive. When `asset_code` is set, the threshold is evaluated against the summed amount of that asset instead of native XLM (Issue #630).",
           "type": "object",
           "required": [
             "type"
           ],
           "properties": {
+            "asset_code": {
+              "description": "Optional asset code (e.g. `USDC`) to evaluate the threshold against instead of native XLM (Issue #630).",
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "asset_issuer": {
+              "description": "Optional issuer account id disambiguating `asset_code` (Issue #630).",
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "threshold_stroops": {
               "default": null,
               "type": [
