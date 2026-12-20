@@ -335,3 +335,60 @@ fn schema_documents_rule_templates_and_expansion_target_shape() {
         "contract rules should document template reference expansion"
     );
 }
+
+#[test]
+fn schema_documents_optional_rule_name_and_round_trips_named_rule() {
+    let schema = schema();
+    let rule = &schema["definitions"]["AlertRule"];
+    let variants = rule
+        .get("oneOf")
+        .or_else(|| rule.get("anyOf"))
+        .and_then(Value::as_array)
+        .expect("rules should be described by tagged alternatives");
+    assert!(
+        !variants.is_empty(),
+        "AlertRule should have tagged alternatives"
+    );
+    for variant in variants {
+        let properties = variant["properties"]
+            .as_object()
+            .expect("each rule variant should have properties");
+        assert!(
+            properties.contains_key("name"),
+            "each AlertRule variant should expose the optional `name` property"
+        );
+        assert!(
+            !required_fields(variant).contains("name"),
+            "`name` should be optional on every AlertRule variant"
+        );
+        assert_eq!(
+            properties["name"]["type"], "string",
+            "`name` should be a string property"
+        );
+    }
+
+    let toml = r#"
+[[contracts]]
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+label = "escrow"
+network = "testnet"
+webhook_url = "https://example.invalid/hook"
+
+[[contracts.rules]]
+type = "AnyTransaction"
+name = "Escrow admin drain watch"
+"#;
+    let parsed: AppConfig = toml::from_str(toml).expect("named rule TOML should validate");
+    let rule = &parsed.contracts[0].rules[0];
+    assert_eq!(rule.name(), Some("Escrow admin drain watch"));
+
+    let exported = serde_json::to_value(&parsed).expect("config should serialize");
+    let exported_rule = &exported["contracts"][0]["rules"][0];
+    assert_eq!(exported_rule["name"], json!("Escrow admin drain watch"));
+    let round_tripped: AppConfig =
+        serde_json::from_value(exported).expect("exported config should deserialize");
+    assert_eq!(
+        round_tripped.contracts[0].rules[0].name(),
+        Some("Escrow admin drain watch")
+    );
+}

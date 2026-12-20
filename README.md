@@ -429,6 +429,22 @@ webhook_url = "https://hooks.example.com/my-webhook"
 
 See [docs/alert-rules.md](docs/alert-rules.md) for full details.
 
+### `MultiSigThreshold` signer counting
+
+`MultiSigThreshold` fires when the number of signature entries attached to a transaction
+envelope is greater than `min_signers`. The count is derived from the envelope XDR:
+
+- **Plain (non-fee-bump) envelopes:** all top-level signature entries on the transaction
+  envelope are counted.
+- **Fee-bump envelopes:** the outer fee-bump envelope is unwrapped and the signature entries
+  of the **inner transaction** are counted, plus the fee-bump signer itself (the outer
+  envelope's signature entry). Soroban authorization entries attached to the inner
+  transaction's operations are also traversed, and their signatures are included in the
+  count.
+- **Malformed, truncated, or over-long envelopes** (beyond `MAX_ENVELOPE_BYTES`) yield no
+  count (`None`) and are logged at debug level with the byte length; the rule does not fire.
+=======
+
 ---
 
 ## Webhook payload
@@ -440,6 +456,7 @@ See [docs/alert-rules.md](docs/alert-rules.md) for full details.
   "network":          "testnet",
   "rule_type":        "LargeTransfer",
   "rule_triggered":   "LargeTransfer(>=10000XLM)",
+  "rule_name":        "Escrow admin drain watch",
   "transaction_hash": "abc123...",
   "function_name":    "transfer",
   "function_names":   ["transfer"],
@@ -464,6 +481,11 @@ See [docs/alert-rules.md](docs/alert-rules.md) for full details.
 > is a JSON object mapping string keys to string values, copied from the contract's
 > `tags` config and useful for routing and filtering in downstream systems.
 
+> **Note:** `rule_name` is the optional human-readable `name` configured on the rule
+> (max 60 characters, unique within a contract). It is echoed for every rule variant and is
+> `null` when the rule has no `name` configured. Use it to route alerts (e.g. to a specific
+> Slack channel) or to group alert history by rule instance rather than by rule type.
+
 **Webhook headers:**
 - `Content-Type: application/json`
 - `Content-Length: <length of JSON body in bytes>`
@@ -471,6 +493,63 @@ See [docs/alert-rules.md](docs/alert-rules.md) for full details.
 - `X-TxWatch-Idempotency-Key: {contract_id}:{transaction_hash}:{rule_type}` (unique key per contract, transaction, and rule)
 - `X-TxWatch-Signature: sha256=<hmac>` (optional, only when `webhook_secret` is configured — HMAC-SHA256 of the request body)
 - `Content-Encoding: gzip` (optional, only when `webhook_compress = true` — the body is gzip-compressed before signing)
+
+### Batched webhook payload
+
+When `batch_alerts_per_tx = true` is set on a contract, all rules that matched the same
+transaction are delivered in a **single** POST instead of one POST per rule. The batched
+body groups the per-rule payloads under `rules_triggered`:
+
+```json
+{
+  "label":            "My Escrow Contract",
+  "contract_id":      "CAAA...",
+  "network":          "testnet",
+  "transaction_hash": "abc123...",
+  "rule_count":       2,
+  "rules_triggered": [
+    {
+      "rule_type":      "LargeTransfer",
+      "rule_triggered": "LargeTransfer(>=10000XLM)",
+      "rule_name":      "Escrow admin drain watch",
+      "amount_xlm":     15000,
+      "amount_stroops": 150000000000
+    },
+    {
+      "rule_type":      "AdminFunctionCalled",
+      "rule_triggered": "AdminFunctionCalled(set_admin)",
+      "rule_name":      null,
+      "function_name":  "set_admin"
+    }
+  ]
+}
+```
+
+| Field | Type | Description |
+|---|---|---|
+| `label` | string | Contract label from config |
+| `contract_id` | string | Contract address |
+| `network` | string | `mainnet`, `testnet`, or `futurenet` |
+| `transaction_hash` | string | Hash of the transaction that triggered the batch |
+| `rule_count` | integer | Number of entries in `rules_triggered` |
+| `rules_triggered` | array | One member payload per matched rule, each carrying the same fields as the single-payload body (including `rule_type`, `rule_triggered`, and `rule_name`) |
+
+**Batched webhook headers:**
+
+- `Content-Type: application/json`
+- `Content-Length: <length of JSON body in bytes>`
+- `X-TxWatch-Version: <package version>`
+- `X-TxWatch-Idempotency-Key: {contract_id}:{transaction_hash}:batch[{rule_count}]` — a
+  batch-specific key, distinct from any single-rule key (`{contract_id}:{transaction_hash}:{rule_type}`).
+  It is deterministic: retrying the same batch produces the identical key, so receivers can
+  deduplicate retried batches as a unit.
+- `X-TxWatch-Signature: sha256=<hmac>` (optional, only when `webhook_secret` is configured)
+- `Content-Encoding: gzip` (optional, only when `webhook_compress = true`)
+
+**Signature coverage for batches:** the signature is computed over the **entire batched
+request body** exactly as sent on the wire (the same raw-bytes rule as the single-payload
+contract above) — not over individual member payloads. When `webhook_compress = true`, the
+signature covers the compressed bytes, exactly as for single payloads.
 
 > **Security Note:** Webhook receivers must use constant-time comparison (e.g. `hmac.compare_digest` in Python or `crypto.timingSafeEqual` in Node.js) when validating `X-TxWatch-Signature` to protect against timing attacks. Naive equality (`==`) leaks timing information.
 

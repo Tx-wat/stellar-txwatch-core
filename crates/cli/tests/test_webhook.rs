@@ -763,6 +763,158 @@ fn test_reload_with_changed_tls_identity_presents_new_client_cert() {
     let _ = receiver.join();
 }
 
+/// Writes a config with `batch_alerts_per_tx = true` and two rules on one
+/// contract, pointing at `webhook_url`.
+fn write_batched_config(file_name: &str, webhook_url: &str) -> PathBuf {
+    let config = format!(
+        r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label                = "Batch Contract"
+contract_id          = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+network              = "testnet"
+webhook_url          = "{webhook_url}"
+batch_alerts_per_tx  = true
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#
+    );
+    let path = env::temp_dir().join(file_name);
+    fs::write(&path, config).unwrap();
+    path
+}
+
+/// Accepts `count` sequential HTTP requests on a loopback port, replying 200
+/// to each, and returns the lowercased headers and raw body of every request.
+fn spawn_multi_request_receiver(
+    count: usize,
+) -> (String, JoinHandle<Vec<(HashMap<String, String>, Vec<u8>)>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/webhook", listener.local_addr().unwrap());
+
+    let handle = thread::spawn(move || {
+        let mut requests = Vec::new();
+        for _ in 0..count {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut headers = HashMap::new();
+            let mut content_length = 0usize;
+
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let line = line.trim_end();
+                if line.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':') {
+                    let name = name.trim().to_ascii_lowercase();
+                    let value = value.trim().to_string();
+                    if name == "content-length" {
+                        content_length = value.parse().unwrap();
+                    }
+                    headers.insert(name, value);
+                }
+            }
+
+            let mut body = vec![0u8; content_length];
+            reader.read_exact(&mut body).unwrap();
+            reader
+                .get_mut()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .unwrap();
+            requests.push((headers, body));
+        }
+        requests
+    });
+
+    (url, handle)
+}
+
+#[test]
+fn test_batched_webhook_two_rules_on_one_transaction() {
+    let (url, receiver) = spawn_multi_request_receiver(2);
+    let cfg_path = write_batched_config("txwatch_test_batched_webhook.toml", &url);
+
+    // First delivery: a two-rule batch on a single transaction.
+    let first = run_test_webhook(&cfg_path, &url, &[]);
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "expected exit code 0 for batched delivery, stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&first.stdout),
+        String::from_utf8_lossy(&first.stderr)
+    );
+
+    // Retry of the same batch must produce the identical idempotency key.
+    let second = run_test_webhook(&cfg_path, &url, &[]);
+    assert_eq!(
+        second.status.code(),
+        Some(0),
+        "expected exit code 0 for retried batched delivery, stdout: {}, stderr: {}",
+        String::from_utf8_lossy(&second.stdout),
+        String::from_utf8_lossy(&second.stderr)
+    );
+
+    let requests = receiver.join().unwrap();
+    assert_eq!(requests.len(), 2, "expected two deliveries (initial + retry)");
+
+    let (headers, body) = &requests[0];
+    let key = headers
+        .get("x-txwatch-idempotency-key")
+        .expect("batched delivery must carry an idempotency key header");
+
+    let payload: serde_json::Value =
+        serde_json::from_slice(body).expect("batched body must be valid JSON");
+
+    let tx_hash = payload
+        .get("transaction_hash")
+        .and_then(|v| v.as_str())
+        .expect("batched body must include transaction_hash");
+
+    assert_eq!(
+        payload.get("rule_count").and_then(|v| v.as_u64()),
+        Some(2),
+        "batched body must report rule_count = 2, got: {payload}"
+    );
+
+    let rules = payload
+        .get("rules_triggered")
+        .and_then(|v| v.as_array())
+        .expect("batched body must include a rules_triggered array");
+    assert_eq!(
+        rules.len(),
+        2,
+        "rules_triggered must contain two members, got: {rules:?}"
+    );
+
+    let expected_key = format!(
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA:{tx_hash}:batch[2]"
+    );
+    assert_eq!(
+        key, &expected_key,
+        "batched idempotency key must be {{contract_id}}:{{transaction_hash}}:batch[rule_count]"
+    );
+    assert!(
+        !key.ends_with(":AnyTransaction"),
+        "batched key must be distinct from any single-rule key, got: {key}"
+    );
+
+    let retry_key = requests[1]
+        .0
+        .get("x-txwatch-idempotency-key")
+        .expect("retried batched delivery must carry an idempotency key header");
+    assert_eq!(
+        retry_key, key,
+        "retrying the same batch must produce the identical idempotency key"
+    );
+}
+
 #[test]
 fn test_reload_without_delivery_changes_does_not_rebuild_clients() {
     let (url, receiver) = spawn_receiver();
