@@ -1,4 +1,9 @@
-use std::{collections::BTreeSet, fs, path::PathBuf};
+use std::{
+    collections::BTreeSet,
+    fs,
+    path::PathBuf,
+    process::Command,
+};
 
 use serde_json::{json, Value};
 use txwatch_config::{AlertRule, AppConfig, Network};
@@ -195,5 +200,138 @@ fn schema_matches_committed_snapshot() {
         snapshot,
         "Configuration schema drift detected. Regenerate config/schema.json with: \
          cargo run --locked --quiet -p txwatch-config --example export_schema > config/schema.json"
+    );
+}
+
+/// Runs the `export_schema` example for the given feature flags and returns its stdout.
+fn export_schema_with_features(features: &[&str]) -> Vec<u8> {
+    let mut command = Command::new(env!("CARGO"));
+    command
+        .current_dir(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."))
+        .args([
+            "run",
+            "--locked",
+            "--quiet",
+            "-p",
+            "txwatch-config",
+            "--example",
+            "export_schema",
+        ]);
+    if features.is_empty() {
+        command.arg("--no-default-features");
+    } else {
+        command.args(["--all-features"]);
+    }
+    let output = command
+        .output()
+        .expect("schema export example should be runnable");
+    assert!(
+        output.status.success(),
+        "schema export failed with features {features:?}: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output.stdout
+}
+
+/// Issue #733: the schema artifact must be byte-identical regardless of which
+/// optional/default features are enabled. Divergence here means a schema-related
+/// path is gated behind a feature flag; gate schema generation identically across
+/// features instead of conditionally compiling schema types.
+///
+/// Local experiment to confirm this check catches drift: temporarily wrap a
+/// schema-visible field (e.g. `cursor_file` on `AppConfig`) in
+/// `#[cfg(feature = "some-optional-feature")]` so it only appears under
+/// `--all-features`, then run `cargo test -p txwatch-config --test schema
+/// schema_is_byte_identical_across_feature_extremes`. The test must fail with a
+/// byte-diff; revert the change afterwards.
+#[test]
+fn schema_is_byte_identical_across_feature_extremes() {
+    let minimal = export_schema_with_features(&[]);
+    let full = export_schema_with_features(&["all"]);
+    assert_eq!(
+        minimal, full,
+        "Schema export diverged between --no-default-features and --all-features builds. \
+         Schema-related paths must be gated identically across features so `txwatch schema` \
+         output is deterministic regardless of build mode."
+    );
+}
+
+#[test]
+fn schema_marks_webhook_secret_as_write_only_with_env_interpolation_guidance() {
+    let schema = schema();
+    let secret = &schema["definitions"]["WatchedContract"]["properties"]["webhook_secret"];
+
+    assert_eq!(
+        secret["type"], "string",
+        "webhook_secret should remain a string property"
+    );
+    assert_eq!(
+        secret["writeOnly"], true,
+        "webhook_secret must be annotated as write-only so schema consumers never display it"
+    );
+    assert_eq!(
+        secret["x-secret"], true,
+        "webhook_secret must carry the agreed secret annotation"
+    );
+    assert_eq!(
+        secret["format"], "env-interpolation",
+        "webhook_secret format should point at ${{VAR_NAME}} interpolation"
+    );
+
+    let description = secret["description"]
+        .as_str()
+        .expect("webhook_secret should document its secret semantics");
+    assert!(
+        description.contains("${VAR_NAME}"),
+        "webhook_secret description should document ${{VAR_NAME}} interpolation, got: {description}"
+    );
+    assert!(
+        description.to_lowercase().contains("secret"),
+        "webhook_secret description should explain that the value is a secret, got: {description}"
+    );
+    assert!(
+        secret.get("examples").is_none(),
+        "webhook_secret must not document example values that could look like real secrets"
+    );
+}
+
+#[test]
+fn schema_documents_rule_templates_and_expansion_target_shape() {
+    let schema = schema();
+    let properties = schema["properties"]
+        .as_object()
+        .expect("AppConfig should have properties");
+    assert!(
+        properties.contains_key("rule_templates"),
+        "schema should document the top-level rule_templates map"
+    );
+    assert!(
+        !required_fields(&schema).contains("rule_templates"),
+        "rule_templates should be optional"
+    );
+    assert_eq!(
+        schema["properties"]["rule_templates"]["type"],
+        "object",
+        "rule_templates should be a named map"
+    );
+    assert_eq!(
+        schema["properties"]["rule_templates"]["additionalProperties"]["$ref"],
+        "#/definitions/AlertRule",
+        "rule_templates values should be AlertRule definitions"
+    );
+
+    let contract = &schema["definitions"]["WatchedContract"];
+    let rules = &contract["properties"]["rules"];
+    assert_eq!(
+        rules["type"], "array",
+        "contract rules should remain an array of effective rules"
+    );
+    assert_eq!(
+        rules["items"]["$ref"], "#/definitions/AlertRule",
+        "contract rules should expand to AlertRule entries"
+    );
+    assert!(
+        rules.get("description").is_some(),
+        "contract rules should document template reference expansion"
     );
 }

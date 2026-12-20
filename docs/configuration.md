@@ -66,13 +66,47 @@ carriage returns, or line feeds.
 See [CONTRIBUTING.md](../CONTRIBUTING.md#configuration-schema) to regenerate the
 committed schema after configuration changes.
 
+### Schema determinism across feature configurations
+
+The output of `txwatch schema` must be **byte-identical** regardless of which
+Cargo features are enabled. The schema subcommand and the export example depend
+on `schemars` types compiled into the config crate, so any schema-related path
+must be gated identically across feature combinations. A full-feature CI build
+and a minimal release binary must produce the same document.
+
+CI enforces this in the feature-matrix job: the schema export is executed under
+both feature extremes (default/all features and `--no-default-features`) and the
+two outputs are compared byte-wise. Any divergence fails the job with guidance
+to gate schema generation identically across features.
+
+To reproduce the check locally:
+
+```bash
+# Full-feature schema
+cargo run --features full -- schema > /tmp/schema-full.json
+
+# Minimal-feature schema
+cargo run --no-default-features -- schema > /tmp/schema-min.json
+
+diff -u /tmp/schema-full.json /tmp/schema-min.json
+```
+
+To confirm the check catches drift, deliberately break feature gating (for
+example, wrap a schema-relevant field or type in a `#[cfg(feature = "...")]`
+attribute so it is only present in one configuration), rebuild both variants,
+and re-run the commands above. The `diff` must report a difference; revert the
+change afterwards. If the diff is empty when you expected a difference, the
+feature gating is not actually affecting the exported schema and the test is
+not exercising the intended path.
+
 ## Top-level options
 
 | Key | Type | Description |
 | --- | --- | --- |
 | `poll_interval_seconds` | integer | How often the poller checks for new transactions. |
-| `horizon_url` | string (optional) | Base URL of the Horizon server to poll. Defaults to the public Horizon endpoint for the network. |
+| `horizon_url` | string (optional) | Base URL of the Horizon server to poll. Defaults to the public Horizon endpoint for the network. Must be an `http://` or `https://` URL with a bare host (optional port) and no path, query, or fragment. See [Horizon URL overrides](#horizon-url-overrides). |
 | `horizon_startup_check` | boolean (optional) | When `true`, probe Horizon connectivity once at startup. The check is warn-only: failures are logged and never abort startup (default: `false`). |
+| `horizon_max_requests_per_minute` | integer (optional) | Shared client-side request budget for all Horizon requests, in requests per minute. Must be at least `60` (the minimum sane floor). When unset, no shared budget is applied. See [Horizon request budget](#horizon-request-budget). |
 | `http_user_agent` | string (optional) | Custom HTTP User-Agent header for Horizon requests (default: `txwatch/<version>`). |
 | `webhook_timeout_seconds` | integer (optional) | Timeout for each webhook delivery attempt, in seconds (default: `15`). Applies to all webhook deliveries, including contracts using TLS or pinned-certificate clients. |
 | `max_alerts_per_cycle` | integer (optional) | Upper bound on the number of alerts dispatched per polling cycle (default: `100`). |
@@ -80,6 +114,32 @@ committed schema after configuration changes.
 | `allow_internal_webhook_urls` | boolean (optional) | Global opt-in that allows webhook URLs resolving to internal/private addresses. Can be overridden per contract (default: `false`). |
 | `tls` | table (optional) | TLS settings for the webhook HTTP client. See [TLS settings](#tls-settings). |
 | `webhook_tls_cert_pem` | string (optional) | Path to a PEM-encoded client certificate (or CA bundle) used for webhook TLS connections. |
+
+### Horizon request budget
+
+Per-contract polling is capped by a concurrency semaphore, but total request
+volume is otherwise unbounded. Set `horizon_max_requests_per_minute` to share a
+single token bucket across every contract, so a burst cycle cannot fan out one
+request per contract at once:
+
+```toml
+horizon_max_requests_per_minute = 120
+```
+
+Behavior:
+
+- Every Horizon request (across all contracts and networks) consumes one token
+  from a shared bucket that refills at the configured rate. A small burst
+  allowance lets short cycles proceed without waiting.
+- The value is validated at `validate` time; values below the floor of `60`
+  requests per minute are rejected.
+- When Horizon answers `429 Too Many Requests`, TxWatch stretches the global
+  polling cycle interval multiplicatively (bounded by an upper limit) and
+  temporarily shrinks the token bucket capacity, then recovers gradually as
+  Horizon answers `200` again. Once requests succeed, the interval returns to
+  the configured `poll_interval_seconds`.
+- Stretched intervals are logged, and each rate-limited response is counted in
+  the `txwatch_horizon_rate_limits_total` metric.
 
 ### TLS settings
 
@@ -114,7 +174,7 @@ independent: `rules`, `webhook_url`, and `network` apply only to that contract.
 | `webhook_timeout_seconds` | no | Per-contract override of the webhook delivery timeout, in seconds. Falls back to the top-level `webhook_timeout_seconds` (default: `15`). |
 | `max_alerts_per_minute` | no | Per-contract alert rate limit, in alerts per minute. When unset, no per-contract limit is applied (only the global `max_alerts_per_cycle` applies). See [Alert rate limiting](#alert-rate-limiting). |
 | `alert_cooldown_secs` | no | Suppress repeated alerts with the same rule type for this many seconds. Unset disables cooldown; cooldown state is in-memory and resets when TxWatch restarts. |
-| `cursor_alias` | no | Former `label` of this contract, used to migrate the persisted cursor when a contract is renamed. See [Migrating cursors for renamed contracts](#migrating-cursors-for-renamed-contracts). |
+| `cursor_alias` | no | Former `label` of this contract, used to migrate the persisted cursor when a contract is renamed or redeployed under a new id. See [Migrating cursors for renamed contracts](#migrating-cursors-for-renamed-contracts). |
 | `tags` | array of strings (optional) | Arbitrary labels attached to this contract, included in alert payloads for routing/filtering. |
 
 ### Alert rate limiting
@@ -154,6 +214,43 @@ one rule type does not suppress another. Cooldown timestamps are kept in memory
 and reset when TxWatch restarts. Cooldown begins when delivery is attempted, even
 if the webhook ultimately fails; dry-run matches do not start a cooldown.
 
+### Suppression evaluation order
+
+When several suppression mechanisms could apply to the same alert, TxWatch
+evaluates them in this fixed order:
+
+1. **Cooldown** — if the rule type is still inside its `alert_cooldown_secs`
+   window, the alert is suppressed and counted under the cooldown reason.
+2. **Per-cycle cap** — if the global `max_alerts_per_cycle` budget for the
+   current polling cycle is exhausted, the alert is suppressed and counted under
+   the cap reason.
+3. **Rule filter** — the alert is matched against the contract's rules; alerts
+   that match no rule are not delivered.
+
+Because the cooldown check runs first, an alert suppressed by cooldown never
+consumes a per-cycle cap slot. Conversely, an alert suppressed by the per-cycle
+cap **does not start or extend its cooldown window**: since it was never
+delivered, the next cycle may deliver it normally once cap budget is available.
+Per-contract `max_alerts_per_minute` throttling is applied independently of this
+order and is attributed to its own suppression reason.
+
+### Horizon URL overrides
+
+The top-level `horizon_url` setting overrides the Horizon base URL used for
+polling. Overrides are validated at `validate` time:
+
+- The scheme must be `http` or `https`; other schemes (for example `ws://`) are
+  rejected with a validation error.
+- The URL must consist of a bare host with an optional port. Paths, query
+  strings, and fragments (for example `https://horizon.example.com/v1`) are
+  rejected.
+- An empty host is rejected.
+
+If the override's host differs from the network's official Horizon base (for
+example, a typo in the hostname), validation emits a warning so the divergence
+is visible before monitoring starts. A valid custom mirror on a different host is
+accepted, but still produces this warning.
+
 ### Migrating cursors for renamed contracts
 
 TxWatch persists a polling cursor per contract, keyed by the contract `label`.
@@ -161,10 +258,41 @@ If you rename a contract's `label`, the cursor for the old label is no longer
 found and polling restarts from "now", which can silently skip transactions
 that occurred between the last poll and the restart.
 
-To migrate the cursor when renaming a contract:
+`cursor_alias` solves the same problem for a **redeployed** contract: when a
+contract is redeployed with the same wasm but a new `contract_id`, the new id
+has no cursor of its own. Pointing `cursor_alias` at the old contract's label
+lets the new id inherit that cursor, so polling resumes from the last processed
+ledger instead of replaying history or skipping the deployment gap.
+
+#### Semantics
+
+- `cursor_alias` names another contract's `label` whose persisted cursor should
+  be adopted when this contract has no cursor of its own.
+- Adoption only happens when the cursor for `label` is missing. If a cursor
+  already exists for `label`, it always wins and `cursor_alias` is ignored.
+- The alias is a read-through fallback: the cursor is stored under the new
+  `label` once polling succeeds, so the old entry is never modified or deleted
+  by the migration.
+- Removing `cursor_alias` leaves all persisted cursors untouched; the contract
+  simply continues from the cursor stored under its own `label`.
+
+#### Validation rules
+
+`txwatch validate` rejects configurations where:
+
+- **Dangling alias** — `cursor_alias` references a label that does not exist in
+  the configuration (for example, a typo or a contract block that was removed).
+- **Alias collision** — two or more contracts claim the same `cursor_alias`
+  value, or a contract's `cursor_alias` equals its own `label`. Each alias may
+  be claimed by at most one contract so cursor handoff is unambiguous.
+
+#### Lifecycle
+
+To migrate the cursor when renaming or redeploying a contract:
 
 1. Note the contract's current (old) label, e.g. `Mainnet Vault`.
-2. Change `label` to the new name and set `cursor_alias` to the old label:
+2. Change `label` to the new name (and, for a redeployment, the new
+   `contract_id`) and set `cursor_alias` to the old label:
 
    ```toml
    [[contracts]]
@@ -179,6 +307,14 @@ To migrate the cursor when renaming a contract:
 4. Once the contract has polled successfully under the new label, remove the
    `cursor_alias` line and restart again. The alias is only needed for the
    first start after the rename.
+
+#### Persistence across restarts
+
+Cursors are written to disk keyed by `label`, so the handoff survives restarts:
+after the first successful poll under the new label, the adopted position is
+persisted under the new key. A subsequent restart (with or without
+`cursor_alias`) resumes from that persisted position rather than re-adopting
+the old cursor, so no transactions are replayed and none are skipped.
 
 ### Webhook Signature Verification Security Notice
 When verifying the `X-TxWatch-Signature` header, receivers **must** use constant-time comparison (e.g. `hmac.compare_digest` in Python or `crypto.timingSafeEqual` in Node.js) rather than naive string comparison (`==`). Standard equality operators leak timing information through byte-by-byte short-circuiting, exposing endpoints to timing attacks.

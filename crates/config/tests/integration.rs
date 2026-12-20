@@ -42,6 +42,112 @@ fn broken_toml_fixture_fails_with_meaningful_error() {
         "expected a validation failure, got: {}",
         msg
     );
+    assert!(
+        msg.contains("contract '"),
+        "validation failure should name the offending contract label, got: {}",
+        msg
+    );
+    assert!(
+        msg.contains("threshold_xlm"),
+        "validation failure should include the offending field path, got: {}",
+        msg
+    );
+}
+
+/// Assert that a validation error message follows the normalized
+/// `contract '<label>': <field>: <constraint>` pattern.
+fn assert_normalized_validation_error(msg: &str, label: &str, field: &str) {
+    let prefix = format!("contract '{}': {}:", label, field);
+    assert!(
+        msg.contains(&prefix),
+        "expected normalized validation error containing `{}`, got: {}",
+        prefix,
+        msg
+    );
+}
+
+#[test]
+fn rule_level_validation_failure_includes_contract_label_and_field_path() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+label = "treasury"
+threshold_xlm = 100
+webhook_rule_filter = ["not_a_real_rule"]
+"#;
+    let err = AppConfig::from_str(toml)
+        .expect_err("unknown webhook rule filter should fail validation");
+    let msg = err.to_string();
+
+    assert_normalized_validation_error(&msg, "treasury", "webhook_rule_filter");
+    assert!(
+        msg.contains("not_a_real_rule"),
+        "rule-level failure should retain the offending rule name, got: {}",
+        msg
+    );
+}
+
+#[test]
+fn tag_level_validation_failure_includes_contract_label_and_field_path() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+label = "treasury"
+threshold_xlm = 100
+tags = [""]
+"#;
+    let err = AppConfig::from_str(toml)
+        .expect_err("empty tag should fail validation");
+    let msg = err.to_string();
+
+    assert_normalized_validation_error(&msg, "treasury", "tags");
+}
+
+#[test]
+fn header_level_validation_failure_includes_contract_label_and_field_path() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+label = "treasury"
+threshold_xlm = 100
+headers = { "X-Bad Header" = "value" }
+"#;
+    let err = AppConfig::from_str(toml)
+        .expect_err("invalid header name should fail validation");
+    let msg = err.to_string();
+
+    assert_normalized_validation_error(&msg, "treasury", "headers");
+}
+
+#[test]
+fn validation_failure_without_explicit_label_falls_back_to_contract_id() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+threshold_xlm = 0
+"#;
+    let err = AppConfig::from_str(toml)
+        .expect_err("zero threshold should fail validation");
+    let msg = err.to_string();
+
+    assert_normalized_validation_error(
+        &msg,
+        "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+        "threshold_xlm",
+    );
+    assert!(
+        msg.contains("threshold_xlm must be > 0"),
+        "failure should retain the constraint text, got: {}",
+        msg
+    );
 }
 
 #[test]
@@ -235,5 +341,113 @@ fn watcher_debounces_rapid_writes() {
     assert!(
         extra.is_err(),
         "expected rapid writes to be debounced into a single reload event, got an extra event"
+    );
+}
+
+#[test]
+fn rule_template_reference_matches_inline_duplication() {
+    let inline_toml = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+threshold_xlm = 100
+rules = [
+  { name = "admin-watch", rule_type = "admin_call", enabled = true },
+  { name = "large-transfer", rule_type = "large_transfer", threshold_xlm = 500.0, enabled = true },
+]
+"#;
+    let template_toml = r#"
+poll_interval_seconds = 10
+
+[rule_templates]
+admin-watch = { name = "admin-watch", rule_type = "admin_call", enabled = true }
+large-transfer = { name = "large-transfer", rule_type = "large_transfer", threshold_xlm = 500.0, enabled = true }
+
+[[contracts]]
+id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+threshold_xlm = 100
+rules = ["admin-watch", "large-transfer"]
+"#;
+
+    let inline_cfg = AppConfig::from_str(inline_toml).expect("inline config should parse");
+    let template_cfg = AppConfig::from_str(template_toml).expect("template config should parse");
+
+    assert_eq!(
+        template_cfg.contracts[0].rules, inline_cfg.contracts[0].rules,
+        "template reference should expand to identical validated rules as inline duplication"
+    );
+}
+
+#[test]
+fn rule_template_mixed_inline_and_reference() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[rule_templates]
+admin-watch = { name = "admin-watch", rule_type = "admin_call", enabled = true }
+
+[[contracts]]
+id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+threshold_xlm = 100
+rules = [
+  "admin-watch",
+  { name = "large-transfer", rule_type = "large_transfer", threshold_xlm = 500.0, enabled = true },
+]
+"#;
+    let cfg = AppConfig::from_str(toml).expect("mixed inline/template config should parse");
+    assert_eq!(
+        cfg.contracts[0].rules.len(),
+        2,
+        "mixed inline and template rules should both be present"
+    );
+    assert_eq!(cfg.contracts[0].rules[0].name, "admin-watch");
+    assert_eq!(cfg.contracts[0].rules[1].name, "large-transfer");
+}
+
+#[test]
+fn unknown_rule_template_reference_errors_naming_contract() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+threshold_xlm = 100
+rules = ["does-not-exist"]
+"#;
+    let err = AppConfig::from_str(toml).expect_err("unknown template reference should fail");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"),
+        "error should name the offending contract, got: {}",
+        msg
+    );
+    assert!(
+        msg.contains("does-not-exist"),
+        "error should name the unknown template, got: {}",
+        msg
+    );
+}
+
+#[test]
+fn duplicate_rule_template_names_rejected() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[rule_templates]
+admin-watch = { name = "admin-watch", rule_type = "admin_call", enabled = true }
+admin-watch = { name = "admin-watch", rule_type = "admin_call", enabled = false }
+
+[[contracts]]
+id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+threshold_xlm = 100
+rules = ["admin-watch"]
+"#;
+    let err = AppConfig::from_str(toml).expect_err("duplicate template names should fail");
+    let msg = err.to_string();
+    assert!(
+        msg.to_lowercase().contains("duplicate") || msg.contains("admin-watch"),
+        "error should be labelled for duplicate template names, got: {}",
+        msg
     );
 }

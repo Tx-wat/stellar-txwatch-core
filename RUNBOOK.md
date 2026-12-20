@@ -54,7 +54,36 @@ If rate limits persist, increase `poll_interval_seconds`, reduce shared
 traffic, or switch to an endpoint with a larger quota. Check that each contract
 is catching up after the change.
 
+## Partial page-processing failures (recovery window)
+
+TxWatch collects all pages of a poll cycle before processing any transaction,
+while the cursor advances per transaction as each one is processed. A failure
+mid-batch therefore leaves a recovery window:
+
+- **Cursor state after failure.** The in-memory cursor stays at the last
+  transaction that was actually processed. Transactions on pages that were
+  fetched but not yet processed are not cursor-recorded.
+- **Retry behaviour.** On the next poll the cycle restarts from the recorded
+  cursor, so the continuation pages are re-fetched and their transactions are
+  processed again. Transactions from pages that were already processed before
+  the failure are not re-fetched.
+- **Duplicate window.** A failure on page 2 or later (fetch, enrichment, or
+  webhook delivery mid-page) means transactions on the failed page may be
+  processed twice after recovery. Deduplicate alerts using the idempotency key
+  and reconcile against the delivery log.
+- **Skip window.** If the process crashes after the cursor is persisted but
+  before the transaction's webhook is delivered, that transaction is not
+  re-processed on restart. Reconcile missed alerts separately, as with webhook
+  delivery failures.
+
+This is a known interim behaviour. Incremental per-page processing (advance
+and process each page before fetching the continuation page) removes the
+duplicate window; until it is fully rolled out, treat any mid-batch failure as
+a potential source of duplicate alerts and check the delivery log for the
+affected contract and time range.
+
 ## Config reload
+=======
 
 1. Edit a copy of the active TOML and run `txwatch --config /path/to/copy.toml validate`.
    Run it with the same environment variables as the service.
@@ -80,3 +109,42 @@ are case-insensitive. For a rule that fires when a function occurs at least
 three times in one transaction, configure
 `{ type = "FunctionCallCount", function_name = "transfer", min_count = 3 }`.
 Function names match case exactly.
+
+## Operational endpoints
+
+TxWatch exposes its operational endpoints on a single listener configured with
+`--ops-addr` (for example `--ops-addr 0.0.0.0:9090`). One port is simpler to
+allow through container and network policies than several, and all endpoints
+share the same lifecycle and graceful shutdown as the poll loop.
+
+| Path | Purpose | Notes |
+| --- | --- | --- |
+| `/metrics` | Prometheus metrics scrape | Only served when the binary is built with the metrics feature; otherwise returns 404. |
+| `/stream` | Server-Sent Events stream of alerts | Long-lived connection; see below. |
+| `/health` | Liveness/readiness probe | Reserved for a future release; not yet served. |
+
+### Auth rules
+
+- `/metrics` and `/stream` are unauthenticated. Bind `--ops-addr` to a private
+  interface or loopback and restrict access with network policy or a reverse
+  proxy; do not expose the listener to the public internet.
+- `/stream` is read-only and emits the same alert payloads as webhooks. Treat
+  the port as sensitive: anyone who can reach it can observe alert contents.
+- No endpoint accepts credentials or mutates state. Webhook credentials and
+  `webhook_headers` are never exposed through the operational listener.
+
+### Shutdown behaviour
+
+The operational listener is wired to the same shutdown signal as the poll
+loop. On shutdown TxWatch stops accepting new connections, lets in-flight
+requests finish (including an SSE write already in progress), and then closes
+the socket. Clients should reconnect to `/stream` after a restart and resume
+from the last event ID they processed.
+
+### Legacy flags
+
+`--metrics-addr` (metrics listener) and `--stream-addr` (SSE listener) are
+deprecated but still supported. They start separate listeners with their own
+lifecycles and are marked deprecated in `txwatch --help`. Prefer `--ops-addr`;
+do not combine it with the legacy flags in new deployments.
+=======

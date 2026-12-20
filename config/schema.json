@@ -85,6 +85,17 @@
       "format": "uint64",
       "minimum": 0.0
     },
+    "rule_templates": {
+      "description": "Named, reusable rule sets (Issue #735). Each key is a template name and each value is a list of rules. Contracts reference templates by name inside their `rules` array (e.g. `rules = [\"admin-watch\"]`), optionally mixed with inline rule objects. References are expanded before per-rule validation; unknown references are rejected with an error naming the contract, and duplicate template names are rejected.",
+      "default": {},
+      "type": "object",
+      "additionalProperties": {
+        "type": "array",
+        "items": {
+          "$ref": "#/definitions/AlertRule"
+        }
+      }
+    },
     "webhook_timeout_seconds": {
       "description": "Webhook delivery timeout in seconds (Issue #462). Applies to every contract unless overridden by a contract's own `webhook_timeout_seconds`. Defaults to 15 seconds for backward compatibility.",
       "default": 15,
@@ -467,9 +478,18 @@
           "$ref": "#/definitions/Network"
         },
         "rules": {
+          "description": "Rules for this contract. Each entry is either an inline rule object or a string naming a template defined in the top-level `[rule_templates]` map (Issue #735). Template references are expanded into their rules before validation, so the effective rules list is always a list of `AlertRule` objects; that expanded list remains the runtime truth.",
           "type": "array",
           "items": {
-            "$ref": "#/definitions/AlertRule"
+            "oneOf": [
+              {
+                "$ref": "#/definitions/AlertRule"
+              },
+              {
+                "description": "Name of a rule template defined in the top-level `[rule_templates]` map. Expanded to the template's rules during validation.",
+                "type": "string"
+              }
+            ]
           }
         },
         "tags": {
@@ -516,11 +536,15 @@
           }
         },
         "webhook_secret": {
-          "description": "Optional secret sent as X-TxWatch-Secret header on every webhook POST. Supports `${ENV_VAR}` interpolation (e.g. `webhook_secret = \"${MY_SECRET}\"`).",
+          "description": "Optional secret sent as X-TxWatch-Secret header on every webhook POST. SECRET / WRITE-ONLY: this value must never be displayed, logged, or echoed back by schema consumers. Load it via environment interpolation instead of inlining a literal, e.g. `webhook_secret = \"${MY_SECRET}\"`.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "format": "env-interpolated-secret",
+          "writeOnly": true,
+          "x-secret": true,
+          "x-env-interpolation": "${VAR_NAME}"
         },
         "webhook_timeout_seconds": {
           "description": "Per-contract webhook delivery timeout in seconds (Issue #462). Unset means the global `webhook_timeout_seconds` applies.",
