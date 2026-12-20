@@ -28,6 +28,24 @@ disables the private-address check and should be limited to trusted networks.
 Custom webhook header values reject all control characters to prevent
 CRLF/header injection.
 
+## Container healthcheck
+
+The default `txwatch healthcheck` verifies PID 1. If this deployment enables
+the metrics or SSE listener, also supply its container-local loopback address:
+
+```bash
+txwatch healthcheck \
+  --metrics-addr 127.0.0.1:9100 \
+  --stream-addr 127.0.0.1:8088
+```
+
+The equivalent `TXWATCH_HEALTHCHECK_METRICS_ADDR` and
+`TXWATCH_HEALTHCHECK_STREAM_ADDR` environment variables are supported by the
+Docker `HEALTHCHECK` invocation. The probe makes a short local TCP/HTTP request
+only; non-loopback addresses are rejected. `/metrics` must return HTTP 200.
+`/stream` may return 200 or an authorization response (401/403) when
+authentication is enabled.
+
 ## Horizon rate limiting (429)
 
 Check the contract and backoff duration in the warning log. TxWatch waits for

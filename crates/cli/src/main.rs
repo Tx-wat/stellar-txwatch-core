@@ -179,8 +179,16 @@ enum Command {
         output: OutputFormat,
     },
 
-    /// Check that the container's PID 1 process is alive
-    Healthcheck,
+    /// Check PID 1 and optionally verify enabled local HTTP endpoints
+    Healthcheck {
+        /// Local address of the expected Prometheus /metrics endpoint
+        #[arg(long, env = "TXWATCH_HEALTHCHECK_METRICS_ADDR")]
+        metrics_addr: Option<std::net::SocketAddr>,
+
+        /// Local address of the expected SSE /stream endpoint
+        #[arg(long, env = "TXWATCH_HEALTHCHECK_STREAM_ADDR")]
+        stream_addr: Option<std::net::SocketAddr>,
+    },
 
     /// Send a test webhook payload to a URL and exit
     ///
@@ -389,6 +397,78 @@ fn check_container_process() -> Result<()> {
     Ok(())
 }
 
+const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn read_local_http_status(addr: std::net::SocketAddr, path: &str) -> Result<u16> {
+    if !addr.ip().is_loopback() {
+        anyhow::bail!(
+            "healthcheck endpoint {} must use a loopback address, got {}",
+            path,
+            addr
+        );
+    }
+
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut socket = tokio::time::timeout(HEALTHCHECK_TIMEOUT, tokio::net::TcpStream::connect(addr))
+        .await
+        .with_context(|| format!("timed out connecting to {} at {}", path, addr))?
+        .with_context(|| format!("could not connect to {} at {}", path, addr))?;
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        path
+    );
+    tokio::time::timeout(HEALTHCHECK_TIMEOUT, socket.write_all(request.as_bytes()))
+        .await
+        .with_context(|| format!("timed out sending healthcheck request to {}", path))?
+        .with_context(|| format!("failed to send healthcheck request to {}", path))?;
+
+    let mut reader = BufReader::new(socket);
+    let mut status_line = String::new();
+    let bytes_read = tokio::time::timeout(HEALTHCHECK_TIMEOUT, reader.read_line(&mut status_line))
+        .await
+        .with_context(|| format!("timed out waiting for {} response", path))?
+        .with_context(|| format!("failed to read {} response", path))?;
+    if bytes_read == 0 {
+        anyhow::bail!("{} endpoint at {} closed without an HTTP response", path, addr);
+    }
+
+    status_line
+        .split_whitespace()
+        .nth(1)
+        .with_context(|| format!("{} endpoint returned a malformed HTTP status line", path))?
+        .parse()
+        .with_context(|| format!("{} endpoint returned a malformed HTTP status", path))
+}
+
+async fn check_health_endpoints(
+    metrics_addr: Option<std::net::SocketAddr>,
+    stream_addr: Option<std::net::SocketAddr>,
+) -> Result<()> {
+    if let Some(addr) = metrics_addr {
+        let status = read_local_http_status(addr, "/metrics").await?;
+        if status != 200 {
+            anyhow::bail!(
+                "healthcheck failed: /metrics at {} returned HTTP {}",
+                addr,
+                status
+            );
+        }
+    }
+
+    if let Some(addr) = stream_addr {
+        let status = read_local_http_status(addr, "/stream").await?;
+        if status != 200 && !matches!(status, 401 | 403) {
+            anyhow::bail!(
+                "healthcheck failed: /stream at {} returned HTTP {}",
+                addr,
+                status
+            );
+        }
+    }
+
+    Ok(())
+}
+
 fn load_config(path: &Path) -> Result<AppConfig> {
     let config_error = match AppConfig::from_file(path) {
         Ok(config) => return Ok(config),
@@ -458,6 +538,14 @@ async fn main() -> Result<()> {
     }
 
     match cli.command {
+        Command::Schema => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&AppConfig::json_schema())?
+            );
+            Ok(())
+        }
+
         Command::Validate { check_webhooks, check_contracts, output } => {
             let cfg = load_config(&cli.config)
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
@@ -519,6 +607,14 @@ async fn main() -> Result<()> {
                 }
             }
             Ok(())
+        }
+
+        Command::Healthcheck {
+            metrics_addr,
+            stream_addr,
+        } => {
+            check_container_process()?;
+            check_health_endpoints(metrics_addr, stream_addr).await
         }
 
         Command::TestWebhook { url, label, secret, timeout } => {

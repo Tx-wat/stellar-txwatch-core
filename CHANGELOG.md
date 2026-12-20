@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Optional loopback HTTP checks for metrics and SSE endpoints in `txwatch healthcheck` (#697)
 - DNS-pinned webhook clients and strict control-character validation for custom headers (#700)
 - Source excerpts and caret locations for span-bearing TOML configuration errors (#701)
 - JSON Schema export with `txwatch schema` and a CI check for configuration schema drift (#522)
