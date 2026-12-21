@@ -385,6 +385,7 @@ fn validate_json(cfg: &AppConfig) -> serde_json::Value {
         "valid": true,
         "poll_interval_seconds": cfg.poll_interval_seconds,
         "contracts": contracts,
+        "rule_lint_findings": cfg.rule_lint_findings(),
     })
 }
 
@@ -703,6 +704,14 @@ impl fmt::Display for ValidateSummary<'_> {
                 c.network.explorer_base_url(),
                 c.contract_id
             )?;
+            writeln!(f)?;
+        }
+        let lint_findings = cfg.rule_lint_findings();
+        if !lint_findings.is_empty() {
+            writeln!(f, "  Rule-set lint warnings:")?;
+            for finding in &lint_findings {
+                writeln!(f, "    - {}", finding)?;
+            }
             writeln!(f)?;
         }
         Ok(())
