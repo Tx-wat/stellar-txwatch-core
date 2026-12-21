@@ -1958,6 +1958,97 @@ mod tests {
 
     // ── Issue #541: TimeWindow wrapping LargeTransfer ────────────────────────
 
+    /// Issue #724: audit test verifying that AlertPayload field population
+    /// is consistent across all rule variants and both construction paths
+    /// (evaluate inline vs AlertPayload::new).
+    #[test]
+    fn parity_audit_all_rule_variants_populate_documented_fields() {
+        // Fully-populated fixture transaction with memo, source account, ledger,
+        // fees, and operation count set.
+        let mut tx = make_tx(true, &["transfer", "withdraw"], Some(150_000_000_000));
+        tx.fee_charged_stroops = Some(1_000);
+        tx.operation_count = Some(5);
+        tx.memo_type = Some("text".into());
+        tx.memo = Some("transaction-id".into());
+        tx.ledger_sequence = Some(50_000_000);
+        tx.source_account = Some("GBUQWP3BOUZX34ULNQG23RQ6F4BVWCIYU2ISTAD5HLHEBDN34UV5DCJH".into());
+
+        let ctx = PayloadContext {
+            label: "Test Contract",
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            network: &Network::Testnet,
+            horizon_base: "https://horizon-testnet.stellar.org",
+            explorer_base: "https://stellar.expert/explorer/testnet",
+            tags: None,
+        };
+
+        // For each rule variant, build payloads via both construction paths
+        // and assert field equality.
+        let all_rules = vec![
+            AlertRule::AnyTransaction,
+            AlertRule::TransactionFailed,
+            AlertRule::InsufficientFunds,
+            AlertRule::SorobanInvocation,
+            AlertRule::LargeTransfer { threshold_xlm: Some(100), threshold_stroops: None },
+            AlertRule::FunctionCalled { function_name: "transfer".into() },
+            AlertRule::FunctionCallCount { function_name: "transfer".into(), min_count: 1 },
+            AlertRule::AdminFunctionCalled { function_names: vec!["transfer".into()] },
+            AlertRule::HighFee { threshold_stroops: 100, threshold_xlm: None },
+            AlertRule::SourceAccountMatch { source_account: "GBUQWP3BOUZX34ULNQG23RQ6F4BVWCIYU2ISTAD5HLHEBDN34UV5DCJH".into() },
+            AlertRule::MultiSigThreshold { min_signers: 0 },
+            AlertRule::TimeWindow { hours_utc: "09:00-17:00".into(), weekdays: vec![], wrap_rule: None },
+            AlertRule::LedgerSequenceRange { from: 0, to: 100_000_000 },
+        ];
+
+        for rule in all_rules {
+            // Path 1: via AlertPayload::new()
+            let payload_via_new = AlertPayload::new(&ctx, &tx, &rule);
+
+            // Path 2: via evaluate() inline construction
+            let payloads_via_evaluate = evaluate(
+                ctx.label,
+                ctx.contract_id,
+                ctx.network,
+                ctx.horizon_base,
+                ctx.explorer_base,
+                &[rule.clone()],
+                None,
+                &tx,
+            );
+
+            // Ensure at least one payload was generated (the rule matched).
+            assert!(!payloads_via_evaluate.is_empty(), "rule {:?} should fire for the fixture tx", rule.rule_type());
+            let payload_via_evaluate = &payloads_via_evaluate[0];
+
+            // Assert full field equality between construction paths.
+            assert_eq!(
+                payload_via_new, payload_via_evaluate,
+                "field mismatch for rule {:?} between new() and evaluate() paths",
+                rule.rule_type()
+            );
+
+            // Verify documented fields are populated for the fixture (except rule-specific optionals).
+            assert_eq!(payload_via_new.label, "Test Contract");
+            assert_eq!(payload_via_new.contract_id, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+            assert_eq!(payload_via_new.contract_type, ContractType::Soroban);
+            assert_eq!(payload_via_new.network, Network::Testnet);
+            assert_eq!(payload_via_new.transaction_hash, "abc123");
+            assert_eq!(payload_via_new.function_names, vec!["transfer", "withdraw"]);
+            assert_eq!(payload_via_new.amount_xlm, Some(15_000));
+            assert_eq!(payload_via_new.amount_stroops, Some(150_000_000_000));
+            assert_eq!(payload_via_new.fee_charged_stroops, Some(1_000), "fee must always be populated from fixture");
+            assert_eq!(payload_via_new.operation_count, Some(5), "operation_count must always be populated from fixture");
+            assert_eq!(payload_via_new.memo_type, Some("text".into()), "memo_type must always be populated from fixture");
+            assert_eq!(payload_via_new.memo, Some("transaction-id".into()), "memo must always be populated from fixture");
+            assert_eq!(payload_via_new.ledger_sequence, Some(50_000_000), "ledger_sequence must always be populated from fixture");
+            assert_eq!(
+                payload_via_new.source_account,
+                Some("GBUQWP3BOUZX34ULNQG23RQ6F4BVWCIYU2ISTAD5HLHEBDN34UV5DCJH".into()),
+                "source_account must always be populated from fixture"
+            );
+        }
+    }
+
     #[test]
     fn time_window_with_large_transfer_wrap_fires_inside_hours() {
         use chrono::TimeZone;

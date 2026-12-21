@@ -786,6 +786,10 @@ pub struct WatchedContract {
     /// are expanded into the effective `rules` list during validation.
     pub rules: Vec<RuleEntry>,
     pub webhook_url: String,
+    /// Multiple webhook endpoints per contract with per-endpoint outcome tracking (Issue #727).
+    /// If provided, overrides webhook_url. If neither is provided, error on validation.
+    #[serde(default)]
+    pub webhook_urls: Vec<String>,
     /// Optional secret sent as X-TxWatch-Secret header on every webhook POST.
     /// Supports `${ENV_VAR}` interpolation (e.g. `webhook_secret = "${MY_SECRET}"`).
     /// Wrapped in [`SecretString`] so `{:?}` formatting never prints the value.
@@ -1529,6 +1533,11 @@ fn default_http_pool_max_idle_per_host() -> Option<usize> {
 
 fn default_http_tcp_keepalive_secs() -> Option<u64> {
     None
+}
+
+fn default_catchup_chunk_size() -> Option<u32> {
+    Some(500)
+}
 }
 
 fn deserialize_toml_with_field_context<'de, T>(raw: &'de str) -> Result<T>
