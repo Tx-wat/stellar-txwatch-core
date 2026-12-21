@@ -14,6 +14,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 use std::{fmt, fs, path::Path, path::PathBuf};
 use url::Url;
+use zeroize::Zeroizing;
 
 const MAX_LARGE_TRANSFER_THRESHOLD_XLM: u64 = 1_000_000_000;
 
@@ -4092,6 +4093,262 @@ webhook_url = "https://example.com/hook"
         let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
         assert!(out.contains("webhook secret loaded from env var TXWATCH_TEST_LOG_SECRET"), "got: {out}");
         assert!(!out.contains("super-secret-value"), "secret leaked: {out}");
+    }
+
+    // ── Issue #656: contracts_dir fragments ──────────────────────────────────
+
+    fn fragment_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "txwatch-fragments-{}-{}",
+            name,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn fragment_contract(label: &str, id: &str) -> String {
+        format!(
+            r#"
+            [[contracts]]
+            label = "{}"
+            contract_id = "{}"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#,
+            label, id
+        )
+    }
+
+    #[test]
+    fn contracts_dir_merges_fragments_after_inline_contracts_in_sorted_order() {
+        let dir = fragment_dir("merge");
+        let conf_d = dir.join("conf.d");
+        fs::create_dir_all(&conf_d).unwrap();
+        fs::write(
+            conf_d.join("20-second.toml"),
+            fragment_contract("Second", "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
+        )
+        .unwrap();
+        fs::write(
+            conf_d.join("10-first.toml"),
+            fragment_contract("First", "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        )
+        .unwrap();
+        // Non-toml files are ignored.
+        fs::write(conf_d.join("README.md"), "ignored").unwrap();
+
+        let main = dir.join("config.toml");
+        fs::write(
+            &main,
+            r#"
+            poll_interval_seconds = 10
+            contracts_dir = "conf.d"
+            [[contracts]]
+            label = "Inline"
+            contract_id = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#,
+        )
+        .unwrap();
+
+        let cfg = AppConfig::from_file(&main).unwrap();
+        let labels: Vec<&str> = cfg.contracts.iter().map(|c| c.label.as_str()).collect();
+        assert_eq!(labels, vec!["Inline", "First", "Second"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contracts_dir_rejects_duplicate_labels_naming_fragment() {
+        let dir = fragment_dir("dup-label");
+        let conf_d = dir.join("conf.d");
+        fs::create_dir_all(&conf_d).unwrap();
+        fs::write(
+            conf_d.join("10-a.toml"),
+            fragment_contract("Dup", "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+        )
+        .unwrap();
+        fs::write(
+            conf_d.join("20-b.toml"),
+            fragment_contract("Dup", "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
+        )
+        .unwrap();
+        let main = dir.join("config.toml");
+        fs::write(&main, "poll_interval_seconds = 10\ncontracts_dir = \"conf.d\"\n").unwrap();
+
+        let err = AppConfig::from_file(&main).unwrap_err();
+        let msg = format!("{:#}", err);
+        assert!(msg.contains("20-b.toml"), "got: {msg}");
+        assert!(msg.contains("Dup"), "got: {msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contracts_dir_rejects_duplicate_contract_ids_naming_fragment() {
+        let dir = fragment_dir("dup-id");
+        let conf_d = dir.join("conf.d");
+        fs::create_dir_all(&conf_d).unwrap();
+        let id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        fs::write(conf_d.join("10-a.toml"), fragment_contract("A", id)).unwrap();
+        fs::write(conf_d.join("20-b.toml"), fragment_contract("B", id)).unwrap();
+        let main = dir.join("config.toml");
+        fs::write(&main, "poll_interval_seconds = 10\ncontracts_dir = \"conf.d\"\n").unwrap();
+
+        let err = AppConfig::from_file(&main).unwrap_err();
+        let msg = format!("{:#}", err);
+        assert!(msg.contains("20-b.toml"), "got: {msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn contracts_dir_missing_directory_is_rejected() {
+        let dir = fragment_dir("missing-dir");
+        let main = dir.join("config.toml");
+        fs::write(&main, "poll_interval_seconds = 10\ncontracts_dir = \"nope\"\n").unwrap();
+        let err = AppConfig::from_file(&main).unwrap_err();
+        assert!(format!("{:#}", err).contains("contracts_dir"), "got: {:#}", err);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ── Issue #657: require_https_webhooks ───────────────────────────────────
+
+    #[test]
+    fn http_webhook_rejected_when_global_require_https_is_on() {
+        let mut c = valid_contract();
+        c.webhook_url = "http://hooks.example.com/hook".into();
+        let mut cfg = config_with(vec![c]);
+        cfg.require_https_webhooks = true;
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("http"), "got: {err}");
+        assert!(err.contains("webhook_url"), "got: {err}");
+    }
+
+    #[test]
+    fn per_contract_webhook_require_https_overrides_global_both_directions() {
+        // Global off, per-contract on → rejected.
+        let mut c = valid_contract();
+        c.webhook_url = "http://hooks.example.com/hook".into();
+        c.webhook_require_https = Some(true);
+        let mut cfg = config_with(vec![c]);
+        cfg.require_https_webhooks = false;
+        assert!(cfg.validate().is_err());
+
+        // Global on, per-contract off → accepted.
+        let mut c = valid_contract();
+        c.webhook_url = "http://hooks.example.com/hook".into();
+        c.webhook_require_https = Some(false);
+        let mut cfg = config_with(vec![c]);
+        cfg.require_https_webhooks = true;
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn require_https_webhooks_defaults_to_false() {
+        let raw = r#"
+            poll_interval_seconds = 10
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            network = "testnet"
+            webhook_url = "http://example.com/hook"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+        let cfg: AppConfig = toml::from_str(raw).unwrap();
+        assert!(!cfg.require_https_webhooks);
+        assert!(cfg.contracts[0].webhook_require_https.is_none());
+    }
+
+    // ── Issue #658: TLS material hardening ───────────────────────────────────
+
+    #[cfg(unix)]
+    #[test]
+    fn tls_rejects_world_readable_client_key_with_mode_in_message() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = fragment_dir("tls-perms");
+        let key = dir.join("client-key.pem");
+        fs::copy(fixture_path("client-key.pem"), &key).unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o644)).unwrap();
+
+        let mut c = valid_contract();
+        c.tls = Some(TlsConfig {
+            client_cert: fixture_path("client-cert.pem"),
+            client_key: key.to_string_lossy().into_owned(),
+            ca_cert: None,
+        });
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("tls.client_key"), "got: {err}");
+        assert!(err.contains("644"), "expected octal mode in error, got: {err}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tls_accepts_0600_client_key() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = fragment_dir("tls-perms-ok");
+        let key = dir.join("client-key.pem");
+        fs::copy(fixture_path("client-key.pem"), &key).unwrap();
+        fs::set_permissions(&key, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let mut c = valid_contract();
+        c.tls = Some(TlsConfig {
+            client_cert: fixture_path("client-cert.pem"),
+            client_key: key.to_string_lossy().into_owned(),
+            ca_cert: None,
+        });
+        assert!(c.validate().is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tls_paths_are_canonicalised_after_validation() {
+        let mut c = valid_contract();
+        c.tls = Some(TlsConfig {
+            client_cert: fixture_path("client-cert.pem"),
+            client_key: fixture_path("client-key.pem"),
+            ca_cert: None,
+        });
+        c.validate().unwrap();
+        let tls = c.tls.as_ref().unwrap();
+        assert_eq!(
+            tls.client_cert,
+            Path::new(&fixture_path("client-cert.pem")).canonicalize().unwrap().to_string_lossy()
+        );
+        assert_eq!(
+            tls.client_key,
+            Path::new(&fixture_path("client-key.pem")).canonicalize().unwrap().to_string_lossy()
+        );
+    }
+
+    #[test]
+    fn tls_debug_output_does_not_contain_key_material() {
+        let key_bytes = fs::read(fixture_path("client-key.pem")).unwrap();
+        let key_text = String::from_utf8_lossy(&key_bytes);
+        let canary = key_text
+            .lines()
+            .find(|l| !l.starts_with("-----") && !l.trim().is_empty())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        assert!(!canary.is_empty());
+
+        let mut c = valid_contract();
+        c.tls = Some(TlsConfig {
+            client_cert: fixture_path("client-cert.pem"),
+            client_key: fixture_path("client-key.pem"),
+            ca_cert: None,
+        });
+        let debug = format!("{:?}", c);
+        assert!(!debug.contains(&canary), "key material leaked in Debug output");
     }
 }
 

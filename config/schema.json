@@ -21,6 +21,14 @@
         "$ref": "#/definitions/WatchedContract"
       }
     },
+    "contracts_dir": {
+      "description": "Optional directory of additional contract fragments (Issue #656). Every `*.toml` file in the directory is loaded in deterministic sorted order after the main file's inline `contracts`, and merged into one validated config. Relative paths are resolved against the directory containing the main config file. Duplicate labels or contract ids across fragments are rejected with the offending fragment named.",
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "cursor_file": {
       "description": "Optional path to a JSON file used to persist the cursor map across restarts. When set, the poller will load cursors from this file on startup and write the updated cursor map after each poll cycle. If absent, cursors default to the Horizon keyword `now` and are not persisted.",
       "default": null,
@@ -102,6 +110,11 @@
       "type": "integer",
       "format": "uint64",
       "minimum": 0.0
+    },
+    "require_https_webhooks": {
+      "description": "Require every webhook delivery target to use the `https://` scheme (Issue #657). Default: false. A contract's own `webhook_require_https` takes precedence over this value.",
+      "default": false,
+      "type": "boolean"
     },
     "rule_templates": {
       "description": "Named, reusable rule sets (Issue #735). Each key is a template name and each value is a list of rules. Contracts reference templates by name inside their `rules` array (e.g. `rules = [\"admin-watch\"]`), optionally mixed with inline rule objects. References are expanded before per-rule validation; unknown references are rejected with an error naming the contract, and duplicate template names are rejected.",
@@ -567,6 +580,14 @@
           "additionalProperties": {
             "type": "string"
           }
+        },
+        "webhook_require_https": {
+          "description": "Per-contract override for the global `require_https_webhooks` flag (Issue #657). `true` rejects plain `http://` webhook URLs for this contract; `false` permits them even when the global flag is enabled. Unset means the global value applies.",
+          "default": null,
+          "type": [
+            "boolean",
+            "null"
+          ]
         },
         "webhook_rule_filter": {
           "description": "Optional allow-list of rule types whose alerts are delivered to this contract's webhook (Issue #553). Entries are matched against `AlertRule::rule_type()` (e.g. `\"LargeTransfer\"`, `\"HighFee\"`). An empty list (the default) means every rule type is delivered.",

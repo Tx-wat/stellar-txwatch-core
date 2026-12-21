@@ -11,6 +11,49 @@ poll_interval_seconds = 10
 =======
 
 # ---------------------------------------------------------------------------
+# Multi-file contract assembly (optional)
+# ---------------------------------------------------------------------------
+# contracts_dir = "conf.d"
+#
+# When set, every `*.toml` file in this directory is loaded as a fragment and
+# its [[contracts]] entries are appended after the inline [[contracts]] blocks
+# in this file. Fragments are read in deterministic sorted order (by file
+# name), so the resulting contract order — and therefore cursor alias
+# resolution and startup summaries — is stable across restarts.
+#
+# Each fragment uses the same [[contracts]] shape as this file (it may also
+# define [rule_templates]). Validation is aggregate: labels and contract ids
+# must be unique across the main file and all fragments, and the total
+# contract count cap applies to the merged result. Errors from a fragment are
+# prefixed with the offending file name, e.g.
+#   conf.d/team-b.toml: duplicate contract label "Mainnet Vault"
+#
+# The hot-reload watcher watches the directory recursively, so editing,
+# adding, or removing any fragment triggers a debounced aggregate reload.
+
+# ---------------------------------------------------------------------------
+# HTTPS-only webhook delivery (optional, recommended for production)
+# ---------------------------------------------------------------------------
+# require_https_webhooks = true
+#
+# Default: false (plain http:// webhook URLs are accepted).
+# When true, every contract's webhook_url must use the https:// scheme;
+# http:// URLs fail validation with an error naming the scheme and contract.
+# Recommended production posture: enable this, especially for mainnet
+# contracts carrying signed payloads, since plaintext delivery leaks alert
+# contents and the HMAC proof-of-knowledge.
+#
+# Per-contract override: set `webhook_require_https = true|false` inside a
+# [[contracts]] block. The per-contract value always wins over the global
+# flag (both directions: it can tighten a permissive global setting or relax
+# a strict one for a trusted internal receiver).
+#
+# Remediation: serve the webhook over TLS (https://...) or, if the receiver
+# is internal and trusted, set `webhook_require_https = false` on that
+# contract only.
+=======
+
+# ---------------------------------------------------------------------------
 # Rule templates (optional)
 # ---------------------------------------------------------------------------
 # Named, reusable rule sets. Define a template once under [rule_templates] and
@@ -50,6 +93,7 @@ webhook_url = "https://hooks.example.com/my-webhook"
 # webhook_rule_filter = ["LargeTransfer", "TransactionFailed"]   # optional: only deliver alerts whose rule_type is in this list; empty list (default) delivers all rule types
 # webhook_compress = true   # optional: gzip-compress webhook request bodies and send Content-Encoding: gzip (default: false); the HMAC signature is computed over the uncompressed body
 # alert_cooldown_secs = 300   # optional: suppress repeated alerts of the same rule type for 5 minutes
+# webhook_require_https = true   # optional: per-contract override of the global require_https_webhooks flag (true = https:// only, false = allow http://)
 
   # Mixed template reference + inline rule: "baseline" expands to the
   # TransactionFailed and LargeTransfer rules defined above, and the inline
@@ -176,3 +220,18 @@ webhook_url = "https://hooks.example.com/bridge-webhook"
 #    Wrong:  two entries named `admin-watch` under [rule_templates]
 #    Error:  duplicate rule template name "admin-watch"
 #    Fix:    give every template a unique name.
+#
+# 8) Plain-HTTP webhook URL with HTTPS enforcement enabled
+#    Wrong:  require_https_webhooks = true
+#            webhook_url = "http://hooks.example.com/my-webhook"
+#    Error:  contract "My Escrow Contract": webhook_url must use https://
+#            (scheme "http" rejected by require_https_webhooks)
+#    Fix:    serve the webhook over TLS (https://...), or set
+#            `webhook_require_https = false` on that contract to override the
+#            global flag for a trusted internal receiver.
+#
+# 9) Duplicate label or contract id across fragments
+#    Wrong:  label = "Mainnet Vault" in both config.toml and conf.d/team-b.toml
+#    Error:  conf.d/team-b.toml: duplicate contract label "Mainnet Vault"
+#    Fix:    labels and contract ids must be unique across the main file and
+#            every fragment in contracts_dir; rename one of them.

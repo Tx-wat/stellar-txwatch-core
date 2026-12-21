@@ -84,6 +84,58 @@ fn schema_preserves_optional_fields_defaults_and_skipped_fields() {
 }
 
 #[test]
+fn schema_documents_contracts_dir_and_https_webhook_options() {
+    let schema = schema();
+    let properties = schema["properties"]
+        .as_object()
+        .expect("AppConfig should have properties");
+
+    assert!(
+        properties.contains_key("contracts_dir"),
+        "schema should document the optional contracts_dir knob"
+    );
+    assert!(
+        !required_fields(&schema).contains("contracts_dir"),
+        "contracts_dir should be optional"
+    );
+    assert_eq!(schema["properties"]["contracts_dir"]["type"], "string");
+
+    assert!(
+        properties.contains_key("require_https_webhooks"),
+        "schema should document the global require_https_webhooks flag"
+    );
+    assert!(
+        !required_fields(&schema).contains("require_https_webhooks"),
+        "require_https_webhooks should be optional"
+    );
+    assert_eq!(
+        schema["properties"]["require_https_webhooks"]["type"],
+        "boolean"
+    );
+    assert_eq!(
+        schema["properties"]["require_https_webhooks"]["default"],
+        false
+    );
+
+    let contract = &schema["definitions"]["WatchedContract"];
+    let contract_properties = contract["properties"]
+        .as_object()
+        .expect("contract should have properties");
+    assert!(
+        contract_properties.contains_key("webhook_require_https"),
+        "schema should document the per-contract webhook_require_https override"
+    );
+    assert!(
+        !required_fields(contract).contains("webhook_require_https"),
+        "webhook_require_https should be optional"
+    );
+    assert_eq!(
+        contract_properties["webhook_require_https"]["type"],
+        "boolean"
+    );
+}
+
+#[test]
 fn schema_uses_serde_network_names() {
     let schema = schema();
     let values = schema["definitions"]["Network"]["enum"]

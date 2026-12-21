@@ -205,6 +205,85 @@ independent: `rules`, `webhook_url`, and `network` apply only to that contract.
 | `cursor_alias` | no | Former `label` of this contract, used to migrate the persisted cursor when a contract is renamed or redeployed under a new id. See [Migrating cursors for renamed contracts](#migrating-cursors-for-renamed-contracts). |
 | `tags` | array of strings (optional) | Arbitrary labels attached to this contract, included in alert payloads for routing/filtering. |
 
+### Contract fragments (`contracts_dir`)
+
+Instead of keeping every contract in one growing file, set `contracts_dir` to a
+directory of TOML fragments:
+
+```toml
+# config/main.toml
+poll_interval_seconds = 10
+contracts_dir         = "conf.d"
+
+[[contracts]]
+label       = "Inline Contract"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+network     = "testnet"
+webhook_url = "https://hooks.example.com/inline"
+```
+
+Each `*.toml` file in the directory contains one or more `[[contracts]]` blocks
+(and optional `[[contracts.rules]]` blocks), exactly as they would appear in the
+main file. Non-`.toml` files are ignored.
+
+Loading order is deterministic:
+
+1. The inline `[[contracts]]` blocks in the main configuration file, in the
+   order they appear.
+2. Then the fragments in `contracts_dir`, sorted by file name (byte-wise
+   ascending), and within each fragment in the order the blocks appear.
+
+This order is stable across runs and platforms, so cursor alias resolution and
+startup summaries are reproducible. A relative `contracts_dir` is resolved
+relative to the directory containing the main configuration file.
+
+Validation is aggregate: the merged contract list is validated as a whole, so
+label uniqueness, `contract_id` uniqueness, and the `MAX_CONTRACTS` limit apply
+across the main file and all fragments. Errors raised while validating a
+fragment are prefixed with the fragment's file name, for example:
+
+```
+conf.d/20-vaults.toml: duplicate contract label "Mainnet Vault"
+```
+
+When hot reload is enabled, the watcher also watches `contracts_dir`
+recursively. Creating, editing, or deleting any fragment triggers a debounced
+reload of the aggregate configuration.
+
+### Requiring HTTPS webhooks
+
+By default (`require_https_webhooks = false`) both `http://` and `https://`
+webhook URLs are accepted. Set the flag to `true` to reject plaintext delivery
+targets during validation:
+
+```toml
+require_https_webhooks = true
+```
+
+With the flag enabled, a contract whose `webhook_url` uses `http://` fails
+validation with an error naming the contract label and the offending scheme:
+
+```
+contract "Mainnet Vault": webhook_url must use https:// when require_https_webhooks is enabled (got http://)
+```
+
+Override precedence:
+
+- A per-contract `webhook_require_https` value always wins over the top-level
+  `require_https_webhooks` setting.
+- `webhook_require_https = false` on a contract permits `http://` for that
+  contract only, even when the global flag is `true` (for example, a local
+  development receiver).
+- `webhook_require_https = true` on a contract requires `https://` for that
+  contract even when the global flag is `false`.
+- When `webhook_require_https` is unset, the top-level value applies.
+
+Remediation: change the contract's `webhook_url` to an `https://` endpoint, or
+explicitly set `webhook_require_https = false` on the contract if plaintext
+delivery is intentional. The recommended production posture is to enable
+`require_https_webhooks = true` globally, since a plaintext webhook leaks alert
+contents and the HMAC signature over the wire.
+
 ### Alert rate limiting
 
 A contract with a broad rule (for example `AnyTransaction`) on a busy contract
@@ -573,6 +652,13 @@ Error:
 
 ```
 duplicate contract label "Mainnet Vault"
+```
+
+When the duplicate comes from a fragment loaded via `contracts_dir`, the error
+names the offending fragment:
+
+```
+conf.d/20-vaults.toml: duplicate contract label "Mainnet Vault"
 ```
 
 Fix — give every contract a unique label:

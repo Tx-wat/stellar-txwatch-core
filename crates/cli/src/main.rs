@@ -16,10 +16,28 @@ mod stream;
 /// Debounce window for config file change events.
 const CONFIG_WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
 
-/// Spawns a background task that watches `path` for modifications and reloads
-/// the config into `shared` on each debounced change. Parse/validation failures
-/// are logged and the previous config is retained. The task exits when
-/// `shutdown_rx` observes `true`.
+/// Resolves the directory containing `contracts_dir` fragments, if configured.
+/// Relative paths are resolved against the directory of the main config file.
+fn resolve_contracts_dir(config_path: &std::path::Path, cfg: &AppConfig) -> Option<PathBuf> {
+    let dir = cfg.contracts_dir.as_ref()?;
+    let dir = std::path::Path::new(dir);
+    if dir.is_absolute() {
+        Some(dir.to_path_buf())
+    } else {
+        let base = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.to_path_buf())
+            .unwrap_or_else(|| PathBuf::from("."));
+        Some(base.join(dir))
+    }
+}
+
+/// Spawns a background task that watches `path` (and the configured
+/// `contracts_dir`, recursively) for modifications and reloads the config into
+/// `shared` on each debounced change. Parse/validation failures are logged and
+/// the previous config is retained. The task exits when `shutdown_rx` observes
+/// `true`.
 fn spawn_config_watcher(
     path: PathBuf,
     shared: Arc<RwLock<AppConfig>>,
@@ -31,7 +49,10 @@ fn spawn_config_watcher(
         let (event_tx, mut event_rx) = tokio::sync::mpsc::channel::<()>(16);
         let mut watcher = match notify::recommended_watcher(move |res: notify::Result<Event>| {
             if let Ok(event) = res {
-                if matches!(event.kind, EventKind::Modify(_) | EventKind::Create(_)) {
+                if matches!(
+                    event.kind,
+                    EventKind::Modify(_) | EventKind::Create(_) | EventKind::Remove(_)
+                ) {
                     // Non-blocking send; drop if the channel is full (already pending reload).
                     let _ = event_tx.try_send(());
                 }
@@ -55,7 +76,26 @@ fn spawn_config_watcher(
             return;
         }
 
+        // Also watch the configured contracts fragment directory recursively so
+        // edits to any fragment coalesce into a single debounced reload.
+        let contracts_dir = {
+            let guard = shared.read().await;
+            resolve_contracts_dir(&path, &guard)
+        };
+        if let Some(dir) = &contracts_dir {
+            if dir.exists() {
+                if let Err(e) = watcher.watch(dir, RecursiveMode::Recursive) {
+                    warn!(error = %e, path = %dir.display(), "failed to watch contracts directory; fragment hot-reload disabled");
+                } else {
+                    info!(path = %dir.display(), "contracts directory watcher started");
+                }
+            } else {
+                warn!(path = %dir.display(), "contracts directory does not exist; fragment hot-reload disabled");
+            }
+        }
+
         info!(path = %path.display(), "config file watcher started");
+=======
 
         loop {
             tokio::select! {

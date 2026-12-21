@@ -325,6 +325,225 @@ fn validate_warns_for_divergent_horizon_url_override() {
     );
 }
 
+const HTTPS_REQUIRED_HTTP_WEBHOOK_CONFIG: &str = r#"
+poll_interval_seconds = 10
+require_https_webhooks = true
+
+[[contracts]]
+label       = "Test Contract"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+network     = "testnet"
+webhook_url = "http://hooks.example.com/test"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#;
+
+#[test]
+fn validate_rejects_http_webhook_when_https_required() {
+    let dir = env::temp_dir();
+    let path = dir.join("txwatch_require_https_webhook_test.toml");
+    fs::write(&path, HTTPS_REQUIRED_HTTP_WEBHOOK_CONFIG).unwrap();
+
+    let output = txwatch_bin()
+        .args(["--config", path.to_str().unwrap(), "validate"])
+        .output()
+        .expect("failed to run txwatch");
+
+    assert_ne!(
+        output.status.code(),
+        Some(0),
+        "expected non-zero exit code for http:// webhook URL when require_https_webhooks is on"
+    );
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("webhook_url"),
+        "expected labelled webhook_url validation error, got:\n{}",
+        combined
+    );
+    assert!(
+        combined.contains("Test Contract"),
+        "expected validation error to name the offending contract, got:\n{}",
+        combined
+    );
+}
+
+/// Creates a unique temporary directory for a contracts_dir test.
+fn unique_temp_dir(name: &str) -> std::path::PathBuf {
+    let dir = env::temp_dir().join(format!(
+        "txwatch_{}_{}",
+        name,
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn validate_merges_inline_contracts_with_contracts_dir_fragments() {
+    let root = unique_temp_dir("contracts_dir_merge");
+    let fragments = root.join("conf.d");
+    fs::create_dir_all(&fragments).unwrap();
+
+    fs::write(
+        fragments.join("10-alpha.toml"),
+        r#"
+[[contracts]]
+label       = "Alpha Contract"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+network     = "testnet"
+webhook_url = "https://hooks.example.com/alpha"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        fragments.join("20-beta.toml"),
+        r#"
+[[contracts]]
+label       = "Beta Contract"
+contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+network     = "mainnet"
+webhook_url = "https://hooks.example.com/beta"
+
+  [[contracts.rules]]
+  type = "TransactionFailed"
+"#,
+    )
+    .unwrap();
+
+    let main_path = root.join("config.toml");
+    fs::write(
+        &main_path,
+        r#"
+poll_interval_seconds = 10
+contracts_dir = "conf.d"
+
+[[contracts]]
+label       = "Inline Contract"
+contract_id = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC"
+network     = "testnet"
+webhook_url = "https://hooks.example.com/inline"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#,
+    )
+    .unwrap();
+
+    let output = txwatch_bin()
+        .args(["--config", main_path.to_str().unwrap(), "validate"])
+        .output()
+        .expect("failed to run txwatch");
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "expected exit code 0 for merged config\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr),
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Inline Contract"), "expected inline contract in output");
+    assert!(stdout.contains("Alpha Contract"), "expected fragment contract in output");
+    assert!(stdout.contains("Beta Contract"), "expected fragment contract in output");
+    assert!(
+        stdout.contains("contracts             : 3"),
+        "expected 3 merged contracts, got:\n{}",
+        stdout
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn validate_rejects_duplicate_labels_across_fragments_naming_fragment() {
+    let root = unique_temp_dir("contracts_dir_duplicate");
+    let fragments = root.join("conf.d");
+    fs::create_dir_all(&fragments).unwrap();
+
+    let duplicate_fragment = "20-duplicate.toml";
+    fs::write(
+        fragments.join("10-first.toml"),
+        r#"
+[[contracts]]
+label       = "Shared Label"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+network     = "testnet"
+webhook_url = "https://hooks.example.com/first"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        fragments.join(duplicate_fragment),
+        r#"
+[[contracts]]
+label       = "Shared Label"
+contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+network     = "testnet"
+webhook_url = "https://hooks.example.com/second"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#,
+    )
+    .unwrap();
+
+    let main_path = root.join("config.toml");
+    fs::write(
+        &main_path,
+        r#"
+poll_interval_seconds = 10
+contracts_dir = "conf.d"
+"#,
+    )
+    .unwrap();
+
+    let output = txwatch_bin()
+        .args(["--config", main_path.to_str().unwrap(), "validate"])
+        .output()
+        .expect("failed to run txwatch");
+
+    assert_ne!(
+        output.status.code(),
+        Some(0),
+        "expected non-zero exit code for duplicate labels across fragments"
+    );
+
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(
+        combined.contains("Shared Label"),
+        "expected duplicate label to be named in error, got:\n{}",
+        combined
+    );
+    assert!(
+        combined.contains(duplicate_fragment),
+        "expected offending fragment '{}' to be named in error, got:\n{}",
+        duplicate_fragment,
+        combined
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn version_flag_prints_cargo_pkg_version() {
     let output = txwatch_bin()
