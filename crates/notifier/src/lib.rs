@@ -859,6 +859,20 @@ pub fn rule_matches_filter(rule_type: &str, filter: &[String]) -> bool {
     filter.is_empty() || filter.iter().any(|f| f == rule_type)
 }
 
+/// Whether `status` should be treated as a successful delivery (Issue #688).
+///
+/// When `expected` is `Some(code)`, the response must match that exact status
+/// code — other 2xx statuses are treated as failures, so a receiver that only
+/// ever answers e.g. `202 Accepted` can require that specific code rather than
+/// silently accepting any 2xx. When `expected` is `None`, the default "any
+/// 2xx" behaviour applies.
+fn is_expected_success(status: reqwest::StatusCode, expected: Option<u16>) -> bool {
+    match expected {
+        Some(code) => status.as_u16() == code,
+        None => status.is_success(),
+    }
+}
+
 /// POST `payload` to `url`, retrying up to `MAX_RETRIES` times with
 /// exponential backoff (2 s → 4 s → 8 s). Logs each attempt.
 ///
@@ -1139,7 +1153,7 @@ async fn send_webhook_with_backoff_opts_dlq(
         observe_webhook_latency(request_started.elapsed());
 
         match response {
-            Ok(resp) if resp.status().is_success() => {
+            Ok(resp) if is_expected_success(resp.status(), expected_status) => {
                 let final_status = resp.status().as_u16();
                 span.record("status", final_status);
                 // Issue #744: capture an optional receiver-supplied id from the
@@ -1199,6 +1213,18 @@ async fn send_webhook_with_backoff_opts_dlq(
                         "webhook attempt failed: redirect responses are not followed"
                     );
                     last_err = Some(anyhow!("HTTP {} (redirect not followed)", status));
+                } else if let Some(expected) = expected_status {
+                    // Issue #688: an explicit expected status was configured and this
+                    // response did not match it, even if it was otherwise a 2xx.
+                    warn!(
+                        timestamp = %ts,
+                        attempt   = attempt,
+                        url       = %url,
+                        status    = %status,
+                        expected  = expected,
+                        "webhook attempt failed: response status did not match the configured expected status"
+                    );
+                    last_err = Some(anyhow!("HTTP {} (expected {})", status, expected));
                 } else {
                     warn!(
                         timestamp = %ts,

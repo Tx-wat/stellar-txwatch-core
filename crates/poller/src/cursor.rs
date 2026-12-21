@@ -569,6 +569,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             horizon_base_url_override: None,
             cursor_alias: None,
             test_horizon_base_url: None,

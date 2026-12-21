@@ -830,6 +830,18 @@ pub struct WatchedContract {
     /// removing it from the config (Issue #532). Defaults to `true`.
     #[serde(default = "default_enabled")]
     pub enabled: bool,
+    /// Explicit HTTP status code this contract's webhook receiver is expected
+    /// to answer with on success (Issue #688). When set, only a response with
+    /// exactly this status code is treated as a successful delivery; any other
+    /// status (including other 2xx codes) is retried/treated as a failure.
+    /// Unset keeps the default behaviour of treating any 2xx as success.
+    #[serde(default)]
+    pub webhook_expected_status: Option<u16>,
+    /// Per-contract Horizon request timeout in seconds (Issue #685), separate
+    /// from the shared HTTP client timeout used for every other contract.
+    /// Unset means the shared client timeout applies.
+    #[serde(default)]
+    pub horizon_timeout_secs: Option<u64>,
 }
 
 impl std::fmt::Debug for WatchedContract {
@@ -2126,6 +2138,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
         }
     }
 
@@ -3891,6 +3905,8 @@ webhook_url = "https://example.com/hook"
                     webhook_rule_filter: Vec::new(),
                     webhook_compress: false,
                     enabled: true,
+                    webhook_expected_status: None,
+                    horizon_timeout_secs: None,
                 }
             })
             .collect();

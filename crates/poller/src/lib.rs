@@ -1634,6 +1634,7 @@ fn reset_idle_counter(contract_id: &str) {
 /// Parse a Horizon amount string (e.g. `"1000.1234567"`) into stroops using integer
 /// arithmetic only. Returns `None` for anything other than a plain decimal with at
 /// most 7 fractional digits, rather than silently rounding.
+#[allow(dead_code)]
 fn parse_xlm_to_stroops(amount: &str) -> Option<u64> {
     const STROOPS_PER_XLM: u64 = 10_000_000;
     const FRACTION_DIGITS: usize = 7;
@@ -1900,6 +1901,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: horizon_override,
         }
     }
@@ -1970,6 +1973,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: Some(server.uri()),
         };
         let mut cursors: HashMap<String, String> = HashMap::new();
@@ -2043,6 +2048,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: Some(server.uri()),
             max_alerts_per_cycle: Some(2),
             alert_cooldown_secs: None,
@@ -2382,6 +2389,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: Some(server.uri()),
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
@@ -2430,6 +2439,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: Some(server.uri()),
         };
 
@@ -2477,6 +2488,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: Some(server.uri()),
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
@@ -2539,6 +2552,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: Some(server.uri()),
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
@@ -2618,6 +2633,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: None,
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
@@ -2706,6 +2723,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: Some(server.uri()),
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
@@ -2855,6 +2874,8 @@ mod tests {
                     webhook_rule_filter: Vec::new(),
                     webhook_compress: false,
                     enabled: true,
+                    webhook_expected_status: None,
+                    horizon_timeout_secs: None,
                     test_horizon_base_url: None,
                     max_alerts_per_cycle: None,
                     alert_cooldown_secs: None,
@@ -2878,6 +2899,8 @@ mod tests {
                     webhook_rule_filter: Vec::new(),
                     webhook_compress: false,
                     enabled: true,
+                    webhook_expected_status: None,
+                    horizon_timeout_secs: None,
                     test_horizon_base_url: None,
                     max_alerts_per_cycle: None,
                     alert_cooldown_secs: None,
@@ -2901,6 +2924,8 @@ mod tests {
                     webhook_rule_filter: Vec::new(),
                     webhook_compress: false,
                     enabled: true,
+                    webhook_expected_status: None,
+                    horizon_timeout_secs: None,
                     test_horizon_base_url: None,
                     max_alerts_per_cycle: None,
                     alert_cooldown_secs: None,
@@ -3012,6 +3037,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: Some(server.uri()),
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
@@ -3160,6 +3187,8 @@ mod tests {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: Some(server.uri()),
         };
         let mut cursors: HashMap<String, String> = HashMap::new();
