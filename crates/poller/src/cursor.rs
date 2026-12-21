@@ -10,7 +10,7 @@
 
 use std::{
     collections::HashMap,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 use anyhow::{Context, Result};
@@ -52,6 +52,128 @@ pub struct ContractState {
 
 fn default_token() -> String {
     "now".to_string()
+}
+
+// ── Single-writer lock (Issue #681) ───────────────────────────────────────────
+//
+// The cursor file is not safe for concurrent writers: `save_to_file`'s
+// write-temp-then-rename is atomic per-write, but two processes racing to
+// save at the same time can still silently clobber each other's cursor
+// advances (last writer wins, with no detection). `CursorFileLock` enforces
+// that only one process (one poller instance per `cursor_file` path) may hold
+// the cursor store open for writing at a time, by taking an exclusive OS file
+// lock (`flock`, advisory) on a sibling `<cursor_file>.lock` file for the
+// lifetime of the poller process.
+//
+// This is process-level locking, not thread-level: a single process may still
+// call `save_to_file` from multiple tasks/threads without additional
+// synchronization on the lock itself (callers should still serialize their
+// own writes, e.g. behind a `Mutex`/`RwLock`, as the poller already does by
+// routing all cursor saves through one task).
+pub struct CursorFileLock {
+    lock_path: PathBuf,
+    file: std::fs::File,
+}
+
+impl CursorFileLock {
+    /// Attempt to acquire the single-writer lock for `cursor_file`.
+    ///
+    /// Returns an error if another process already holds the lock (the
+    /// caller should treat this as fatal at startup — running two pollers
+    /// against the same cursor file risks corrupting/clobbering saved
+    /// progress). The lock is released automatically when the returned
+    /// `CursorFileLock` is dropped (process exit, including on panic, also
+    /// releases OS-level `flock`s).
+    pub fn acquire(cursor_file: &Path) -> Result<Self> {
+        let lock_path = Self::lock_path_for(cursor_file);
+        if let Some(parent) = lock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent).with_context(|| {
+                    format!("failed to create directory for lock file '{}'", lock_path.display())
+                })?;
+            }
+        }
+
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .open(&lock_path)
+            .with_context(|| format!("failed to open cursor lock file '{}'", lock_path.display()))?;
+
+        Self::try_lock_exclusive(&file).with_context(|| {
+            format!(
+                "cursor_file '{}' is already locked by another process (lock file '{}'); \
+                 only one txwatch-poller instance may run against a given cursor_file at a time",
+                cursor_file.display(),
+                lock_path.display()
+            )
+        })?;
+
+        debug!(lock = %lock_path.display(), "acquired single-writer cursor lock");
+        Ok(Self { lock_path, file })
+    }
+
+    /// Path of the sibling lock file for a given cursor file path.
+    fn lock_path_for(cursor_file: &Path) -> PathBuf {
+        let mut name = cursor_file
+            .file_name()
+            .map(|n| n.to_os_string())
+            .unwrap_or_else(|| std::ffi::OsString::from("cursor"));
+        name.push(".lock");
+        match cursor_file.parent() {
+            Some(dir) if !dir.as_os_str().is_empty() => dir.join(name),
+            _ => PathBuf::from(name),
+        }
+    }
+
+    #[cfg(unix)]
+    fn try_lock_exclusive(file: &std::fs::File) -> Result<()> {
+        use std::os::unix::io::AsRawFd;
+
+        // SAFETY: `fd` is a valid, open file descriptor for the lifetime of this
+        // call (borrowed from `file`), and `flock` only mutates kernel-held lock
+        // state associated with that fd — it does not touch the fd's memory.
+        let ret = unsafe { libc_flock(file.as_raw_fd(), LOCK_EX | LOCK_NB) };
+        if ret != 0 {
+            anyhow::bail!(
+                "flock(LOCK_EX | LOCK_NB) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    fn try_lock_exclusive(_file: &std::fs::File) -> Result<()> {
+        // No portable advisory-lock syscall wired up for non-Unix targets yet;
+        // document the gap loudly rather than silently skipping enforcement.
+        anyhow::bail!(
+            "single-writer cursor locking is only implemented for Unix targets; \
+             refusing to start without it rather than silently allowing concurrent writers"
+        );
+    }
+}
+
+impl Drop for CursorFileLock {
+    fn drop(&mut self) {
+        debug!(lock = %self.lock_path.display(), "releasing single-writer cursor lock");
+        // The lock is released automatically when `self.file`'s fd closes, but
+        // we keep the field (and this explicit drop impl) so the intent is
+        // documented at the call site rather than relying on an implicit `Drop`
+        // on a private field with no comment.
+        let _ = &self.file;
+    }
+}
+
+#[cfg(unix)]
+const LOCK_EX: std::os::raw::c_int = 2;
+#[cfg(unix)]
+const LOCK_NB: std::os::raw::c_int = 4;
+
+#[cfg(unix)]
+extern "C" {
+    #[link_name = "flock"]
+    fn libc_flock(fd: std::os::raw::c_int, operation: std::os::raw::c_int) -> std::os::raw::c_int;
 }
 
 impl Default for ContractState {
@@ -460,8 +582,8 @@ mod tests {
         }
     }
 
-    const ID_A: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    const ID_B: &str = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+    const ID_A: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
+    const ID_B: &str = "CAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQMCJ";
 
     #[test]
     fn new_for_contracts_initialises_all_to_now() {

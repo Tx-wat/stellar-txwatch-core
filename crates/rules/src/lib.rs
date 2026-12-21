@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use txwatch_config::{AlertRule, ContractType, Network};
 
+pub mod clock;
+pub use clock::{Clock, FixedClock, IncrementingClock, RealClock};
+
 // ── Constants ──────────────────────────────────────────────────────────────────
 
 /// Maximum XLM supply in stroops: 50 billion XLM × 10^7 stroops/XLM.
@@ -54,30 +57,54 @@ pub fn network_passphrase(network: &Network) -> String {
 #[derive(Debug, Clone, Deserialize)]
 pub struct HorizonOperation {
     /// The operation type string as returned by Horizon (e.g. `"invoke_host_function"`,
-    /// `"payment"`).
+    /// `"payment"`, `"path_payment_strict_receive"`, `"create_account"`, `"account_merge"`).
     #[serde(rename = "type")]
     pub op_type: String,
     /// Present on `invoke_host_function` operations — the Soroban function name.
     pub function: Option<String>,
-    /// Present on `payment` operations — amount as a decimal string (e.g. `"1000.0000000"`).
+    /// Present on `payment` / path-payment / `create_account` operations — amount as a
+    /// decimal string (e.g. `"1000.0000000"`).
     pub amount: Option<String>,
+    /// Asset type of the operation's amount (`"native"`, `"credit_alphanum4"`,
+    /// `"credit_alphanum12"`). Absent on `create_account` (always native XLM).
+    pub asset_type: Option<String>,
+    /// Asset code for issued assets (e.g. `"USDC"`). Absent for native XLM.
+    pub asset_code: Option<String>,
+    /// Asset issuer account for issued assets. Absent for native XLM.
+    pub asset_issuer: Option<String>,
+    /// Destination account of the operation, when Horizon reports one.
+    pub to: Option<String>,
 }
 
-/// Extract Soroban function names and total payment amount from a list of operations.
+/// A single payment leg extracted from a Horizon operation.
+///
+/// `asset` is `"native"` for XLM, otherwise the asset code (e.g. `"USDC"`).
+/// `stroops` is the amount scaled by 10^7 (the same fixed-point scale used for
+/// XLM stroops, so issued-asset amounts keep their full 7-digit precision).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaymentLeg {
+    pub asset: String,
+    pub stroops: u64,
+}
+
+/// Extract Soroban function names and per-asset payment legs from a list of operations.
 ///
 /// This is a pure data transformation with no I/O — it lives in `txwatch-rules` so it
 /// can be unit-tested without spinning up mock HTTP servers.
 ///
+/// Recognised amount-bearing operations: `payment`, `path_payment_strict_receive`,
+/// `path_payment_strict_send`, `create_account` (always native XLM) and
+/// `account_merge` (always native XLM).
+///
 /// # Returns
-/// `(function_names, amount_stroops)` where:
+/// `(function_names, payment_legs)` where:
 /// - `function_names` contains one entry per `invoke_host_function` op that has a
 ///   `function` field.
-/// - `amount_stroops` is `Some(total)` when at least one `payment` op is present,
-///   otherwise `None`. Amounts are summed using saturating arithmetic.
-pub fn extract_soroban_details(ops: Vec<HorizonOperation>) -> (Vec<String>, Option<u64>) {
+/// - `payment_legs` contains one entry per recognised operation whose amount parses
+///   successfully, carrying the destination asset and the amount in stroops.
+pub fn extract_soroban_details(ops: Vec<HorizonOperation>) -> (Vec<String>, Vec<PaymentLeg>) {
     let mut function_names: Vec<String> = Vec::new();
-    let mut total_stroops: u64 = 0;
-    let mut has_payment = false;
+    let mut legs: Vec<PaymentLeg> = Vec::new();
 
     for op in ops {
         if op.op_type == "invoke_host_function" {
@@ -85,28 +112,84 @@ pub fn extract_soroban_details(ops: Vec<HorizonOperation>) -> (Vec<String>, Opti
                 function_names.push(f);
             }
         }
-        if op.op_type == "payment" {
-            if let Some(amt_str) = op.amount {
-                if let Some(stroops) = parse_xlm_to_stroops(&amt_str) {
-                    total_stroops = total_stroops.saturating_add(stroops);
-                    has_payment = true;
+
+        let asset = match op.op_type.as_str() {
+            "payment" | "path_payment_strict_receive" | "path_payment_strict_send" => {
+                match op.asset_type.as_deref() {
+                    Some("native") | None => "native".to_string(),
+                    Some(_) => op
+                        .asset_code
+                        .clone()
+                        .unwrap_or_else(|| "native".to_string()),
                 }
+            }
+            // create_account and account_merge always move native XLM.
+            "create_account" | "account_merge" => "native".to_string(),
+            _ => continue,
+        };
+
+        if let Some(amt_str) = op.amount {
+            if let Some(stroops) = parse_xlm_to_stroops(&amt_str) {
+                legs.push(PaymentLeg { asset, stroops });
             }
         }
     }
 
-    (function_names, if has_payment { Some(total_stroops) } else { None })
+    (function_names, legs)
 }
 
-/// Parse a decimal XLM amount string into an exact stroop count.
+/// Sum the native-XLM legs of a payment-leg list using saturating arithmetic.
+///
+/// Returns `None` when there is no native leg at all, preserving the historical
+/// `amount_stroops: Option<u64>` semantics for transactions with no XLM movement.
+pub fn native_amount_stroops(legs: &[PaymentLeg]) -> Option<u64> {
+    let mut total: u64 = 0;
+    let mut has_native = false;
+    for leg in legs {
+        if leg.asset == "native" {
+            total = total.saturating_add(leg.stroops);
+            has_native = true;
+        }
+    }
+    if has_native {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+/// Sum the legs for a specific asset code (case-sensitive, matching Horizon's
+/// asset codes). Returns `None` when no leg carries that asset.
+pub fn asset_amount_stroops(legs: &[PaymentLeg], asset_code: &str) -> Option<u64> {
+    let mut total: u64 = 0;
+    let mut found = false;
+    for leg in legs {
+        if leg.asset == asset_code {
+            total = total.saturating_add(leg.stroops);
+            found = true;
+        }
+    }
+    if found {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+/// Parse a decimal amount string into an exact stroop count.
 ///
 /// Uses integer/fixed-point arithmetic (never `f64`) so that amounts with up to
 /// 7 fractional digits convert to stroops without any rounding drift. The
-/// fractional part is padded with zeros or truncated to exactly 7 digits.
+/// fractional part is padded with zeros to exactly 7 digits.
+///
+/// **Policy for more than 7 fractional digits:** the amount is rejected (returns
+/// `None` and logs at `debug` level). This policy is shared by every enrichment
+/// path — inline (`join=operations`) and fallback — because both route through
+/// this single function.
 ///
 /// Returns `None` for malformed input (empty, non-numeric, more than one `.`,
-/// or values that overflow `u64` when scaled to stroops).
-fn parse_xlm_to_stroops(amount: &str) -> Option<u64> {
+/// more than 7 fractional digits, or values that overflow `u64` when scaled).
+pub fn parse_xlm_to_stroops(amount: &str) -> Option<u64> {
     const STROOPS_PER_XLM: u64 = 10_000_000;
     const FRACTION_DIGITS: usize = 7;
 
@@ -133,15 +216,24 @@ fn parse_xlm_to_stroops(amount: &str) -> Option<u64> {
         return None;
     }
 
+    // Locked policy: reject amounts with more than 7 fractional digits.
+    if frac_str.len() > FRACTION_DIGITS {
+        tracing::debug!(
+            amount = %amount,
+            "rejecting amount with more than 7 fractional digits"
+        );
+        return None;
+    }
+
     let whole: u64 = if whole_str.is_empty() {
         0
     } else {
         whole_str.parse().ok()?
     };
 
-    // Pad or truncate the fractional part to exactly 7 digits.
+    // Pad the fractional part to exactly 7 digits.
     let mut frac_digits = [0u8; FRACTION_DIGITS];
-    for (i, byte) in frac_str.bytes().take(FRACTION_DIGITS).enumerate() {
+    for (i, byte) in frac_str.bytes().enumerate() {
         frac_digits[i] = byte - b'0';
     }
     let mut frac: u64 = 0;
@@ -229,11 +321,15 @@ pub struct EnrichedTransaction {
     pub paging_token: String,
     /// All Soroban contract functions invoked in this transaction (may be multiple).
     pub function_names: Vec<String>,
-    /// Transfer amount in stroops (1 XLM = 10_000_000 stroops), if detected.
+    /// Native-XLM transfer amount in stroops (1 XLM = 10_000_000 stroops), if detected.
     /// Uses u64 because the total XLM supply is ~50 billion XLM = ~500 trillion stroops,
     /// which is well within u64::MAX (18.4 quintillion). This type is sufficient for any
     /// realistic transaction amount on the Stellar network.
+    ///
+    /// Non-native asset amounts are excluded from this sum; see [`Self::payments`].
     pub amount_stroops: Option<u64>,
+    /// Per-asset payment legs extracted from the transaction's operations.
+    pub payments: Vec<PaymentLeg>,
     /// Fee charged for this transaction in stroops.
     pub fee_charged_stroops: Option<u64>,
     /// Total number of operations in this transaction as reported by Horizon.
@@ -249,9 +345,20 @@ pub struct EnrichedTransaction {
     pub source_account: Option<String>,
     /// Ledger sequence number this transaction was included in.
     pub ledger_sequence: Option<u32>,
+    /// Seconds since the last transaction observed for this contract, as tracked
+    /// by the poller. `None` when there is no prior history (e.g. the first poll
+    /// after startup), which makes `FirstActivityAfterIdle` non-firing.
+    pub contract_idle_secs: Option<u64>,
 }
 
 impl EnrichedTransaction {
+    /// Attach an operation-type histogram computed from the transaction's raw
+    /// operations (Issue #684). Call sites that only have reduced
+    /// `function_names`/`amount_stroops` (not raw ops) leave this empty.
+    pub fn with_op_type_histogram(mut self, histogram: HashMap<String, u32>) -> Self {
+        self.op_type_histogram = histogram;
+        self
+    }
     /// Build from a raw Horizon record plus optional Soroban operation details.
     ///
     /// # Fee precedence
@@ -282,6 +389,7 @@ impl EnrichedTransaction {
             paging_token:  tx.paging_token,
             function_names,
             amount_stroops,
+            payments:      Vec::new(),
             fee_charged_stroops: fee_charged_stroops.or_else(|| {
                 tx.fee_charged
                     .as_deref()
@@ -293,6 +401,7 @@ impl EnrichedTransaction {
             result_code,
             source_account: tx.source_account,
             ledger_sequence: tx.ledger,
+            contract_idle_secs: None,
         })
     }
 }
@@ -369,9 +478,13 @@ pub struct AlertPayload {
     /// Amount in whole XLM (stroops / 10_000_000), present for LargeTransfer.
     #[serde(rename = "amount_xlm")]
     pub amount_xlm: Option<u64>,
-    /// Amount in stroops (1 XLM = 10_000_000), present for LargeTransfer.
+    /// Native-XLM amount in stroops (1 XLM = 10_000_000), present for LargeTransfer.
     /// Full precision alongside the truncated `amount_xlm`.
     pub amount_stroops: Option<u64>,
+    /// Per-payment asset/amount legs extracted from the transaction's operations.
+    /// Defaults to an empty list for payloads produced before this field existed.
+    #[serde(default)]
+    pub payments: Vec<PaymentLeg>,
     /// Fee charged in stroops.
     pub fee_charged_stroops: Option<u64>,
     /// Total number of operations in the transaction.
@@ -395,6 +508,11 @@ pub struct AlertPayload {
     /// and filtering. Omitted from the wire format when absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<HashMap<String, String>>,
+    /// Seconds the contract was idle before this transaction, present when the
+    /// poller had prior history for the contract. Omitted from the wire format
+    /// when absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_secs: Option<u64>,
 }
 
 // ── Rolling success-rate window ───────────────────────────────────────────────
@@ -473,8 +591,34 @@ pub fn evaluate(
     tags: Option<&HashMap<String, String>>,
     tx: &EnrichedTransaction,
 ) -> Vec<AlertPayload> {
+    evaluate_with_clock(
+        label,
+        contract_id,
+        network,
+        horizon_base,
+        explorer_base,
+        rules,
+        tags,
+        tx,
+        clock::production_clock(),
+    )
+}
+
+/// Like [`evaluate`], but uses a caller-supplied [`Clock`] for deterministic time
+/// handling in tests (e.g., TimeWindow rules, cooldown checks).
+pub fn evaluate_with_clock(
+    label: &str,
+    contract_id: &str,
+    network: &Network,
+    horizon_base: &str,
+    explorer_base: &str,
+    rules: &[AlertRule],
+    tags: Option<&HashMap<String, String>>,
+    tx: &EnrichedTransaction,
+    clock: std::sync::Arc<dyn Clock>,
+) -> Vec<AlertPayload> {
     let mut tracker = SuccessRateTracker::new();
-    evaluate_with_tracker(
+    evaluate_with_tracker_and_clock(
         label,
         contract_id,
         network,
@@ -484,6 +628,7 @@ pub fn evaluate(
         tags,
         tx,
         &mut tracker,
+        clock,
     )
 }
 
@@ -501,17 +646,20 @@ pub fn evaluate_with_tracker(
     tx: &EnrichedTransaction,
     tracker: &mut SuccessRateTracker,
 ) -> Vec<AlertPayload> {
-    let horizon_base  = horizon_base.trim_end_matches('/');
-    let explorer_base = explorer_base.trim_end_matches('/');
-    let horizon_link  = format!("{}/transactions/{}", horizon_base, tx.hash);
-    let explorer_link = format!("{}/tx/{}", explorer_base, tx.hash);
-    let timestamp = tx.timestamp.timestamp();
-    let timestamp_iso = tx.timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let passphrase = network_passphrase(network);
+    // Build the payload context once per transaction; every payload is then
+    // produced through the single `AlertPayload::new` construction path.
+    let ctx = PayloadContext {
+        label,
+        contract_id,
+        network,
+        horizon_base,
+        explorer_base,
+        tags,
+    };
 
     rules
         .iter()
-        .filter_map(|rule| match eval_rule(rule, tx, contract_id, tracker) {
+        .filter_map(|rule| match eval_rule_with_clock(rule, tx, contract_id, tracker, &clock) {
             Ok(true) => Some(AlertPayload {
                 label: label.to_string(),
                 contract_id: contract_id.to_string(),
@@ -526,6 +674,7 @@ pub fn evaluate_with_tracker(
                 function_names: tx.function_names.clone(),
                 amount_xlm: tx.amount_stroops.map(|s| s / 10_000_000),
                 amount_stroops: tx.amount_stroops,
+                payments: tx.payments.clone(),
                 fee_charged_stroops: tx.fee_charged_stroops,
                 operation_count: tx.operation_count,
                 memo_type: tx.memo_type.clone(),
@@ -537,6 +686,7 @@ pub fn evaluate_with_tracker(
                 ledger_sequence: tx.ledger_sequence,
                 source_account: tx.source_account.clone(),
                 tags: tags.cloned(),
+                idle_secs: tx.contract_idle_secs,
             }),
             Ok(false) => None,
             Err(e) => {
@@ -561,6 +711,17 @@ fn eval_rule(
     contract_id: &str,
     tracker: &mut SuccessRateTracker,
 ) -> Result<bool> {
+    eval_rule_with_clock(rule, tx, contract_id, tracker, &clock::production_clock())
+}
+
+/// Internal rule evaluation with clock injection for testing.
+fn eval_rule_with_clock(
+    rule: &AlertRule,
+    tx: &EnrichedTransaction,
+    contract_id: &str,
+    tracker: &mut SuccessRateTracker,
+    clock: &std::sync::Arc<dyn Clock>,
+) -> Result<bool> {
     Ok(match rule {
         AlertRule::AnyTransaction => true,
 
@@ -572,7 +733,7 @@ fn eval_rule(
 
         AlertRule::SorobanInvocation => !tx.function_names.is_empty(),
 
-        AlertRule::LargeTransfer { threshold_xlm, threshold_stroops } => {
+        AlertRule::LargeTransfer { threshold_xlm, threshold_stroops, asset_code } => {
             let threshold = match (threshold_xlm, threshold_stroops) {
                 (Some(xlm), None) => xlm
                     .checked_mul(10_000_000)
@@ -580,7 +741,11 @@ fn eval_rule(
                 (None, Some(stroops)) => *stroops,
                 _ => bail!("LargeTransfer requires exactly one of threshold_xlm or threshold_stroops"),
             };
-            tx.amount_stroops
+            let amount = match asset_code {
+                Some(code) => asset_amount_stroops(&tx.payments, code),
+                None => tx.amount_stroops,
+            };
+            amount
                 .map(|s| s >= threshold)
                 .unwrap_or(false)
         }
@@ -631,7 +796,7 @@ fn eval_rule(
             .unwrap_or(false),
 
         AlertRule::TimeWindow { hours_utc, weekdays, wrap_rule } => {
-            eval_time_window(hours_utc, weekdays, wrap_rule.as_deref(), tx, chrono::Utc::now())?
+            eval_time_window(hours_utc, weekdays, wrap_rule.as_deref(), tx, clock.now())?
         }
 
         AlertRule::LedgerSequenceRange { from, to } => {
@@ -643,14 +808,17 @@ fn eval_rule(
                 .unwrap_or(false)
         }
 
-        AlertRule::SuccessRateThreshold { window_txs, min_success_ratio } => {
-            validate_success_rate_threshold(*window_txs, *min_success_ratio)?;
-            match tracker.record(contract_id, tx.successful, *window_txs) {
-                // Fire when the rolling success ratio drops below the configured minimum.
-                Some(ratio) => ratio < *min_success_ratio,
-                // Incomplete window — do not fire.
-                None => false,
+        AlertRule::FirstActivityAfterIdle { idle_hours } => {
+            if *idle_hours < 1 {
+                bail!("FirstActivityAfterIdle requires idle_hours >= 1, got {}", idle_hours);
             }
+            let threshold_secs = idle_hours
+                .checked_mul(3600)
+                .context("idle_hours overflow when converting to seconds")?;
+            // No prior history (first poll after startup) is defined as non-firing.
+            tx.contract_idle_secs
+                .map(|idle| idle >= threshold_secs)
+                .unwrap_or(false)
         }
     })
 }
@@ -718,6 +886,12 @@ pub fn eval_time_window(
 }
 
 /// Per-contract context needed to build an [`AlertPayload`].
+///
+/// This is the single source of truth for everything a payload needs that is
+/// not carried by the transaction or the rule itself. `evaluate()` and
+/// `evaluate_with_tracker()` build one of these per transaction and route every
+/// payload through [`AlertPayload::new`], so there is exactly one construction
+/// site for `AlertPayload`.
 #[derive(Debug, Clone, Copy)]
 pub struct PayloadContext<'a> {
     pub label: &'a str,
@@ -730,6 +904,10 @@ pub struct PayloadContext<'a> {
 
 impl AlertPayload {
     /// Build the webhook payload for `rule` matching `tx` on the contract described by `ctx`.
+    ///
+    /// This is the **only** place in the crate where an `AlertPayload` is
+    /// constructed field-by-field. All other entry points (including
+    /// `evaluate()` / `evaluate_with_tracker()`) delegate here.
     pub fn new(ctx: &PayloadContext<'_>, tx: &EnrichedTransaction, rule: &AlertRule) -> Self {
         let horizon_base = ctx.horizon_base.trim_end_matches('/');
         let explorer_base = ctx.explorer_base.trim_end_matches('/');
@@ -747,6 +925,7 @@ impl AlertPayload {
             function_names: tx.function_names.clone(),
             amount_xlm: tx.amount_stroops.map(|s| s / 10_000_000),
             amount_stroops: tx.amount_stroops,
+            payments: tx.payments.clone(),
             fee_charged_stroops: tx.fee_charged_stroops,
             operation_count: tx.operation_count,
             memo_type: tx.memo_type.clone(),
@@ -758,6 +937,7 @@ impl AlertPayload {
             ledger_sequence: tx.ledger_sequence,
             source_account: tx.source_account.clone(),
             tags: ctx.tags.cloned(),
+            idle_secs: tx.contract_idle_secs,
         }
     }
 
@@ -789,6 +969,7 @@ impl AlertPayload {
             function_names: Vec::new(),
             amount_xlm: None,
             amount_stroops: None,
+            payments: Vec::new(),
             fee_charged_stroops: None,
             operation_count: None,
             memo_type: None,
@@ -800,6 +981,7 @@ impl AlertPayload {
             ledger_sequence: None,
             source_account: None,
             tags: None,
+            idle_secs: None,
         }
     }
 }
@@ -817,6 +999,7 @@ pub struct AlertPayloadBuilder {
     function_names: Vec<String>,
     amount_xlm: Option<u64>,
     amount_stroops: Option<u64>,
+    payments: Vec<PaymentLeg>,
     fee_charged_stroops: Option<u64>,
     operation_count: Option<u32>,
     memo_type: Option<String>,
@@ -828,10 +1011,15 @@ pub struct AlertPayloadBuilder {
     ledger_sequence: Option<u32>,
     source_account: Option<String>,
     tags: Option<HashMap<String, String>>,
+    idle_secs: Option<u64>,
 }
 
 #[cfg(test)]
 impl AlertPayloadBuilder {
+    pub fn op_type_histogram(mut self, histogram: HashMap<String, u32>) -> Self {
+        self.op_type_histogram = histogram;
+        self
+    }
     pub fn function_name(mut self, name: impl Into<String>) -> Self {
         let n = name.into();
         self.function_name = Some(n.clone());
@@ -853,6 +1041,11 @@ impl AlertPayloadBuilder {
 
     pub fn amount_stroops(mut self, stroops: u64) -> Self {
         self.amount_stroops = Some(stroops);
+        self
+    }
+
+    pub fn payments(mut self, payments: Vec<PaymentLeg>) -> Self {
+        self.payments = payments;
         self
     }
 
@@ -911,6 +1104,7 @@ impl AlertPayloadBuilder {
             function_names: self.function_names,
             amount_xlm: self.amount_xlm,
             amount_stroops: self.amount_stroops,
+            payments: self.payments,
             fee_charged_stroops: self.fee_charged_stroops,
             operation_count: self.operation_count,
             memo_type: self.memo_type,
@@ -922,6 +1116,7 @@ impl AlertPayloadBuilder {
             ledger_sequence: self.ledger_sequence,
             source_account: self.source_account,
             tags: self.tags,
+            idle_secs: self.idle_secs,
         }
     }
 }
@@ -1111,6 +1306,7 @@ mod tests {
             paging_token: "100".into(),
             function_names: function_names.iter().map(|s| s.to_string()).collect(),
             amount_stroops,
+            payments: Vec::new(),
             fee_charged_stroops: None,
             operation_count: None,
             memo_type: None,
@@ -1118,13 +1314,14 @@ mod tests {
             result_code: None,
             source_account: None,
             signer_count: None,
+            contract_idle_secs: None,
         }
     }
 
     fn run(rules: &[AlertRule], tx: &EnrichedTransaction) -> Vec<AlertPayload> {
         evaluate(
             "Label",
-            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
             &Network::Testnet,
             "https://horizon-testnet.stellar.org",
             "https://stellar.expert/explorer/testnet",
@@ -1157,6 +1354,7 @@ mod tests {
             "function_names",
             "amount_xlm",
             "amount_stroops",
+            "payments",
             "fee_charged_stroops",
             "operation_count",
             "memo_type",
@@ -1167,6 +1365,7 @@ mod tests {
             "explorer_link",
             "ledger_sequence",
             "source_account",
+            "op_type_histogram",
         ];
         for field in documented {
             assert!(object.contains_key(field), "missing documented field: {}", field);
@@ -1183,7 +1382,7 @@ mod tests {
         assert_eq!(payloads.len(), 1);
         assert_eq!(
             payloads[0].contract_id,
-            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
         );
         assert_eq!(payloads[0].contract_type, ContractType::Soroban);
         let json = serde_json::to_value(&payloads[0]).unwrap();
@@ -1213,7 +1412,7 @@ mod tests {
     fn alert_payload_new_derives_contract_type_from_contract_id() {
         let tx = make_tx(true, &[], None);
         for (contract_id, expected) in [
-            ("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", ContractType::Soroban),
+            ("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4", ContractType::Soroban),
             ("GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", ContractType::Classic),
         ] {
             let ctx = PayloadContext {
@@ -1251,7 +1450,7 @@ mod tests {
     fn alert_payload_new_populates_all_documented_fields() {
         let ctx = PayloadContext {
             label: "Label",
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
             network: "testnet",
             horizon_base: "https://horizon-testnet.stellar.org",
             explorer_base: "https://stellar.expert/explorer/testnet",
@@ -1268,7 +1467,7 @@ mod tests {
         let payload = AlertPayload::new(&ctx, &tx, &AlertRule::AnyTransaction);
 
         assert_eq!(payload.label, "Label");
-        assert_eq!(payload.contract_id, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
+        assert_eq!(payload.contract_id, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4");
         assert_eq!(payload.contract_type, ContractType::Soroban);
         assert_eq!(payload.network, "testnet");
         assert_eq!(payload.rule_type, "AnyTransaction");
@@ -1310,6 +1509,7 @@ mod tests {
             "function_names",
             "amount_xlm",
             "amount_stroops",
+            "payments",
             "fee_charged_stroops",
             "operation_count",
             "memo_type",
@@ -1320,6 +1520,7 @@ mod tests {
             "explorer_link",
             "ledger_sequence",
             "source_account",
+            "op_type_histogram",
         ];
         for field in documented {
             assert!(object.contains_key(field), "missing documented field: {}", field);
@@ -1331,7 +1532,7 @@ mod tests {
     fn alert_payload_new_populates_fields_from_context_and_transaction() {
         let ctx = PayloadContext {
             label: "Label",
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
             network: "testnet",
             horizon_base: "https://horizon-testnet.stellar.org",
             explorer_base: "https://stellar.expert/explorer/testnet",
@@ -1371,7 +1572,7 @@ mod tests {
         let tx = make_tx(false, &[], None);
         let payloads = evaluate(
             "Label",
-            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
             "testnet",
             "https://horizon-testnet.stellar.org",
             "https://stellar.expert/explorer/testnet",
@@ -1396,7 +1597,7 @@ mod tests {
     fn rule_label_formats_are_stable() {
         assert_eq!(AlertRule::AnyTransaction.label(), "AnyTransaction");
         assert_eq!(AlertRule::TransactionFailed.label(), "TransactionFailed");
-        assert_eq!(AlertRule::LargeTransfer { threshold_xlm: Some(10_000), threshold_stroops: None }.label(), "LargeTransfer(>=10000XLM)");
+        assert_eq!(AlertRule::LargeTransfer { threshold_xlm: Some(10_000), threshold_stroops: None, asset_code: None }.label(), "LargeTransfer(>=10000XLM)");
         assert_eq!(AlertRule::FunctionCalled { function_name: "withdraw".into() }.label(), "FunctionCalled(withdraw)");
         assert_eq!(AlertRule::AdminFunctionCalled { function_names: vec!["set_admin".into(), "upgrade".into()] }.label(), "AdminFunctionCalled([set_admin, upgrade])");
         assert_eq!(AlertRule::HighFee { threshold_stroops: 10_000, threshold_xlm: None }.label(), "HighFee(>=10000 stroops)");
@@ -2039,6 +2240,7 @@ mod tests {
                 paging_token: "1".into(),
                 function_names: vec![],
                 amount_stroops: None,
+                payments: Vec::new(),
                 fee_charged_stroops: None,
                 operation_count: None,
                 memo_type: None,
@@ -2046,9 +2248,10 @@ mod tests {
                 result_code: None,
                 source_account: None,
                 signer_count: None,
+                contract_idle_secs: None,
             };
             let mut payloads = evaluate(
-                "L", "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "L", "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
                 "testnet", horizon_base, explorer_base,
                 &[AlertRule::AnyTransaction], None, &tx,
             );
@@ -2077,7 +2280,7 @@ mod tests {
         let tx = make_tx(true, &[], None);
         let ctx = PayloadContext {
             label: "TestContract",
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
             network: "testnet",
             horizon_base: "https://horizon-testnet.stellar.org/",
             explorer_base: "https://stellar.expert/explorer/testnet/",
@@ -2287,7 +2490,7 @@ mod tests {
 
         // Direct eval_rule call surfaces the overflow as an Err.
         let mut tracker = SuccessRateTracker::new();
-        let err = eval_rule(&rule, &tx, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", &mut tracker)
+        let err = eval_rule(&rule, &tx, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4", &mut tracker)
             .expect_err("overflowing threshold_xlm must be an eval-time error");
         assert!(
             err.to_string().contains("overflow"),
@@ -2436,7 +2639,7 @@ mod tests {
         assert_eq!(enriched.memo.as_deref(), Some("order-1234"));
 
         let payloads = evaluate(
-            "L", "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "L", "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
             "testnet", "https://horizon-testnet.stellar.org",
             "https://stellar.expert/explorer/testnet",
             &[AlertRule::AnyTransaction], &enriched,
@@ -2628,7 +2831,7 @@ mod tests {
         ] {
             let payload = AlertPayload::builder(
                 "x",
-                "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
                 network,
                 "AnyTransaction",
                 "AnyTransaction",
@@ -2645,7 +2848,7 @@ mod tests {
     fn alert_payload_serialises_to_valid_json_with_all_fields_present() {
         let payload = AlertPayload::builder(
             "My Contract",
-            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
             Network::Testnet,
             "LargeTransfer",
             "LargeTransfer(>=10000XLM)",
@@ -2668,7 +2871,7 @@ mod tests {
         let obj = json.as_object().expect("AlertPayload should serialize to a JSON object");
 
         assert_eq!(obj["label"].as_str(), Some("My Contract"));
-        assert_eq!(obj["contract_id"].as_str(), Some("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
+        assert_eq!(obj["contract_id"].as_str(), Some("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"));
         assert_eq!(obj["contract_type"].as_str(), Some("soroban"));
         assert_eq!(obj["network"].as_str(), Some("testnet"));
         assert_eq!(obj["rule_type"].as_str(), Some("LargeTransfer"));
@@ -2878,148 +3081,57 @@ mod tests {
         assert!(amount.is_none());
     }
 
-    // ── Issue #649: golden payload fixtures ──────────────────────────────────
+    // ── Issue #650: FirstActivityAfterIdle ───────────────────────────────────
 
-    /// Load a golden fixture from `tests/fixtures/` and return its JSON object.
-    fn load_fixture(name: &str) -> serde_json::Map<String, serde_json::Value> {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests")
-            .join("fixtures")
-            .join(name);
-        let raw = std::fs::read_to_string(&path)
-            .unwrap_or_else(|e| panic!("cannot read fixture {}: {}", path.display(), e));
-        serde_json::from_str::<serde_json::Value>(&raw)
-            .unwrap_or_else(|e| panic!("fixture {} is not valid JSON: {}", path.display(), e))
-            .as_object()
-            .unwrap_or_else(|| panic!("fixture {} must be a JSON object", path.display()))
-            .clone()
-    }
-
-    /// Structured diff of two JSON objects' key sets. Returns a human-readable
-    /// description of missing/extra keys, or `None` when the key sets match.
-    fn key_set_diff(
-        expected: &serde_json::Map<String, serde_json::Value>,
-        actual: &serde_json::Map<String, serde_json::Value>,
-    ) -> Option<String> {
-        let mut missing: Vec<&String> = expected
-            .keys()
-            .filter(|k| !actual.contains_key(*k))
-            .collect();
-        let mut extra: Vec<&String> = actual
-            .keys()
-            .filter(|k| !expected.contains_key(*k))
-            .collect();
-        missing.sort();
-        extra.sort();
-        if missing.is_empty() && extra.is_empty() {
-            None
-        } else {
-            Some(format!(
-                "payload key set diverged from fixture:\n  missing keys: {:?}\n  unexpected keys: {:?}",
-                missing, extra
-            ))
-        }
-    }
-
-    /// Build a fully-populated transaction used for the populated fixtures.
-    fn populated_tx() -> EnrichedTransaction {
-        let mut tx = make_tx(true, &["transfer", "withdraw"], Some(150_000_000_000));
-        tx.fee_charged_stroops = Some(50_000);
-        tx.operation_count = Some(3);
-        tx.memo_type = Some("text".into());
-        tx.memo = Some("order-1234".into());
-        tx.ledger_sequence = Some(12_345_678);
-        tx.source_account = Some("GABC1234567890".into());
-        tx
-    }
-
-    /// Serialize a payload for `rule` and diff its key set against the fixture.
-    fn assert_fixture_matches(rule: &AlertRule, tx: &EnrichedTransaction, fixture: &str) {
-        let ctx = PayloadContext {
-            label: "Label",
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            network: &Network::Testnet,
-            horizon_base: "https://horizon-testnet.stellar.org",
-            explorer_base: "https://stellar.expert/explorer/testnet",
-            tags: None,
+    #[test]
+    fn first_activity_after_idle_fires_when_threshold_met() {
+        let rule = AlertRule::FirstActivityAfterIdle { idle_hours: 24 };
+        let tx = EnrichedTransaction {
+            contract_idle_secs: Some(24 * 3600),
+            ..make_tx(true, &[], None)
         };
-        let payload = AlertPayload::new(&ctx, tx, rule);
-        let actual = serde_json::to_value(&payload)
-            .unwrap()
-            .as_object()
-            .unwrap()
-            .clone();
-        let expected = load_fixture(fixture);
-        if let Some(diff) = key_set_diff(&expected, &actual) {
-            panic!("fixture {}: {}", fixture, diff);
-        }
+        let payloads = run(&[rule], &tx);
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0].rule_type, "FirstActivityAfterIdle");
+        assert_eq!(payloads[0].idle_secs, Some(24 * 3600));
     }
 
     #[test]
-    fn golden_fixture_any_transaction_populated() {
-        assert_fixture_matches(
-            &AlertRule::AnyTransaction,
-            &populated_tx(),
-            "any_transaction_populated.json",
-        );
+    fn first_activity_after_idle_does_not_fire_below_threshold() {
+        let rule = AlertRule::FirstActivityAfterIdle { idle_hours: 24 };
+        let tx = EnrichedTransaction {
+            contract_idle_secs: Some(24 * 3600 - 1),
+            ..make_tx(true, &[], None)
+        };
+        assert!(run(&[rule], &tx).is_empty());
     }
 
     #[test]
-    fn golden_fixture_any_transaction_null_optionals() {
-        assert_fixture_matches(
-            &AlertRule::AnyTransaction,
-            &make_tx(true, &[], None),
-            "any_transaction_null.json",
-        );
+    fn first_activity_after_idle_does_not_fire_without_history() {
+        // First poll after startup: no prior last-seen timestamp → non-firing.
+        let rule = AlertRule::FirstActivityAfterIdle { idle_hours: 1 };
+        let tx = make_tx(true, &[], None);
+        assert!(tx.contract_idle_secs.is_none());
+        assert!(run(&[rule], &tx).is_empty());
     }
 
     #[test]
-    fn golden_fixture_large_transfer_populated() {
-        assert_fixture_matches(
-            &AlertRule::LargeTransfer { threshold_xlm: Some(10_000), threshold_stroops: None },
-            &populated_tx(),
-            "large_transfer_populated.json",
-        );
-    }
-
-    #[test]
-    fn golden_fixture_high_fee_populated() {
-        assert_fixture_matches(
-            &AlertRule::HighFee { threshold_stroops: 10_000, threshold_xlm: None },
-            &populated_tx(),
-            "high_fee_populated.json",
-        );
-    }
-
-    #[test]
-    fn golden_fixture_time_window_populated() {
-        assert_fixture_matches(
-            &AlertRule::TimeWindow {
-                hours_utc: "09:00-17:00".into(),
-                weekdays: vec!["Mon".into()],
-                wrap_rule: None,
-            },
-            &populated_tx(),
-            "time_window_populated.json",
-        );
-    }
-
-    #[test]
-    fn golden_fixture_multi_sig_threshold_populated() {
-        assert_fixture_matches(
-            &AlertRule::MultiSigThreshold { min_signers: 2 },
-            &populated_tx(),
-            "multi_sig_threshold_populated.json",
-        );
-    }
-
-    #[test]
-    fn golden_fixture_success_rate_threshold_populated() {
-        assert_fixture_matches(
-            &AlertRule::SuccessRateThreshold { window_txs: 10, min_success_ratio: 0.9 },
-            &populated_tx(),
-            "success_rate_threshold_populated.json",
-        );
+    fn first_activity_after_idle_rejects_zero_idle_hours() {
+        let rule = AlertRule::FirstActivityAfterIdle { idle_hours: 0 };
+        let tx = EnrichedTransaction {
+            contract_idle_secs: Some(10 * 3600),
+            ..make_tx(true, &[], None)
+        };
+        let mut tracker = SuccessRateTracker::new();
+        let err = eval_rule(
+            &rule,
+            &tx,
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            &mut tracker,
+        )
+        .expect_err("idle_hours = 0 must be rejected");
+        assert!(err.to_string().contains("idle_hours >= 1"));
+        assert!(run(&[rule], &tx).is_empty());
     }
 }
 

@@ -1,6 +1,14 @@
 poll_interval_seconds = 10
 # webhook_timeout_seconds = 15   # optional: per-request webhook delivery timeout in seconds (default: 15)
 # batch_alerts_per_tx = true     # optional: group alerts by transaction hash and send a single webhook POST (default: false)
+# horizon_page_size = 200        # optional: number of transactions requested per Horizon page (default: 200, valid range: 50-200)
+#                                #   Smaller pages lower peak memory and latency per request for busy contracts on
+#                                #   constrained hosts, at the cost of more requests. Larger pages reduce the number of
+#                                #   requests needed for batch catch-up runs, at the cost of higher peak memory.
+#                                #   Values outside 50-200 are rejected with a validation error naming `horizon_page_size`.
+# dead_letter_file = "/var/lib/txwatch/dead-letter.jsonl"   # optional: path to a JSONL dead-letter file for webhook deliveries that exhaust all retries (default: disabled)
+# dead_letter_max_bytes = 10485760   # optional: rotate/truncate the dead-letter file once it exceeds this many bytes (default: 10485760, i.e. 10 MiB)
+=======
 
 # ---------------------------------------------------------------------------
 # Rule templates (optional)
@@ -34,12 +42,13 @@ baseline = [
 [[contracts]]
 label       = "My Escrow Contract"
 # Replace with your actual Soroban contract address (56 characters, starts with 'C')
-contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
 network     = "testnet"
 webhook_url = "https://hooks.example.com/my-webhook"
-# webhook_secret = "my-secret-token"   # optional: HMAC-SHA256 signature sent as X-TxWatch-Signature header
+# webhook_secret = "${TXWATCH_WEBHOOK_SECRET}"   # optional: HMAC-SHA256 signature sent as X-TxWatch-Signature header (load secrets via ${VAR} interpolation, never inline literals)
 # horizon_url = "https://horizon-testnet.stellar.org"   # optional: per-contract Horizon URL override (defaults to the network's public Horizon)
 # webhook_rule_filter = ["LargeTransfer", "TransactionFailed"]   # optional: only deliver alerts whose rule_type is in this list; empty list (default) delivers all rule types
+# webhook_compress = true   # optional: gzip-compress webhook request bodies and send Content-Encoding: gzip (default: false); the HMAC signature is computed over the uncompressed body
 # alert_cooldown_secs = 300   # optional: suppress repeated alerts of the same rule type for 5 minutes
 
   # Mixed template reference + inline rule: "baseline" expands to the
@@ -52,10 +61,25 @@ webhook_url = "https://hooks.example.com/my-webhook"
   min_success_rate = 0.95   # alert when success rate drops below 95%
   window_size      = 100    # over the last 100 transactions
 
+  # Example: LedgerSequenceRange rule (from <= to required).
+  # Fires for transactions whose ledger_sequence falls within [from, to].
+  # Does not fire when Horizon omits ledger_sequence.
+  #  [[contracts.rules]]
+  #  type = "LedgerSequenceRange"
+  #  from = 50000000
+  #  to   = 50100000
+
+  # Example: FunctionCallCount rule (min_count must be >= 1).
+  # Counts invocations of `function_name` per transaction (not per cycle).
+  #  [[contracts.rules]]
+  #  type          = "FunctionCallCount"
+  #  function_name = "mint"
+  #  min_count     = 3
+
 [[contracts]]
 label       = "Mainnet Vault"
 # Replace with your actual Soroban contract address (56 characters, starts with 'C')
-contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+contract_id = "CAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQMCJ"
 network     = "mainnet"
 webhook_url = "https://hooks.example.com/vault-webhook"
 # horizon_url = "https://my-private-horizon.example.com"   # optional: per-contract Horizon URL override
@@ -82,12 +106,12 @@ webhook_url = "https://hooks.example.com/vault-webhook"
 [[contracts]]
 label       = "Mainnet Bridge Gateway"
 # Replace with your actual Soroban contract address (56 characters, starts with 'C')
-contract_id = "CDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
+contract_id = "CAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBRQDC"
 # network must be one of: mainnet / testnet / futurenet
 network     = "mainnet"
 # webhook_url can differ per contract — this allows routing alerts to different endpoints
 webhook_url = "https://hooks.example.com/bridge-webhook"
-# webhook_secret = "another-secret-token"
+# webhook_secret = "${TXWATCH_BRIDGE_WEBHOOK_SECRET}"   # optional: load secrets via ${VAR} interpolation, never inline literals
 # horizon_url = "https://horizon.stellar.org"   # optional: per-contract Horizon URL override
 # webhook_rule_filter = ["HighFee"]   # optional: only deliver HighFee alerts to this webhook
 
@@ -138,7 +162,8 @@ webhook_url = "https://hooks.example.com/bridge-webhook"
 #    Wrong:  webhook_rule_filter = ["LargeTransfer", "NotARule"]
 #    Error:  unknown rule type "NotARule" in webhook_rule_filter
 #    Fix:    use only valid rule types, e.g. LargeTransfer, AdminFunctionCalled,
-#            TransactionFailed, AnyTransaction, FunctionCalled, HighFee
+#            TransactionFailed, AnyTransaction, FunctionCalled, HighFee,
+#            LedgerSequenceRange, FunctionCallCount
 #            (an empty list delivers all rule types)
 #
 # 6) Unknown rule template reference

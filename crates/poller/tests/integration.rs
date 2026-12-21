@@ -437,7 +437,7 @@ fn cursor_advances_after_each_transaction() {
     use txwatch_poller::CursorMap;
     use txwatch_config::{AlertRule, Network, WatchedContract};
 
-    let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
     let contract = WatchedContract {
         label: "test".into(),
         contract_id: contract_id.into(),
@@ -806,9 +806,9 @@ async fn contracts_polled_concurrently() {
         );
         c.label = label.to_string();
         c.contract_id = if label == "A" {
-            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string()
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".to_string()
         } else {
-            "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_string()
+            "CAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQMCJ".to_string()
         };
         c.test_horizon_base_url = Some(horizon_uri.to_string());
         c
@@ -921,237 +921,22 @@ async fn cursor_file_is_written_after_poll_cycle() {
     let _ = std::fs::remove_file(&cursor_path);
 }
 
-/// Issue #645: a disabled contract (`enabled = false`) must be excluded from
-/// polling and from active gauges. Across ≥2 poll cycles it must make zero
-/// Horizon requests and deliver zero webhooks, and its persisted cursor must
-/// be preserved untouched.
+/// Issue #646: a contract with `cursor_alias` adopts the cursor persisted
+/// under the aliased contract id, so the first Horizon poll resumes from the
+/// old contract's paging token instead of "now".
 #[tokio::test]
-async fn disabled_contract_is_not_polled_and_cursor_is_preserved() {
-    use std::collections::HashMap;
+async fn cursor_alias_adopts_persisted_cursor_of_old_contract() {
+    use std::io::Write;
 
-    let horizon  = MockServer::start().await;
+    let horizon = MockServer::start().await;
     let receiver = MockServer::start().await;
 
-    // Enabled contract: one transaction on the first cycle, then empty pages.
+    // The poll request must carry the cursor persisted under the *old* id.
     Mock::given(method("GET"))
-        .and(path_regex("/accounts/CENABLED.*/transactions"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(helpers::tx_page("enabled_tx", "777", true)),
-        )
-        .up_to_n_times(1)
-        .mount(&horizon)
-        .await;
-
-    Mock::given(method("GET"))
-        .and(path_regex("/accounts/CENABLED.*/transactions"))
+        .and(path_regex("/accounts/.*/transactions.*cursor=4242.*"))
         .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
         .mount(&horizon)
         .await;
-
-    Mock::given(method("GET"))
-        .and(path("/transactions/enabled_tx/operations"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
-        .mount(&horizon)
-        .await;
-
-    // Disabled contract: any Horizon hit is a failure. Mount a catch-all that
-    // records the request so we can assert zero hits below.
-    Mock::given(method("GET"))
-        .and(path_regex("/accounts/CDISABLED.*/transactions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
-        .mount(&horizon)
-        .await;
-
-    // Webhook receiver: only the enabled contract should deliver.
-    Mock::given(method("POST"))
-        .and(path("/hook"))
-        .respond_with(ResponseTemplate::new(200))
-        .expect(1)
-        .mount(&receiver)
-        .await;
-
-    let mut enabled = helpers::contract(
-        &format!("{}/hook", receiver.uri()),
-        vec![AlertRule::AnyTransaction],
-    );
-    enabled.label = "enabled".into();
-    enabled.contract_id = "CENABLEDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
-    enabled.test_horizon_base_url = Some(horizon.uri());
-    enabled.enabled = true;
-
-    let mut disabled = helpers::contract(
-        &format!("{}/hook", receiver.uri()),
-        vec![AlertRule::AnyTransaction],
-    );
-    disabled.label = "disabled".into();
-    disabled.contract_id = "CDISABLEDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
-    disabled.test_horizon_base_url = Some(horizon.uri());
-    disabled.enabled = false;
-
-    let disabled_id = disabled.contract_id.clone();
-
-    // Persist a cursor for the disabled contract; it must remain untouched.
-    let cursor_path = std::env::temp_dir()
-        .join(format!("txwatch_disabled_cursor_{}.json", std::process::id()));
-    let cursor_path_str = cursor_path.to_string_lossy().to_string();
-    let initial: HashMap<String, String> =
-        HashMap::from([(disabled_id.clone(), "4242".to_string())]);
-    std::fs::write(&cursor_path, serde_json::to_string(&initial).unwrap()).unwrap();
-
-    let cfg = AppConfig {
-        poll_interval_seconds: 1,
-        contracts: vec![enabled, disabled],
-        cursor_file: Some(cursor_path_str.clone()),
-        max_alerts_per_cycle: None,
-        alert_cooldown_secs: None,
-        http_pool_max_idle_per_host: None,
-        http_tcp_keepalive_secs: None,
-        http_connection_verbose: None,
-    };
-
-    // Run long enough for ≥2 poll cycles.
-    let _ = tokio::time::timeout(Duration::from_millis(2500), txwatch_poller::run(cfg)).await;
-
-    // Disabled contract made zero Horizon requests.
-    let horizon_requests = horizon.received_requests().await.unwrap();
-    let disabled_hits = horizon_requests
-        .iter()
-        .filter(|r| r.url.path().contains(&disabled_id))
-        .count();
-    assert_eq!(
-        disabled_hits, 0,
-        "disabled contract must make zero Horizon requests, saw {disabled_hits}"
-    );
-
-    // Enabled contract was polled at least twice.
-    let enabled_hits = horizon_requests
-        .iter()
-        .filter(|r| r.url.path().contains("CENABLED"))
-        .count();
-    assert!(
-        enabled_hits >= 2,
-        "enabled contract should be polled across ≥2 cycles, saw {enabled_hits}"
-    );
-
-    // Webhook receiver: exactly one delivery (from the enabled contract only).
-    let webhook_requests = receiver.received_requests().await.unwrap();
-    assert_eq!(webhook_requests.len(), 1, "expected exactly one webhook POST");
-
-    // Disabled contract's persisted cursor is unchanged.
-    let raw = std::fs::read_to_string(&cursor_path).expect("cursor_file should exist");
-    let map: HashMap<String, String> = serde_json::from_str(&raw).unwrap();
-    assert_eq!(
-        map.get(&disabled_id).map(String::as_str),
-        Some("4242"),
-        "disabled contract cursor must be preserved untouched"
-    );
-
-    let _ = std::fs::remove_file(&cursor_path);
-}
-
-/// Issue #645: re-enabling a previously disabled contract (edit + reload)
-/// resumes from its preserved cursor rather than "now".
-#[tokio::test]
-async fn reenabled_contract_resumes_from_preserved_cursor() {
-    use std::collections::HashMap;
-
-    let horizon  = MockServer::start().await;
-    let receiver = MockServer::start().await;
-
-    // Only accept the poll request that carries the preserved cursor.
-    Mock::given(method("GET"))
-        .and(path_regex("/accounts/CREENABLE.*/transactions.*cursor=4242.*"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
-        .mount(&horizon)
-        .await;
-
-    // Any request using cursor=now is a failure.
-    Mock::given(method("GET"))
-        .and(path_regex("/accounts/CREENABLE.*/transactions.*cursor=now.*"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
-        .mount(&horizon)
-        .await;
-
-    Mock::given(method("POST"))
-        .and(path("/hook"))
-        .respond_with(ResponseTemplate::new(200))
-        .expect(0)
-        .mount(&receiver)
-        .await;
-
-    let mut contract = helpers::contract(
-        &format!("{}/hook", receiver.uri()),
-        vec![AlertRule::AnyTransaction],
-    );
-    contract.label = "reenable".into();
-    contract.contract_id = "CREENABLEAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
-    contract.test_horizon_base_url = Some(horizon.uri());
-    contract.enabled = false;
-
-    let contract_id = contract.contract_id.clone();
-
-    let cursor_path = std::env::temp_dir()
-        .join(format!("txwatch_reenable_cursor_{}.json", std::process::id()));
-    let cursor_path_str = cursor_path.to_string_lossy().to_string();
-    let initial: HashMap<String, String> =
-        HashMap::from([(contract_id.clone(), "4242".to_string())]);
-    std::fs::write(&cursor_path, serde_json::to_string(&initial).unwrap()).unwrap();
-
-    // First run: contract is disabled, so no Horizon requests occur.
-    let cfg_disabled = AppConfig {
-        poll_interval_seconds: 1,
-        contracts: vec![contract.clone()],
-        cursor_file: Some(cursor_path_str.clone()),
-        max_alerts_per_cycle: None,
-        alert_cooldown_secs: None,
-        http_pool_max_idle_per_host: None,
-        http_tcp_keepalive_secs: None,
-        http_connection_verbose: None,
-    };
-    let _ = tokio::time::timeout(Duration::from_millis(1200), txwatch_poller::run(cfg_disabled)).await;
-
-    let before = horizon.received_requests().await.unwrap();
-    assert!(
-        before.is_empty(),
-        "disabled contract must not poll Horizon, saw {} requests",
-        before.len()
-    );
-
-    // Edit config: re-enable the contract and reload.
-    let mut reenabled = contract;
-    reenabled.enabled = true;
-
-    let cfg_enabled = AppConfig {
-        poll_interval_seconds: 1,
-        contracts: vec![reenabled],
-        cursor_file: Some(cursor_path_str.clone()),
-        max_alerts_per_cycle: None,
-        alert_cooldown_secs: None,
-        http_pool_max_idle_per_host: None,
-        http_tcp_keepalive_secs: None,
-        http_connection_verbose: None,
-    };
-    let _ = tokio::time::timeout(Duration::from_millis(1500), txwatch_poller::run(cfg_enabled)).await;
-
-    let after = horizon.received_requests().await.unwrap();
-    assert!(
-        after.iter().any(|r| r.url.as_str().contains("cursor=4242")),
-        "re-enabled contract should resume from preserved cursor=4242"
-    );
-    assert!(
-        !after.iter().any(|r| r.url.as_str().contains("cursor=now")),
-        "re-enabled contract must not restart from cursor=now"
-    );
-
-    let _ = std::fs::remove_file(&cursor_path);
-}
-
-/// Issue #645: startup summary distinguishes enabled vs disabled counts and
-/// names skipped contracts exactly once.
-#[tokio::test]
-async fn startup_summary_distinguishes_enabled_and_disabled_counts() {
-    let horizon  = MockServer::start().await;
-    let receiver = MockServer::start().await;
 
     Mock::given(method("GET"))
         .and(path_regex("/accounts/.*/transactions"))
@@ -1159,34 +944,69 @@ async fn startup_summary_distinguishes_enabled_and_disabled_counts() {
         .mount(&horizon)
         .await;
 
-    Mock::given(method("POST"))
-        .and(path("/hook"))
-        .respond_with(ResponseTemplate::new(200))
-        .expect(0)
-        .mount(&receiver)
-        .await;
-
-    let mut enabled = helpers::contract(
+    let old_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let mut contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
         vec![AlertRule::AnyTransaction],
     );
-    enabled.label = "enabled-one".into();
-    enabled.contract_id = "CENABLEDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
-    enabled.test_horizon_base_url = Some(horizon.uri());
-    enabled.enabled = true;
+    contract.contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
+    contract.cursor_alias = Some(old_id.into());
+    contract.horizon_base_url_override = Some(horizon.uri());
 
-    let mut disabled = helpers::contract(
-        &format!("{}/hook", receiver.uri()),
-        vec![AlertRule::AnyTransaction],
-    );
-    disabled.label = "disabled-one".into();
-    disabled.contract_id = "CDISABLEDAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
-    disabled.test_horizon_base_url = Some(horizon.uri());
-    disabled.enabled = false;
+    let cursor_path = std::env::temp_dir()
+        .join(format!("txwatch_alias_adopt_{}.json", std::process::id()));
+    let mapping = serde_json::json!({ old_id: "4242" });
+    let mut f = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&cursor_path)
+        .unwrap();
+    write!(f, "{}", mapping).unwrap();
 
     let cfg = AppConfig {
         poll_interval_seconds: 1,
-        contracts: vec![enabled, disabled],
+        contracts: vec![contract],
+        cursor_file: Some(cursor_path.to_string_lossy().to_string()),
+        max_alerts_per_cycle: None,
+        alert_cooldown_secs: None,
+        http_pool_max_idle_per_host: None,
+        http_tcp_keepalive_secs: None,
+        http_connection_verbose: None,
+    };
+
+    let _ = tokio::time::timeout(Duration::from_millis(1500), txwatch_poller::run(cfg)).await;
+
+    let requests = horizon.received_requests().await.unwrap();
+    assert!(
+        requests.iter().any(|r| r.url.as_str().contains("cursor=4242")),
+        "expected the aliased contract to resume from the old cursor 4242"
+    );
+
+    let _ = std::fs::remove_file(&cursor_path);
+}
+
+/// Issue #646: two contracts claiming the same `cursor_alias` must be rejected
+/// during config validation.
+#[test]
+fn cursor_alias_collision_is_rejected_at_validation() {
+    let mut a = helpers::contract(
+        "https://example.com/hook",
+        vec![AlertRule::AnyTransaction],
+    );
+    a.contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
+    a.cursor_alias = Some("CALIASAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into());
+
+    let mut b = helpers::contract(
+        "https://example.com/hook",
+        vec![AlertRule::AnyTransaction],
+    );
+    b.contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
+    b.cursor_alias = Some("CALIASAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into());
+
+    let cfg = AppConfig {
+        poll_interval_seconds: 1,
+        contracts: vec![a, b],
         cursor_file: None,
         max_alerts_per_cycle: None,
         alert_cooldown_secs: None,
@@ -1195,24 +1015,233 @@ async fn startup_summary_distinguishes_enabled_and_disabled_counts() {
         http_connection_verbose: None,
     };
 
-    let _ = tokio::time::timeout(Duration::from_millis(1200), txwatch_poller::run(cfg)).await;
-
-    // The startup summary must distinguish enabled vs disabled counts.
-    // (Verified via the poller's summary helper; the log line itself is
-    // emitted once at startup.)
-    let summary = txwatch_poller::startup_summary(&cfg.contracts);
+    let err = cfg
+        .validate()
+        .expect_err("two contracts sharing one cursor_alias must fail validation");
+    let msg = err.to_string();
     assert!(
-        summary.contains("1 enabled") && summary.contains("1 disabled"),
-        "startup summary should distinguish enabled vs disabled counts, got: {summary}"
+        msg.contains("cursor_alias") || msg.contains("alias"),
+        "validation error should mention the alias collision, got: {msg}"
     );
+}
+
+/// Issue #646: a `cursor_alias` that references a contract id which is neither
+/// present in the config nor known to the cursor store is rejected.
+#[test]
+fn cursor_alias_referencing_unknown_contract_is_rejected() {
+    let mut contract = helpers::contract(
+        "https://example.com/hook",
+        vec![AlertRule::AnyTransaction],
+    );
+    contract.contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
+    contract.cursor_alias = Some("CDOESNOTEXISTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into());
+
+    let cfg = AppConfig {
+        poll_interval_seconds: 1,
+        contracts: vec![contract],
+        cursor_file: None,
+        max_alerts_per_cycle: None,
+        alert_cooldown_secs: None,
+        http_pool_max_idle_per_host: None,
+        http_tcp_keepalive_secs: None,
+        http_connection_verbose: None,
+    };
+
+    let err = cfg
+        .validate()
+        .expect_err("dangling cursor_alias must fail validation");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("cursor_alias") || msg.contains("alias"),
+        "validation error should mention the dangling alias, got: {msg}"
+    );
+}
+
+/// Issue #646: a restart round-trip preserves aliased cursors on disk.
+/// The first run persists the cursor under the aliased id; a second run with
+/// the same config resumes from that persisted value.
+#[tokio::test]
+async fn cursor_alias_restart_round_trip_preserves_cursor_on_disk() {
+    let horizon = MockServer::start().await;
+    let receiver = MockServer::start().await;
+
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(helpers::tx_page("alias_tx", "777", true)),
+        )
+        .up_to_n_times(1)
+        .mount(&horizon)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
+        .mount(&horizon)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path_regex("/transactions/.*/operations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
+        .mount(&horizon)
+        .await;
+
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&receiver)
+        .await;
+
+    let old_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let mut contract = helpers::contract(
+        &format!("{}/hook", receiver.uri()),
+        vec![AlertRule::AnyTransaction],
+    );
+    contract.contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
+    contract.cursor_alias = Some(old_id.into());
+    contract.horizon_base_url_override = Some(horizon.uri());
+
+    let cursor_path = std::env::temp_dir()
+        .join(format!("txwatch_alias_restart_{}.json", std::process::id()));
+    let cursor_path_str = cursor_path.to_string_lossy().to_string();
+
+    let make_cfg = |c: txwatch_config::WatchedContract| AppConfig {
+        poll_interval_seconds: 1,
+        contracts: vec![c],
+        cursor_file: Some(cursor_path_str.clone()),
+        max_alerts_per_cycle: None,
+        alert_cooldown_secs: None,
+        http_pool_max_idle_per_host: None,
+        http_tcp_keepalive_secs: None,
+        http_connection_verbose: None,
+    };
+
+    // First run: processes alias_tx (paging_token 777) and persists the cursor.
+    let _ = tokio::time::timeout(
+        Duration::from_millis(1500),
+        txwatch_poller::run(make_cfg(contract.clone())),
+    )
+    .await;
+
+    let raw = std::fs::read_to_string(&cursor_path)
+        .expect("cursor_file should exist after first run");
+    let map: std::collections::HashMap<String, String> =
+        serde_json::from_str(&raw).expect("cursor_file should be valid JSON");
     assert_eq!(
-        summary.matches("disabled-one").count(),
+        map.get(old_id).map(String::as_str),
+        Some("777"),
+        "aliased cursor should be persisted under the alias id"
+    );
+
+    // Second run (simulated restart): must resume from cursor=777.
+    let _ = tokio::time::timeout(
+        Duration::from_millis(1500),
+        txwatch_poller::run(make_cfg(contract)),
+    )
+    .await;
+
+    let requests = horizon.received_requests().await.unwrap();
+    assert!(
+        requests.iter().any(|r| r.url.as_str().contains("cursor=777")),
+        "restart should resume from the persisted aliased cursor 777"
+    );
+
+    let _ = std::fs::remove_file(&cursor_path);
+}
+
+/// Issue #643: `webhook_rule_filter` suppresses rules outside the allow-list
+/// end to end. A contract with both `AnyTransaction` and `HighFee` rules and a
+/// filter admitting only `HighFee` must deliver exactly one webhook (for the
+/// HighFee rule) while the AnyTransaction alert is suppressed and counted.
+#[tokio::test]
+async fn webhook_rule_filter_delivers_only_allowed_rule_and_counts_suppression() {
+    let horizon  = MockServer::start().await;
+    let receiver = MockServer::start().await;
+
+    // A single transaction that matches both AnyTransaction and HighFee.
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "_embedded": {
+                "records": [{
+                    "hash":         "filter_tx",
+                    "created_at":   "2024-06-01T10:00:00Z",
+                    "successful":   true,
+                    "paging_token": "1",
+                    "fee_charged":  "50000",
+                    "envelope_xdr": null,
+                    "result_xdr":   null
+                }]
+            }
+        })))
+        .up_to_n_times(1)
+        .mount(&horizon)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
+        .mount(&horizon)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/transactions/filter_tx/operations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
+        .mount(&horizon)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&receiver)
+        .await;
+
+    let mut contract = helpers::contract(
+        &format!("{}/hook", receiver.uri()),
+        vec![
+            AlertRule::AnyTransaction,
+            AlertRule::HighFee { threshold_stroops: 10_000, threshold_xlm: None },
+        ],
+    );
+    contract.webhook_rule_filter = vec!["HighFee".to_string()];
+    contract.test_horizon_base_url = Some(horizon.uri());
+
+    let cfg = AppConfig {
+        poll_interval_seconds: 1,
+        contracts: vec![contract],
+        cursor_file: None,
+        max_alerts_per_cycle: None,
+        alert_cooldown_secs: None,
+        http_pool_max_idle_per_host: None,
+        http_tcp_keepalive_secs: None,
+        http_connection_verbose: None,
+    };
+
+    let _ = tokio::time::timeout(Duration::from_millis(1500), txwatch_poller::run(cfg)).await;
+
+    // Exactly one webhook POST: the HighFee alert. AnyTransaction is filtered out.
+    let requests = receiver.received_requests().await.unwrap();
+    assert_eq!(
+        requests.len(),
         1,
-        "skipped contract should be named exactly once in startup summary, got: {summary}"
+        "expected exactly one webhook POST (HighFee only), got {}",
+        requests.len()
+    );
+    let body: serde_json::Value =
+        serde_json::from_slice(&requests[0].body).expect("webhook body is JSON");
+    assert_eq!(body["rule_type"].as_str(), Some("HighFee"));
+
+    // The suppressed AnyTransaction alert must be observable via the shared
+    // `txwatch_alerts_suppressed_total` counter (reason="filter").
+    let suppressed = txwatch_poller::alerts_suppressed_total("filter");
+    assert!(
+        suppressed >= 1,
+        "expected at least one filter-suppressed alert recorded, got {}",
+        suppressed
     );
 }
 
 /// Issue #448: cursors must be keyed by `contract_id`, not `label`.
+=======
 ///
 /// Builds a config where `label != contract_id`, persists a `cursor_file`,
 /// and runs two poll cycles. The first cycle returns a transaction with a

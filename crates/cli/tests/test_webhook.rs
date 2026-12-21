@@ -23,7 +23,7 @@ poll_interval_seconds = 10
 
 [[contracts]]
 label       = "Test Contract"
-contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
 network     = "testnet"
 webhook_url = "https://hooks.example.com/test"
 
@@ -542,7 +542,7 @@ poll_interval_seconds = 10
 
 [[contracts]]
 label          = "Test Contract"
-contract_id    = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+contract_id    = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
 network        = "testnet"
 webhook_url    = "https://hooks.example.com/test"
 webhook_secret = "configsecret"
@@ -636,7 +636,7 @@ poll_interval_seconds = 10
 
 [[contracts]]
 label       = "Reload Contract"
-contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
 network     = "testnet"
 webhook_url = "{webhook_url}"
 
@@ -784,7 +784,7 @@ poll_interval_seconds = 20
 
 [[contracts]]
 label       = "Reload Contract"
-contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
 network     = "testnet"
 webhook_url = "{url}"
 
