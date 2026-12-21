@@ -1,9 +1,142 @@
+use std::collections::VecDeque;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::broadcast;
-use tracing::{error, info};
+use tracing::{error, info, warn};
+
+/// Interval between SSE keepalive comment frames on an idle connection.
+pub const SSE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(15);
+
+/// Default capacity of the SSE replay ring buffer.
+pub const DEFAULT_REPLAY_BUFFER_CAPACITY: usize = 1024;
+
+/// The keepalive comment frame written to idle connections.
+pub const SSE_KEEPALIVE_FRAME: &str = ": keepalive\n\n";
+
+/// Compares two byte slices in constant time.
+///
+/// The comparison always inspects every byte of the longer input so the
+/// running time does not depend on where (or whether) the inputs differ.
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let max_len = a.len().max(b.len());
+    let mut diff = (a.len() ^ b.len()) as u8;
+    for i in 0..max_len {
+        let x = a.get(i).copied().unwrap_or(0);
+        let y = b.get(i).copied().unwrap_or(0);
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+/// Constant-time comparison of a presented token against the expected token.
+///
+/// Both the raw and the hashed forms are compared with [`constant_time_eq`]
+/// so neither path leaks timing information.
+fn token_matches(presented: &str, expected: &str) -> bool {
+    let raw = constant_time_eq(presented.as_bytes(), expected.as_bytes());
+    let hashed = constant_time_eq(hash_token(presented).as_bytes(), hash_token(expected).as_bytes());
+    raw && hashed
+}
+
+/// Hashes a token for the hashed comparison path.
+fn hash_token(token: &str) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    token.hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// Parses the `Authorization` header value and checks it against `expected`.
+///
+/// Accepts both `Bearer <token>` and the bare token form.
+fn authorization_matches(value: &str, expected: &str) -> bool {
+    let value = value.trim();
+    if let Some(rest) = value.strip_prefix("Bearer ").or_else(|| value.strip_prefix("bearer ")) {
+        if token_matches(rest.trim(), expected) {
+            return true;
+        }
+    }
+    token_matches(value, expected)
+}
+
+/// A sequenced SSE event stored in the replay ring buffer.
+#[derive(Debug, Clone)]
+struct SequencedEvent {
+    seq: u64,
+    frame: String,
+    event_name: &'static str,
+}
+
+/// Bounded in-memory replay buffer keyed by monotonically increasing ids.
+#[derive(Debug)]
+struct ReplayBuffer {
+    capacity: usize,
+    next_seq: AtomicU64,
+    events: Mutex<VecDeque<SequencedEvent>>,
+}
+
+impl ReplayBuffer {
+    fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            next_seq: AtomicU64::new(1),
+            events: Mutex::new(VecDeque::with_capacity(capacity)),
+        }
+    }
+
+    /// Assigns the next sequence id and records the event in the ring.
+    fn push(&self, frame: String, event_name: &'static str) -> u64 {
+        let seq = self.next_seq.fetch_add(1, Ordering::SeqCst);
+        let mut events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        if events.len() >= self.capacity {
+            events.pop_front();
+        }
+        events.push_back(SequencedEvent {
+            seq,
+            frame,
+            event_name,
+        });
+        seq
+    }
+
+    /// Returns buffered events with ids greater than `last_id`, in order.
+    ///
+    /// Also reports whether the buffer has already evicted events the client
+    /// would have needed (i.e. the replay is truncated by capacity).
+    fn replay_after(&self, last_id: u64) -> (Vec<SequencedEvent>, bool) {
+        let events = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        let truncated = events
+            .front()
+            .map(|first| first.seq > last_id.saturating_add(1))
+            .unwrap_or(false);
+        let replay = events
+            .iter()
+            .filter(|e| e.seq > last_id)
+            .cloned()
+            .collect();
+        (replay, truncated)
+    }
+}
+
+/// Parses the `Last-Event-ID` header value.
+fn parse_last_event_id(value: &str) -> Option<u64> {
+    value.trim().parse::<u64>().ok()
+}
+
+/// Renders an `id: <seq>` prefixed SSE frame.
+fn frame_with_id(seq: u64, frame: &str) -> String {
+    format!("id: {}\n{}", seq, frame)
+}
+
+/// Renders the `lagged` event frame for a receiver that fell behind.
+fn build_lagged_event(dropped: u64) -> String {
+    format!("event: lagged\ndata: {{\"dropped\":{}}}\n\n", dropped)
+}
 
 /// Shared shutdown signal used by the operational listeners.
 ///
@@ -37,6 +170,18 @@ fn record_sse_replayed_event() {
     metrics::counter!("txwatch_sse_replayed_events_total").increment(1);
 }
 
+/// Records a truncated replay (client's Last-Event-ID predates the buffer).
+#[cfg(feature = "metrics")]
+fn record_sse_replay_truncated() {
+    metrics::counter!("txwatch_sse_replay_truncated_total").increment(1);
+}
+
+/// Records a lagged SSE receiver.
+#[cfg(feature = "metrics")]
+fn record_sse_lagged() {
+    metrics::counter!("txwatch_sse_lagged_total").increment(1);
+}
+
 #[cfg(not(feature = "metrics"))]
 fn record_sse_client_connected() {}
 
@@ -48,6 +193,12 @@ fn record_sse_event_sent(_event_name: &str) {}
 
 #[cfg(not(feature = "metrics"))]
 fn record_sse_replayed_event() {}
+
+#[cfg(not(feature = "metrics"))]
+fn record_sse_replay_truncated() {}
+
+#[cfg(not(feature = "metrics"))]
+fn record_sse_lagged() {}
 
 /// RAII guard that keeps the connected-clients gauge balanced for a client.
 struct SseClientGuard;
@@ -102,6 +253,8 @@ pub enum SseEvent {
         webhook_id: Option<String>,
         /// Optional human-readable detail (e.g. error message).
         detail: Option<String>,
+        /// Optional poll-cycle correlation id (Issue #660).
+        cycle_id: Option<String>,
     },
 }
 
@@ -112,6 +265,21 @@ impl SseEvent {
             delivery_status: DeliveryStatus::Success,
             webhook_id,
             detail,
+            cycle_id: None,
+        }
+    }
+
+    /// Creates a successful delivery event carrying a poll-cycle correlation id.
+    pub fn delivery_success_with_cycle(
+        webhook_id: Option<String>,
+        detail: Option<String>,
+        cycle_id: Option<String>,
+    ) -> Self {
+        SseEvent::Delivery {
+            delivery_status: DeliveryStatus::Success,
+            webhook_id,
+            detail,
+            cycle_id,
         }
     }
 
@@ -121,6 +289,21 @@ impl SseEvent {
             delivery_status: DeliveryStatus::Failed,
             webhook_id,
             detail,
+            cycle_id: None,
+        }
+    }
+
+    /// Creates a failed delivery event carrying a poll-cycle correlation id.
+    pub fn delivery_failed_with_cycle(
+        webhook_id: Option<String>,
+        detail: Option<String>,
+        cycle_id: Option<String>,
+    ) -> Self {
+        SseEvent::Delivery {
+            delivery_status: DeliveryStatus::Failed,
+            webhook_id,
+            detail,
+            cycle_id,
         }
     }
 
@@ -142,6 +325,7 @@ impl SseEvent {
                 delivery_status,
                 webhook_id,
                 detail,
+                cycle_id,
             } => {
                 let status = match delivery_status {
                     DeliveryStatus::Success => "success",
@@ -153,6 +337,9 @@ impl SseEvent {
                 }
                 if let Some(detail) = detail {
                     data.push_str(&format!(",\"detail\":{}", json_string(detail)));
+                }
+                if let Some(cycle_id) = cycle_id {
+                    data.push_str(&format!(",\"cycle_id\":{}", json_string(cycle_id)));
                 }
                 data.push('}');
                 format!("event: {}\ndata: {}\n\n", delivery_status.event_name(), data)
@@ -188,13 +375,29 @@ fn json_string(value: &str) -> String {
 /// JSON object containing those fields they are used directly; otherwise the
 /// key falls back to a hash of the raw message so every event still carries a
 /// stable, deduplicable identifier.
+///
+/// The poll-cycle correlation id (Issue #660) is also embedded as `cycle_id`
+/// when the alert message carries one, so SSE consumers can correlate an
+/// event with the poll cycle that produced it.
 fn build_sse_event(msg: &str) -> String {
     let idempotency_key = extract_idempotency_key(msg);
+    let cycle_id = extract_cycle_id(msg);
     let payload = serde_json::json!({
         "idempotency_key": idempotency_key,
+        "cycle_id": cycle_id,
         "data": msg,
     });
     format!("event: alert\ndata: {}\n\n", payload)
+}
+
+/// Extracts the poll-cycle correlation id from an alert message, if present.
+fn extract_cycle_id(msg: &str) -> Option<String> {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(msg) {
+        if let Some(cycle_id) = value.get("cycle_id").and_then(|v| v.as_str()) {
+            return Some(cycle_id.to_string());
+        }
+    }
+    None
 }
 
 /// Derives the idempotency key from an alert message.
@@ -249,10 +452,31 @@ pub async fn serve_sse_on_listener(
     dry_run: bool,
     mut shutdown: ShutdownRx,
 ) -> anyhow::Result<()> {
+    serve_sse_on_listener_with_buffer(
+        listener,
+        expected_token,
+        alert_rx,
+        dry_run,
+        shutdown,
+        DEFAULT_REPLAY_BUFFER_CAPACITY,
+    )
+    .await
+}
+
+/// Same as [`serve_sse_on_listener`], but with an explicit replay buffer size.
+pub async fn serve_sse_on_listener_with_buffer(
+    listener: TcpListener,
+    expected_token: Option<String>,
+    alert_rx: broadcast::Receiver<String>,
+    dry_run: bool,
+    mut shutdown: ShutdownRx,
+    replay_capacity: usize,
+) -> anyhow::Result<()> {
     let addr = listener.local_addr()?;
-    info!(%addr, dry_run, "SSE streaming server listening on GET /stream");
+    info!(%addr, dry_run, replay_capacity, "SSE streaming server listening on GET /stream");
 
     let expected_token = expected_token.map(Arc::new);
+    let replay = Arc::new(ReplayBuffer::new(replay_capacity));
     let mut connections = tokio::task::JoinSet::new();
 
     loop {
@@ -273,8 +497,9 @@ pub async fn serve_sse_on_listener(
                 };
                 let token = expected_token.clone();
                 let client_rx = alert_rx.resubscribe();
+                let replay = replay.clone();
                 connections.spawn(async move {
-                    handle_sse_connection(socket, token, client_rx, dry_run, false).await;
+                    handle_sse_connection(socket, token, client_rx, dry_run, replay).await;
                 });
             }
         }
@@ -296,7 +521,7 @@ async fn handle_sse_connection(
     token: Option<Arc<String>>,
     mut client_rx: broadcast::Receiver<String>,
     dry_run: bool,
-    _delivery: bool,
+    replay: Arc<ReplayBuffer>,
 ) {
     let (reader, mut writer) = tokio::io::split(socket);
     let mut buf_reader = BufReader::new(reader);
@@ -307,23 +532,29 @@ async fn handle_sse_connection(
     }
 
     let mut auth_ok = token.is_none();
+    let mut last_event_id: Option<u64> = None;
     let mut line = String::new();
     loop {
         line.clear();
         if buf_reader.read_line(&mut line).await.is_err() || line.trim().is_empty() {
             break;
         }
+        let lower = line.to_lowercase();
         if let Some(ref expected) = token {
-            if line.to_lowercase().starts_with("authorization:") {
+            if lower.starts_with("authorization:") {
                 let value = line["authorization:".len()..].trim();
-                if value == format!("Bearer {}", expected) || value == expected.as_str() {
+                if authorization_matches(value, expected) {
                     auth_ok = true;
                 }
             }
         }
+        if lower.starts_with("last-event-id:") {
+            last_event_id = parse_last_event_id(&line["last-event-id:".len()..]);
+        }
     }
 
     if !auth_ok {
+        warn!("SSE connection rejected: invalid or missing bearer token");
         let _ = writer
             .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nUnauthorized")
             .await;
@@ -345,19 +576,89 @@ async fn handle_sse_connection(
 
     let _client_guard = SseClientGuard::new();
 
-    while let Ok(msg) = client_rx.recv().await {
-        let sse_msg = if dry_run {
-            build_dry_run_suppressed_event(&msg)
-        } else {
-            build_sse_event(&msg)
-        };
-        if writer.write_all(sse_msg.as_bytes()).await.is_err() {
-            break;
+    // Replay buffered events newer than the client's Last-Event-ID before
+    // switching to live delivery.
+    let mut last_sent_seq = last_event_id.unwrap_or(0);
+    if let Some(last_id) = last_event_id {
+        let (replayed, truncated) = replay.replay_after(last_id);
+        if truncated {
+            warn!(
+                last_event_id = last_id,
+                capacity = replay.capacity,
+                "SSE replay truncated: client Last-Event-ID predates replay buffer"
+            );
+            record_sse_replay_truncated();
         }
-        if writer.flush().await.is_err() {
-            break;
+        for ev in replayed {
+            let frame = frame_with_id(ev.seq, &ev.frame);
+            if writer.write_all(frame.as_bytes()).await.is_err() {
+                return;
+            }
+            if writer.flush().await.is_err() {
+                return;
+            }
+            last_sent_seq = ev.seq;
+            record_sse_replayed_event();
+            record_sse_event_sent(ev.event_name);
         }
-        record_sse_event_sent("alert");
+    }
+
+    let mut keepalive = tokio::time::interval(SSE_KEEPALIVE_INTERVAL);
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick so the first keepalive fires after a
+    // full interval of idleness.
+    keepalive.tick().await;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = keepalive.tick() => {
+                if writer.write_all(SSE_KEEPALIVE_FRAME.as_bytes()).await.is_err() {
+                    break;
+                }
+                if writer.flush().await.is_err() {
+                    break;
+                }
+            }
+            received = client_rx.recv() => {
+                match received {
+                    Ok(msg) => {
+                        let sse_msg = if dry_run {
+                            build_dry_run_suppressed_event(&msg)
+                        } else {
+                            build_sse_event(&msg)
+                        };
+                        let seq = replay.push(sse_msg.clone(), "alert");
+                        if seq <= last_sent_seq {
+                            // Already delivered via replay; skip duplicate.
+                            continue;
+                        }
+                        let frame = frame_with_id(seq, &sse_msg);
+                        if writer.write_all(frame.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if writer.flush().await.is_err() {
+                            break;
+                        }
+                        last_sent_seq = seq;
+                        record_sse_event_sent("alert");
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        warn!(dropped = n, "SSE client lagged behind broadcast channel");
+                        record_sse_lagged();
+                        let frame = build_lagged_event(n);
+                        if writer.write_all(frame.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if writer.flush().await.is_err() {
+                            break;
+                        }
+                        record_sse_event_sent("lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+        }
     }
 }
 
@@ -388,10 +689,12 @@ pub async fn run_sse_server_with_dry_run(
 /// because the server is running in dry-run mode (Issue #731).
 fn build_dry_run_suppressed_event(msg: &str) -> String {
     let idempotency_key = extract_idempotency_key(msg);
+    let cycle_id = extract_cycle_id(msg);
     let payload = serde_json::json!({
         "dry_run": true,
         "suppressed": true,
         "idempotency_key": idempotency_key,
+        "cycle_id": cycle_id,
     });
     format!("event: dry_run:suppressed\ndata: {}\n\n", payload)
 }
@@ -449,10 +752,32 @@ pub async fn serve_sse_events_on_listener(
     dry_run: bool,
     mut shutdown: ShutdownRx,
 ) -> anyhow::Result<()> {
+    serve_sse_events_on_listener_with_buffer(
+        listener,
+        expected_token,
+        event_rx,
+        dry_run,
+        shutdown,
+        DEFAULT_REPLAY_BUFFER_CAPACITY,
+    )
+    .await
+}
+
+/// Same as [`serve_sse_events_on_listener`], but with an explicit replay
+/// buffer size.
+pub async fn serve_sse_events_on_listener_with_buffer(
+    listener: TcpListener,
+    expected_token: Option<String>,
+    event_rx: broadcast::Receiver<SseEvent>,
+    dry_run: bool,
+    mut shutdown: ShutdownRx,
+    replay_capacity: usize,
+) -> anyhow::Result<()> {
     let addr = listener.local_addr()?;
-    info!(%addr, dry_run, "SSE streaming server listening on GET /stream");
+    info!(%addr, dry_run, replay_capacity, "SSE streaming server listening on GET /stream");
 
     let expected_token = expected_token.map(Arc::new);
+    let replay = Arc::new(ReplayBuffer::new(replay_capacity));
     let mut connections = tokio::task::JoinSet::new();
 
     loop {
@@ -473,8 +798,9 @@ pub async fn serve_sse_events_on_listener(
                 };
                 let token = expected_token.clone();
                 let client_rx = event_rx.resubscribe();
+                let replay = replay.clone();
                 connections.spawn(async move {
-                    handle_sse_event_connection(socket, token, client_rx, dry_run).await;
+                    handle_sse_event_connection(socket, token, client_rx, dry_run, replay).await;
                 });
             }
         }
@@ -493,6 +819,7 @@ async fn handle_sse_event_connection(
     token: Option<Arc<String>>,
     mut client_rx: broadcast::Receiver<SseEvent>,
     dry_run: bool,
+    replay: Arc<ReplayBuffer>,
 ) {
     let (reader, mut writer) = tokio::io::split(socket);
     let mut buf_reader = BufReader::new(reader);
@@ -503,23 +830,29 @@ async fn handle_sse_event_connection(
     }
 
     let mut auth_ok = token.is_none();
+    let mut last_event_id: Option<u64> = None;
     let mut line = String::new();
     loop {
         line.clear();
         if buf_reader.read_line(&mut line).await.is_err() || line.trim().is_empty() {
             break;
         }
+        let lower = line.to_lowercase();
         if let Some(ref expected) = token {
-            if line.to_lowercase().starts_with("authorization:") {
+            if lower.starts_with("authorization:") {
                 let value = line["authorization:".len()..].trim();
-                if value == format!("Bearer {}", expected) || value == expected.as_str() {
+                if authorization_matches(value, expected) {
                     auth_ok = true;
                 }
             }
         }
+        if lower.starts_with("last-event-id:") {
+            last_event_id = parse_last_event_id(&line["last-event-id:".len()..]);
+        }
     }
 
     if !auth_ok {
+        warn!("SSE connection rejected: invalid or missing bearer token");
         let _ = writer
             .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nUnauthorized")
             .await;
@@ -541,22 +874,92 @@ async fn handle_sse_event_connection(
 
     let _client_guard = SseClientGuard::new();
 
-    while let Ok(event) = client_rx.recv().await {
-        let sse_msg = if dry_run {
-            match &event {
-                SseEvent::Alert(payload) => build_dry_run_suppressed_event(payload),
-                SseEvent::Delivery { .. } => build_dry_run_suppressed_event("delivery"),
+    // Replay buffered events newer than the client's Last-Event-ID before
+    // switching to live delivery.
+    let mut last_sent_seq = last_event_id.unwrap_or(0);
+    if let Some(last_id) = last_event_id {
+        let (replayed, truncated) = replay.replay_after(last_id);
+        if truncated {
+            warn!(
+                last_event_id = last_id,
+                capacity = replay.capacity,
+                "SSE replay truncated: client Last-Event-ID predates replay buffer"
+            );
+            record_sse_replay_truncated();
+        }
+        for ev in replayed {
+            let frame = frame_with_id(ev.seq, &ev.frame);
+            if writer.write_all(frame.as_bytes()).await.is_err() {
+                return;
             }
-        } else {
-            event.to_sse_frame()
-        };
-        if writer.write_all(sse_msg.as_bytes()).await.is_err() {
-            break;
+            if writer.flush().await.is_err() {
+                return;
+            }
+            last_sent_seq = ev.seq;
+            record_sse_replayed_event();
+            record_sse_event_sent(ev.event_name);
         }
-        if writer.flush().await.is_err() {
-            break;
+    }
+
+    let mut keepalive = tokio::time::interval(SSE_KEEPALIVE_INTERVAL);
+    keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    // Consume the immediate first tick so the first keepalive fires after a
+    // full interval of idleness.
+    keepalive.tick().await;
+
+    loop {
+        tokio::select! {
+            biased;
+            _ = keepalive.tick() => {
+                if writer.write_all(SSE_KEEPALIVE_FRAME.as_bytes()).await.is_err() {
+                    break;
+                }
+                if writer.flush().await.is_err() {
+                    break;
+                }
+            }
+            received = client_rx.recv() => {
+                match received {
+                    Ok(event) => {
+                        let sse_msg = if dry_run {
+                            match &event {
+                                SseEvent::Alert(payload) => build_dry_run_suppressed_event(payload),
+                                SseEvent::Delivery { .. } => build_dry_run_suppressed_event("delivery"),
+                            }
+                        } else {
+                            event.to_sse_frame()
+                        };
+                        let seq = replay.push(sse_msg.clone(), event.event_name());
+                        if seq <= last_sent_seq {
+                            // Already delivered via replay; skip duplicate.
+                            continue;
+                        }
+                        let frame = frame_with_id(seq, &sse_msg);
+                        if writer.write_all(frame.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if writer.flush().await.is_err() {
+                            break;
+                        }
+                        last_sent_seq = seq;
+                        record_sse_event_sent(event.event_name());
+                    }
+                    Err(broadcast::error::RecvError::Lagged(n)) => {
+                        warn!(dropped = n, "SSE client lagged behind broadcast channel");
+                        record_sse_lagged();
+                        let frame = build_lagged_event(n);
+                        if writer.write_all(frame.as_bytes()).await.is_err() {
+                            break;
+                        }
+                        if writer.flush().await.is_err() {
+                            break;
+                        }
+                        record_sse_event_sent("lagged");
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
         }
-        record_sse_event_sent(event.event_name());
     }
 }
 
@@ -571,6 +974,43 @@ mod tests {
         let msg = r#"{"contract_id":"C123","transaction_hash":"abc","rule_type":"large_transfer"}"#;
         let event = build_sse_event(msg);
         assert!(event.contains("\"idempotency_key\":\"C123:abc:large_transfer\""));
+    }
+
+    #[test]
+    fn sse_event_includes_cycle_id() {
+        let msg = r#"{"contract_id":"C123","transaction_hash":"abc","rule_type":"large_transfer","cycle_id":"cyc-42"}"#;
+        let event = build_sse_event(msg);
+        assert!(event.contains("\"cycle_id\":\"cyc-42\""));
+        assert!(event.contains("\"idempotency_key\":\"C123:abc:large_transfer\""));
+    }
+
+    #[test]
+    fn delivery_event_includes_cycle_id() {
+        let event = SseEvent::delivery_success_with_cycle(
+            Some("wh-1".to_string()),
+            None,
+            Some("cyc-42".to_string()),
+        );
+        let frame = event.to_sse_frame();
+        assert!(frame.contains("\"cycle_id\":\"cyc-42\""));
+        assert!(frame.contains("\"delivery_status\":\"success\""));
+
+        let failed = SseEvent::delivery_failed_with_cycle(
+            None,
+            Some("timeout".to_string()),
+            Some("cyc-42".to_string()),
+        );
+        let frame = failed.to_sse_frame();
+        assert!(frame.contains("\"cycle_id\":\"cyc-42\""));
+        assert!(frame.contains("\"delivery_status\":\"failed\""));
+    }
+
+    #[test]
+    fn dry_run_suppressed_event_includes_cycle_id() {
+        let frame = build_dry_run_suppressed_event(
+            r#"{"contract_id":"C1","transaction_hash":"h","rule_type":"r","cycle_id":"cyc-42"}"#,
+        );
+        assert!(frame.contains("\"cycle_id\":\"cyc-42\""));
     }
 
     #[test]
@@ -748,8 +1188,12 @@ mod tests {
 
         tx.send(SseEvent::Alert("{\"alert\":\"test\"}".to_string()))
             .unwrap();
-        tx.send(SseEvent::delivery_success(Some("wh-1".to_string()), None))
-            .unwrap();
+        tx.send(SseEvent::delivery_success_with_cycle(
+            Some("wh-1".to_string()),
+            None,
+            Some("cyc-42".to_string()),
+        ))
+        .unwrap();
         tx.send(SseEvent::delivery_failed(None, Some("timeout".to_string())))
             .unwrap();
 
@@ -774,5 +1218,6 @@ mod tests {
         assert!(resp.contains("\"delivery_status\":\"success\""));
         assert!(resp.contains("event: delivery:failed"));
         assert!(resp.contains("\"delivery_status\":\"failed\""));
+        assert!(resp.contains("\"cycle_id\":\"cyc-42\""));
     }
 }
