@@ -591,13 +591,16 @@ pub fn evaluate_with_tracker(
     tx: &EnrichedTransaction,
     tracker: &mut SuccessRateTracker,
 ) -> Vec<AlertPayload> {
-    let horizon_base  = horizon_base.trim_end_matches('/');
-    let explorer_base = explorer_base.trim_end_matches('/');
-    let horizon_link  = format!("{}/transactions/{}", horizon_base, tx.hash);
-    let explorer_link = format!("{}/tx/{}", explorer_base, tx.hash);
-    let timestamp = tx.timestamp.timestamp();
-    let timestamp_iso = tx.timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let passphrase = network_passphrase(network);
+    // Build the payload context once per transaction; every payload is then
+    // produced through the single `AlertPayload::new` construction path.
+    let ctx = PayloadContext {
+        label,
+        contract_id,
+        network,
+        horizon_base,
+        explorer_base,
+        tags,
+    };
 
     rules
         .iter()
@@ -817,6 +820,12 @@ pub fn eval_time_window(
 }
 
 /// Per-contract context needed to build an [`AlertPayload`].
+///
+/// This is the single source of truth for everything a payload needs that is
+/// not carried by the transaction or the rule itself. `evaluate()` and
+/// `evaluate_with_tracker()` build one of these per transaction and route every
+/// payload through [`AlertPayload::new`], so there is exactly one construction
+/// site for `AlertPayload`.
 #[derive(Debug, Clone, Copy)]
 pub struct PayloadContext<'a> {
     pub label: &'a str,
@@ -829,6 +838,10 @@ pub struct PayloadContext<'a> {
 
 impl AlertPayload {
     /// Build the webhook payload for `rule` matching `tx` on the contract described by `ctx`.
+    ///
+    /// This is the **only** place in the crate where an `AlertPayload` is
+    /// constructed field-by-field. All other entry points (including
+    /// `evaluate()` / `evaluate_with_tracker()`) delegate here.
     pub fn new(ctx: &PayloadContext<'_>, tx: &EnrichedTransaction, rule: &AlertRule) -> Self {
         let horizon_base = ctx.horizon_base.trim_end_matches('/');
         let explorer_base = ctx.explorer_base.trim_end_matches('/');

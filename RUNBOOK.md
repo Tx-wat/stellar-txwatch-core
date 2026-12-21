@@ -133,6 +133,36 @@ share the same lifecycle and graceful shutdown as the poll loop.
 - No endpoint accepts credentials or mutates state. Webhook credentials and
   `webhook_headers` are never exposed through the operational listener.
 
+### SSE bearer token (`/stream`)
+
+`/stream` can be protected with an optional bearer token. When a token is
+configured, clients must send `Authorization: Bearer <token>`; requests without
+a matching token are rejected. The token is compared in constant time and is
+never written to logs or error messages.
+
+Set the token with the `TXWATCH_STREAM_TOKEN` environment variable or the
+`--stream-token` flag (the flag takes precedence when both are present). Prefer
+the environment variable so the value does not appear in process listings or
+shell history. Treat the token as a long-lived shared secret: anyone holding it
+can read the full alert firehose, including payload contents.
+
+To rotate the token:
+
+1. Generate a new high-entropy token and update the secret store or deployment
+   manifest that supplies `TXWATCH_STREAM_TOKEN` (or `--stream-token`).
+2. Restart the TxWatch process so it picks up the new value. Rotation requires
+   a restart today; there is no live reload.
+3. Update every `/stream` client to present the new token and confirm they
+   reconnect successfully. Clients still using the old token will be rejected.
+4. Revoke the old token in the secret store and confirm it is no longer
+   referenced anywhere.
+
+A SIGHUP-triggered reload of the stream token is a possible follow-up, but is
+not implemented yet; until then, plan rotations as a restart with a brief
+`/stream` reconnect window. Never paste token values into incident reports,
+tickets, chat, or logs; refer to them only by name or a short non-reversible
+identifier.
+
 ### Shutdown behaviour
 
 The operational listener is wired to the same shutdown signal as the poll
