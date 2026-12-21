@@ -238,9 +238,22 @@ Behavior:
 Set `alert_cooldown_secs` on a contract to deliver at most one alert for each
 rule type during the configured interval. For example, `alert_cooldown_secs = 300`
 allows one `LargeTransfer` alert and one `FunctionCalled` alert every five minutes;
-one rule type does not suppress another. Cooldown timestamps are kept in memory
-and reset when TxWatch restarts. Cooldown begins when delivery is attempted, even
-if the webhook ultimately fails; dry-run matches do not start a cooldown.
+one rule type does not suppress another. Cooldown begins when delivery is
+attempted, even if the webhook ultimately fails; dry-run matches do not start a
+cooldown.
+
+Cooldown state is **in-memory only** and is keyed per contract and per rule type,
+so two contracts with the same rule type have independent cooldown windows. The
+timestamps are not persisted to disk: **restarting TxWatch clears all cooldown
+state**, so the first matching transaction after a restart is delivered even if
+the previous alert was sent moments before shutdown. This behaviour is covered by
+the cooldown tests in `crates/poller/src/lib.rs`, which verify within-window
+suppression, re-allowance after the window expires, independence across rule
+types and contracts, and the reset-on-restart semantics.
+
+Each suppressed alert increments the `txwatch_alerts_suppressed_total` counter
+with a `contract` label set to the contract's `label` and a `reason` label of
+`cooldown`, so silent suppression remains observable in metrics.
 
 ### Suppression evaluation order
 
