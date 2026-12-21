@@ -585,6 +585,7 @@ pub async fn run_with_options(
             let cooldown_secs = contract.alert_cooldown_secs;
             let suppressor = suppressors.entry(contract.label.clone()).or_default();
             let mut remaining_cap = cfg.max_alerts_per_cycle.unwrap_or(100);
+            let include_xdr_refs = cfg.include_xdr_refs || contract.include_xdr_refs;
 
             let result = poll_contract(
                 &client,
@@ -595,6 +596,7 @@ pub async fn run_with_options(
                 suppressor,
                 &mut remaining_cap,
                 &counters,
+                include_xdr_refs,
             )
             .await;
 
@@ -688,6 +690,7 @@ pub async fn run_once(cfg: AppConfig, dry_run: bool) -> Result<usize> {
         let mut suppressor = AlertSuppressor::default();
         let mut remaining_cap = cfg.max_alerts_per_cycle.unwrap_or(100);
         let cooldown_secs = contract.alert_cooldown_secs;
+        let include_xdr_refs = cfg.include_xdr_refs || contract.include_xdr_refs;
         let result = poll_contract(
             &client,
             contract,
@@ -697,6 +700,7 @@ pub async fn run_once(cfg: AppConfig, dry_run: bool) -> Result<usize> {
             &mut suppressor,
             &mut remaining_cap,
             &counters,
+            include_xdr_refs,
         )
         .await;
         if result.is_err() {
@@ -817,6 +821,7 @@ async fn poll_contract(
     suppressor: &mut AlertSuppressor,
     remaining_cap: &mut u32,
     counters: &counters::Counters,
+    include_xdr_refs: bool,
 ) -> Result<(u64, u64)> {
     let base = horizon_base_url(contract).to_string();
     let rules = inline_rules(contract);
@@ -952,7 +957,6 @@ async fn poll_contract(
                 record.tx.clone(),
                 function_names,
                 amount_stroops,
-                None,
             ) {
                 Ok(enriched) => enriched,
                 Err(e) => {
@@ -974,6 +978,7 @@ async fn poll_contract(
                 &contract.network.explorer_base_url(),
                 &rules,
                 contract.tags.as_ref(),
+                include_xdr_refs,
                 &enriched,
             );
 
@@ -1120,6 +1125,7 @@ mod tests {
             webhook_tls_cert_pem: None,
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
+            include_xdr_refs: false,
             enabled: true,
             test_horizon_base_url: None,
         }
@@ -1139,6 +1145,7 @@ mod tests {
             max_alerts_per_cycle: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: None,
+            include_xdr_refs: false,
         }
     }
 

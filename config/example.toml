@@ -38,19 +38,19 @@ contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 network     = "testnet"
 webhook_url = "https://hooks.example.com/my-webhook"
 # webhook_secret = "my-secret-token"   # optional: HMAC-SHA256 signature sent as X-TxWatch-Signature header
+# include_xdr_refs = false             # optional: append raw envelope/result XDR references to alert payloads (#703)
 # horizon_url = "https://horizon-testnet.stellar.org"   # optional: per-contract Horizon URL override (defaults to the network's public Horizon)
 # webhook_rule_filter = ["LargeTransfer", "TransactionFailed"]   # optional: only deliver alerts whose rule_type is in this list; empty list (default) delivers all rule types
 # alert_cooldown_secs = 300   # optional: suppress repeated alerts of the same rule type for 5 minutes
 
   # Mixed template reference + inline rule: "baseline" expands to the
   # TransactionFailed and LargeTransfer rules defined above, and the inline
-  # SuccessRateThreshold rule is appended after them.
+  # MultiSigThreshold rule is appended after them.
   rules = ["baseline"]
 
   [[contracts.rules]]
-  type            = "SuccessRateThreshold"
-  min_success_rate = 0.95   # alert when success rate drops below 95%
-  window_size      = 100    # over the last 100 transactions
+  type        = "MultiSigThreshold"
+  min_signers = 2   # alert when more than two signatures are attached
 
 [[contracts]]
 label       = "Mainnet Vault"

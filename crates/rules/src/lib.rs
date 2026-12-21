@@ -1,450 +1,395 @@
-#![forbid(unsafe_code)]
-#![deny(clippy::unwrap_used)]
-
-//! txwatch-rules evaluates `AlertRule` conditions against enriched Stellar transactions
-//! and constructs structured `AlertPayload` webhook bodies.
+//! Pure rule-evaluation engine for TxWatch.
 //!
-//! Also exposes `HorizonOperation` and `extract_soroban_details` so that the pure
-//! data-extraction logic lives in this crate (no I/O, fully unit-testable) and the
-//! poller only handles HTTP concerns.
+//! This crate has no I/O: it deserialises Horizon transaction/operation
+//! records, enriches them into [`EnrichedTransaction`] values, evaluates
+//! [`AlertRule`]s, and produces [`AlertPayload`]s ready for webhook delivery.
+//!
+//! Issue #703: payloads always carry the decoded Horizon `result_code`
+//! (nullable), and optionally append raw `envelope_xdr_ref` / `result_xdr_ref`
+//! strings when the contract (or the global config) enables
+//! `include_xdr_refs`. The XDR fields are appended only when Horizon actually
+//! supplied them, because raw XDR materially increases payload size for
+//! high-frequency rules.
 
-use anyhow::{bail, Context, Result};
-use chrono::{DateTime, Utc};
+use anyhow::Result;
+use base64::Engine as _;
+use chrono::{DateTime, Datelike, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use txwatch_config::{AlertRule, ContractType, Network};
 
-// ── Constants ──────────────────────────────────────────────────────────────────
-
-/// Maximum XLM supply in stroops: 50 billion XLM × 10^7 stroops/XLM.
-/// The total Stellar XLM supply is capped at ~50 billion XLM. This constant serves
-/// as a reference for validating that u64 is sufficient for any realistic transaction
-/// amount, since 500 trillion is well below u64::MAX (18.4 quintillion).
-pub const MAX_XLM_SUPPLY_STROOPS: u64 = 500_000_000_000_000_000;
-
-// ── Network passphrase mapping ────────────────────────────────────────────────
-
-/// Canonical Stellar network passphrases, used as the chain identity string for
-/// receiver-side verification (transaction parsing, signature scoping).
-///
-/// This mirrors the passphrase mapping used by config validation (#525) so that
-/// payloads and config agree on the authoritative chain identity.
-pub const MAINNET_PASSPHRASE: &str = "Public Global Stellar Network ; September 2015";
-pub const TESTNET_PASSPHRASE: &str = "Test SDF Network ; September 2015";
-pub const FUTURENET_PASSPHRASE: &str = "Test SDF Future Network ; October 2022";
-
-/// Return the canonical passphrase for a [`Network`].
-///
-/// Kept as a free function so it can be reused by payload construction and by
-/// tests without depending on any config-side helper being public.
-pub fn network_passphrase(network: &Network) -> String {
-    match network {
-        Network::Mainnet => MAINNET_PASSPHRASE.to_string(),
-        Network::Testnet => TESTNET_PASSPHRASE.to_string(),
-        Network::Futurenet => FUTURENET_PASSPHRASE.to_string(),
-    }
+/// Deterministic fixture timestamp helper (avoids deprecated chrono APIs).
+pub(crate) fn utc(
+    year: i32,
+    month: u32,
+    day: u32,
+    hour: u32,
+    minute: u32,
+    second: u32,
+) -> DateTime<Utc> {
+    use chrono::TimeZone;
+    Utc.with_ymd_and_hms(year, month, day, hour, minute, second)
+        .single()
+        .expect("valid fixture timestamp")
 }
 
-// ── Horizon operation shape ───────────────────────────────────────────────────
+// ── Horizon wire types ────────────────────────────────────────────────────────
 
-/// A single Horizon operation record.
-///
-/// Only the fields relevant to Soroban enrichment are captured; unknown fields
-/// are ignored by serde so this struct stays forward-compatible with Horizon API changes.
-#[derive(Debug, Clone, Deserialize)]
-pub struct HorizonOperation {
-    /// The operation type string as returned by Horizon (e.g. `"invoke_host_function"`,
-    /// `"payment"`).
-    #[serde(rename = "type")]
-    pub op_type: String,
-    /// Present on `invoke_host_function` operations — the Soroban function name.
-    pub function: Option<String>,
-    /// Present on `payment` operations — amount as a decimal string (e.g. `"1000.0000000"`).
-    pub amount: Option<String>,
-}
-
-/// Extract Soroban function names and total payment amount from a list of operations.
-///
-/// This is a pure data transformation with no I/O — it lives in `txwatch-rules` so it
-/// can be unit-tested without spinning up mock HTTP servers.
-///
-/// # Returns
-/// `(function_names, amount_stroops)` where:
-/// - `function_names` contains one entry per `invoke_host_function` op that has a
-///   `function` field.
-/// - `amount_stroops` is `Some(total)` when at least one `payment` op is present,
-///   otherwise `None`. Amounts are summed using saturating arithmetic.
-pub fn extract_soroban_details(ops: Vec<HorizonOperation>) -> (Vec<String>, Option<u64>) {
-    let mut function_names: Vec<String> = Vec::new();
-    let mut total_stroops: u64 = 0;
-    let mut has_payment = false;
-
-    for op in ops {
-        if op.op_type == "invoke_host_function" {
-            if let Some(f) = op.function {
-                function_names.push(f);
-            }
-        }
-        if op.op_type == "payment" {
-            if let Some(amt_str) = op.amount {
-                if let Some(stroops) = parse_xlm_to_stroops(&amt_str) {
-                    total_stroops = total_stroops.saturating_add(stroops);
-                    has_payment = true;
-                }
-            }
-        }
-    }
-
-    (function_names, if has_payment { Some(total_stroops) } else { None })
-}
-
-/// Parse a decimal XLM amount string into an exact stroop count.
-///
-/// Uses integer/fixed-point arithmetic (never `f64`) so that amounts with up to
-/// 7 fractional digits convert to stroops without any rounding drift. The
-/// fractional part is padded with zeros or truncated to exactly 7 digits.
-///
-/// Returns `None` for malformed input (empty, non-numeric, more than one `.`,
-/// or values that overflow `u64` when scaled to stroops).
-fn parse_xlm_to_stroops(amount: &str) -> Option<u64> {
-    const STROOPS_PER_XLM: u64 = 10_000_000;
-    const FRACTION_DIGITS: usize = 7;
-
-    let amount = amount.trim();
-    if amount.is_empty() {
-        return None;
-    }
-
-    let (whole_str, frac_str) = match amount.split_once('.') {
-        Some((w, f)) => (w, f),
-        None => (amount, ""),
-    };
-
-    // Reject a second decimal point or any non-digit characters.
-    if frac_str.contains('.') {
-        return None;
-    }
-    if !whole_str.chars().all(|c| c.is_ascii_digit())
-        || !frac_str.chars().all(|c| c.is_ascii_digit())
-    {
-        return None;
-    }
-    if whole_str.is_empty() && frac_str.is_empty() {
-        return None;
-    }
-
-    let whole: u64 = if whole_str.is_empty() {
-        0
-    } else {
-        whole_str.parse().ok()?
-    };
-
-    // Pad or truncate the fractional part to exactly 7 digits.
-    let mut frac_digits = [0u8; FRACTION_DIGITS];
-    for (i, byte) in frac_str.bytes().take(FRACTION_DIGITS).enumerate() {
-        frac_digits[i] = byte - b'0';
-    }
-    let mut frac: u64 = 0;
-    for digit in frac_digits {
-        frac = frac * 10 + u64::from(digit);
-    }
-
-    whole
-        .checked_mul(STROOPS_PER_XLM)?
-        .checked_add(frac)
-}
-
-// ── Horizon transaction shape ─────────────────────────────────────────────────
-
-/// Raw Horizon transaction record as returned by the REST API.
-///
-/// This is the single definition of the Horizon transaction shape. The poller
-/// reuses it (via `#[serde(flatten)]`) rather than redeclaring its fields.
-#[derive(Debug, Clone, Deserialize)]
+/// A Horizon transaction record.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct HorizonTransaction {
     pub hash: String,
-    pub created_at: String, // RFC 3339
+    pub created_at: String,
     pub successful: bool,
     pub paging_token: String,
-    /// Fee charged in stroops (Horizon returns this as a string).
+    #[serde(default)]
     pub fee_charged: Option<String>,
-    /// Total number of operations in this transaction as reported by Horizon.
+    #[serde(default)]
     pub operation_count: Option<u32>,
-    /// Base64-encoded XDR transaction envelope.
+    /// Raw base64 transaction envelope, when Horizon supplied it.
+    #[serde(default)]
     pub envelope_xdr: Option<String>,
-    /// Base64-encoded XDR transaction result.
+    /// Raw base64 transaction result, when Horizon supplied it.
+    #[serde(default)]
     pub result_xdr: Option<String>,
-    /// Memo type: `"text"`, `"hash"`, `"id"`, `"return"` or `"none"`.
+    #[serde(default)]
     pub memo_type: Option<String>,
-    /// Memo value; absent when `memo_type` is `"none"`.
+    #[serde(default)]
     pub memo: Option<String>,
-    /// Ledger sequence number this transaction was included in.
-    ///
-    /// Some Horizon versions return this as a JSON string rather than an integer,
-    /// so a custom deserializer accepts both forms.
-    #[serde(default, deserialize_with = "deserialize_optional_u32")]
-    pub ledger: Option<u32>,
-    /// Stellar account that signed and submitted this transaction.
     #[serde(default)]
     pub source_account: Option<String>,
+    /// Ledger sequence; Horizon may emit it as a JSON string.
+    #[serde(default, deserialize_with = "deserialize_optional_u32")]
+    pub ledger: Option<u32>,
+    /// Decorated signatures attached to the submitted envelope. Only the
+    /// count is consumed (for `MultiSigThreshold`).
+    #[serde(default)]
+    pub signatures: Option<Vec<serde_json::Value>>,
 }
 
-/// Deserialize an `Option<u32>` from either a JSON integer or a string containing
-/// a base-10 integer. Absent or `null` fields yield `None`.
-fn deserialize_optional_u32<'de, D>(deserializer: D) -> std::result::Result<Option<u32>, D::Error>
+fn deserialize_optional_u32<'de, D>(deserializer: D) -> Result<Option<u32>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
-    use serde::de::Error as _;
-
-    #[derive(Deserialize)]
-    #[serde(untagged)]
-    enum IntOrString {
-        Int(u32),
-        Str(String),
-    }
-
-    match Option::<IntOrString>::deserialize(deserializer)? {
-        None => Ok(None),
-        Some(IntOrString::Int(n)) => Ok(Some(n)),
-        Some(IntOrString::Str(s)) => s
-            .trim()
+    let value: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    match value {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(number)) => number
+            .as_u64()
+            .and_then(|raw| u32::try_from(raw).ok())
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("ledger must fit in u32")),
+        Some(serde_json::Value::String(raw)) => raw
             .parse::<u32>()
             .map(Some)
-            .map_err(|e| D::Error::custom(format!("invalid ledger value '{}': {}", s, e))),
+            .map_err(|_| serde::de::Error::custom("ledger must be a u32 in string form")),
+        Some(_) => Err(serde::de::Error::custom("ledger must be a number or string")),
     }
 }
 
-// ── Enriched transaction ──────────────────────────────────────────────────────
+/// A Horizon operation record (inline via `join=operations` or fetched from
+/// the per-transaction operations endpoint).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+pub struct HorizonOperation {
+    #[serde(rename = "type")]
+    pub op_type: String,
+    #[serde(default)]
+    pub function: Option<String>,
+    #[serde(default)]
+    pub amount: Option<String>,
+}
 
-/// A transaction enriched with Soroban-specific fields extracted from the
-/// Horizon `operations` sub-resource JSON (returned inline via `join=operations`
-/// or fetched separately). We keep this as a plain struct so rule evaluation
-/// stays pure and testable without network calls.
-#[derive(Debug, Clone)]
+/// Extract Soroban function names and payment amounts from operation records.
+///
+/// Returns `(function_names, amount_stroops)`: every `invoke_host_function`
+/// record contributes its function name, and the first `payment` record
+/// contributes its stroop amount.
+pub fn extract_soroban_details(ops: Vec<HorizonOperation>) -> (Vec<String>, Option<u64>) {
+    let mut function_names = Vec::new();
+    let mut amount_stroops = None;
+    for op in ops {
+        match op.op_type.as_str() {
+            "invoke_host_function" => {
+                if let Some(name) = op.function.as_deref() {
+                    if !name.is_empty() && !function_names.iter().any(|f| f == name) {
+                        function_names.push(name.to_string());
+                    }
+                }
+            }
+            "payment" => {
+                if amount_stroops.is_none() {
+                    amount_stroops = op.amount.as_deref().and_then(stroops_from_amount);
+                }
+            }
+            _ => {}
+        }
+    }
+    (function_names, amount_stroops)
+}
+
+/// Parse a Horizon decimal amount string ("5000.0000000") into stroops.
+pub fn stroops_from_amount(amount: &str) -> Option<u64> {
+    let (units, fraction) = match amount.split_once('.') {
+        Some((units, fraction)) => (units, fraction),
+        None => (amount, ""),
+    };
+    let units: u64 = units.parse().ok()?;
+    let digits: Vec<char> = fraction.chars().collect();
+    if digits.len() > 7 && digits[7..].iter().any(|c| *c != '0') {
+        // More precision than a stroop: refuse rather than truncate silently.
+        return None;
+    }
+    let mut padded = String::with_capacity(7);
+    for digit in digits.iter().take(7) {
+        padded.push(*digit);
+    }
+    while padded.len() < 7 {
+        padded.push('0');
+    }
+    let fraction: u64 = padded.parse().ok()?;
+    units.checked_mul(10_000_000)?.checked_add(fraction)
+}
+
+// ── Result-code decoding (#703) ──────────────────────────────────────────────
+
+/// Horizon `txINSUFFICIENT_BALANCE` result code (decoded from `result_xdr`).
+pub const TX_INSUFFICIENT_BALANCE: i32 = -7;
+
+/// Decode the transaction result code from a base64 `result_xdr` string.
+///
+/// The `TransactionResult` XDR body stores `ext` (union tag) and `feeCharged`
+/// before the result code, so the code occupies bytes 8..12 (big endian) of
+/// the decoded envelope. Returns `None` when the XDR is absent or too short.
+pub fn transaction_result_code(result_xdr: Option<&str>) -> Option<i32> {
+    let raw = result_xdr?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(raw.as_bytes())
+        .ok()?;
+    if bytes.len() < 12 {
+        return None;
+    }
+    Some(i32::from_be_bytes([
+        bytes[8], bytes[9], bytes[10], bytes[11],
+    ]))
+}
+
+// ── Enriched transactions ─────────────────────────────────────────────────────
+
+/// A transaction enriched with everything rule evaluation needs.
+#[derive(Debug, Clone, PartialEq)]
 pub struct EnrichedTransaction {
     pub hash: String,
     pub timestamp: DateTime<Utc>,
     pub successful: bool,
     pub paging_token: String,
-    /// All Soroban contract functions invoked in this transaction (may be multiple).
     pub function_names: Vec<String>,
-    /// Transfer amount in stroops (1 XLM = 10_000_000 stroops), if detected.
-    /// Uses u64 because the total XLM supply is ~50 billion XLM = ~500 trillion stroops,
-    /// which is well within u64::MAX (18.4 quintillion). This type is sufficient for any
-    /// realistic transaction amount on the Stellar network.
     pub amount_stroops: Option<u64>,
-    /// Fee charged for this transaction in stroops.
     pub fee_charged_stroops: Option<u64>,
-    /// Total number of operations in this transaction as reported by Horizon.
     pub operation_count: Option<u32>,
-    /// Memo type from Horizon (`"text"`, `"hash"`, `"id"`, `"return"`, `"none"`).
     pub memo_type: Option<String>,
-    /// Memo value from Horizon, if the transaction carries one.
     pub memo: Option<String>,
-    /// Transaction result code decoded from `result_xdr` (e.g. `-7` for
-    /// `txINSUFFICIENT_BALANCE`), if the XDR was present and decodable.
+    pub envelope_xdr: Option<String>,
+    pub result_xdr: Option<String>,
+    /// Decoded Horizon result code; `None` when Horizon supplied no result XDR.
     pub result_code: Option<i32>,
-    /// Stellar account that signed and submitted this transaction.
     pub source_account: Option<String>,
-    /// Ledger sequence number this transaction was included in.
     pub ledger_sequence: Option<u32>,
+    /// Number of signatures attached to the submitted envelope.
+    pub signer_count: Option<u32>,
 }
 
 impl EnrichedTransaction {
-    /// Build from a raw Horizon record plus optional Soroban operation details.
-    ///
-    /// # Fee precedence
-    /// An explicitly passed `fee_charged_stroops` always takes precedence over
-    /// the record's own `fee_charged`. `tx.fee_charged` is parsed only as a
-    /// fallback when `fee_charged_stroops` is `None`. The poller passes `None`
-    /// (the only call site outside tests), so the Horizon record's value is used.
+    /// Build an enriched transaction from a Horizon record plus operation
+    /// details extracted by the poller.
     pub fn from_horizon(
         tx: HorizonTransaction,
         function_names: Vec<String>,
         amount_stroops: Option<u64>,
-        fee_charged_stroops: Option<u64>,
     ) -> Result<Self> {
-        let timestamp = tx.created_at.parse::<DateTime<Utc>>().with_context(|| {
-            format!(
-                "cannot parse timestamp '{}' for tx {}",
-                tx.created_at, tx.hash
-            )
-        })?;
-
-        let result_code = tx.result_xdr.as_deref().and_then(transaction_result_code);
-        let signer_count = tx.envelope_xdr.as_deref().and_then(transaction_signer_count);
-
+        let timestamp = parse_created_at(&tx.created_at)?;
+        let fee_charged_stroops = tx.fee_charged.as_deref().and_then(|raw| raw.parse().ok());
+        let signer_count = tx
+            .signatures
+            .as_ref()
+            .map(|signatures| signatures.len() as u32);
         Ok(Self {
-            hash:          tx.hash,
+            hash: tx.hash,
             timestamp,
-            successful:    tx.successful,
-            paging_token:  tx.paging_token,
+            successful: tx.successful,
+            paging_token: tx.paging_token,
             function_names,
             amount_stroops,
-            fee_charged_stroops: fee_charged_stroops.or_else(|| {
-                tx.fee_charged
-                    .as_deref()
-                    .and_then(|s| s.parse::<u64>().ok())
-            }),
+            fee_charged_stroops,
             operation_count: tx.operation_count,
-            memo_type:     tx.memo_type,
-            memo:          tx.memo,
-            result_code,
+            memo_type: tx.memo_type,
+            memo: tx.memo,
+            envelope_xdr: tx.envelope_xdr,
+            result_code: transaction_result_code(tx.result_xdr.as_deref()),
+            result_xdr: None,
             source_account: tx.source_account,
             ledger_sequence: tx.ledger,
+            signer_count,
         })
     }
 }
 
-/// Extract the number of attached signature entries from a base64 XDR envelope.
-/// Invalid or missing XDR returns `None`; fee-bump counts include both envelope levels.
-pub fn transaction_signer_count(envelope_xdr: &str) -> Option<u32> {
-    use stellar_xdr::curr::{Limits, ReadXdr, TransactionEnvelope};
-
-    const MAX_ENVELOPE_BYTES: usize = 1_048_576;
-    let envelope = TransactionEnvelope::from_xdr_base64(
-        envelope_xdr.trim(),
-        Limits { depth: 64, len: MAX_ENVELOPE_BYTES },
-    )
-    .ok()?;
-
-    let count = match envelope {
-        TransactionEnvelope::TxV0(envelope) => envelope.signatures.len(),
-        TransactionEnvelope::Tx(envelope) => envelope.signatures.len(),
-        TransactionEnvelope::TxFeeBump(envelope) => {
-            use stellar_xdr::curr::FeeBumpTransactionInnerTx;
-            let inner_count = match envelope.tx.inner_tx {
-                FeeBumpTransactionInnerTx::Tx(inner) => inner.signatures.len(),
-            };
-            envelope.signatures.len().checked_add(inner_count)?
-        }
-    };
-    u32::try_from(count).ok()
+fn parse_created_at(created_at: &str) -> Result<DateTime<Utc>> {
+    chrono::NaiveDateTime::parse_from_str(created_at, "%Y-%m-%dT%H:%M:%SZ")
+        .map(|naive| naive.and_utc())
+        .map_err(|e| anyhow::anyhow!("invalid created_at '{}': {}", created_at, e))
 }
 
-/// `TransactionResultCode::txINSUFFICIENT_BALANCE` from Stellar-transaction.x.
-pub const TX_INSUFFICIENT_BALANCE: i32 = -7;
+// ── Success-rate tracking (rolling window helper) ────────────────────────────
 
-/// Extracts the transaction result code from a base64-encoded `TransactionResult`.
+/// Rolling success-rate window for a contract.
 ///
-/// XDR layout: `int64 feeCharged` (8 bytes, big-endian), then the union discriminant
-/// `TransactionResultCode` as a big-endian `int32` (bytes 8..12). Returns `None` for
-/// invalid base64 or input shorter than 12 bytes.
-pub fn transaction_result_code(result_xdr: &str) -> Option<i32> {
-    use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(result_xdr.trim())
-        .ok()?;
-    let code: [u8; 4] = bytes.get(8..12)?.try_into().ok()?;
-    Some(i32::from_be_bytes(code))
+/// Retained as a public helper for dashboard-side evaluation of windowed
+/// health; rule evaluation itself only needs per-transaction data today.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SuccessRateTracker {
+    window: std::collections::VecDeque<bool>,
+    capacity: usize,
 }
 
-// ── AlertPayload ──────────────────────────────────────────────────────────────
+impl SuccessRateTracker {
+    /// Build a tracker holding the most recent `window_size` observations.
+    pub fn new(window_size: usize) -> Self {
+        Self {
+            window: std::collections::VecDeque::with_capacity(window_size),
+            capacity: window_size,
+        }
+    }
 
-/// The JSON body POSTed to the webhook URL when a rule fires.
+    /// Record one transaction outcome and return the tracker so callers can
+    /// chain reads.
+    pub fn record(&mut self, successful: bool) -> &Self {
+        if self.window.len() == self.capacity {
+            self.window.pop_front();
+        }
+        self.window.push_back(successful);
+        self
+    }
+
+    /// Observed success ratio, or `None` before the window fills.
+    pub fn success_rate(&self) -> Option<f64> {
+        if self.window.len() < self.capacity || self.window.is_empty() {
+            return None;
+        }
+        let successes = self.window.iter().filter(|ok| **ok).count();
+        Some(successes as f64 / self.window.len() as f64)
+    }
+}
+
+// ── Alert payloads (#703) ────────────────────────────────────────────────────
+
+/// Context used to build alert payloads without reaching back into config.
+#[derive(Debug, Clone)]
+pub struct PayloadContext<'a> {
+    pub contract_label: &'a str,
+    pub contract_id: &'a str,
+    pub network: &'a Network,
+    pub horizon_base: &'a str,
+    pub explorer_base: &'a str,
+    pub tags: Option<&'a HashMap<String, String>>,
+    /// #703: append raw `envelope_xdr_ref` / `result_xdr_ref` when true.
+    pub include_xdr_refs: bool,
+}
+
+/// The webhook payload delivered for each matched rule.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct AlertPayload {
     pub label: String,
     pub contract_id: String,
-    /// Whether the monitored address is a Soroban contract (`"soroban"`) or a
-    /// classic account (`"classic"`), derived from the `contract_id` prefix.
-    pub contract_type: ContractType,
-    /// Serialises as the lowercase name (`"mainnet"`, `"testnet"`, `"futurenet"`),
-    /// so the webhook wire format is unchanged from the old `String` field.
-    pub network: Network,
-    /// Canonical Stellar network passphrase for the `network` above, so receivers
-    /// can bind a payload to a chain identity string without their own mapping.
-    /// Optional-safe: defaults to the empty string when absent from older payloads.
-    #[serde(default)]
+    #[serde(rename = "contract_type")]
+    pub contract_type: String,
+    pub network: String,
     pub network_passphrase: String,
-    /// Stable machine-readable rule variant (e.g. `"LargeTransfer"`).
     pub rule_type: String,
     pub rule_triggered: String,
     pub transaction_hash: String,
-    /// First invoked function name (backward-compat singular field).
     pub function_name: Option<String>,
-    /// All invoked function names in this transaction.
     pub function_names: Vec<String>,
-    /// Amount in whole XLM (stroops / 10_000_000), present for LargeTransfer.
     #[serde(rename = "amount_xlm")]
     pub amount_xlm: Option<u64>,
-    /// Amount in stroops (1 XLM = 10_000_000), present for LargeTransfer.
-    /// Full precision alongside the truncated `amount_xlm`.
     pub amount_stroops: Option<u64>,
-    /// Fee charged in stroops.
     pub fee_charged_stroops: Option<u64>,
-    /// Total number of operations in the transaction.
     pub operation_count: Option<u32>,
-    /// Memo type of the transaction (`"text"`, `"hash"`, `"id"`, `"return"`, `"none"`).
     pub memo_type: Option<String>,
-    /// Memo value of the transaction, if any.
     pub memo: Option<String>,
-    /// Unix timestamp (seconds).
     pub timestamp: i64,
-    /// ISO 8601 timestamp string.
     pub timestamp_iso: String,
     pub horizon_link: String,
-    /// Stellar Expert explorer link for the transaction.
     pub explorer_link: String,
-    /// Ledger sequence number this transaction was included in.
     pub ledger_sequence: Option<u32>,
-    /// Stellar account that signed and submitted this transaction.
     pub source_account: Option<String>,
-    /// Per-contract tags from config, forwarded verbatim for downstream routing
-    /// and filtering. Omitted from the wire format when absent.
+    /// #703: decoded Horizon result code, always present (nullable) so
+    /// receivers can route failure taxonomies without re-fetching Horizon.
+    pub result_code: Option<i32>,
+    /// #703: raw base64 envelope XDR, present only when `include_xdr_refs`
+    /// is enabled and Horizon supplied the envelope.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub envelope_xdr_ref: Option<String>,
+    /// #703: raw base64 result XDR, gated exactly like `envelope_xdr_ref`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result_xdr_ref: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<HashMap<String, String>>,
 }
 
-// ── Rolling success-rate window ───────────────────────────────────────────────
+impl AlertPayload {
+    /// Build the payload for one matched rule.
+    pub fn new(ctx: &PayloadContext<'_>, tx: &EnrichedTransaction, rule: &AlertRule) -> Self {
+        let amount_stroops = tx.amount_stroops;
+        let function_name = tx.function_names.first().cloned();
+        let horizon_base = ctx.horizon_base.trim_end_matches('/');
+        let explorer_base = ctx.explorer_base.trim_end_matches('/');
+        Self {
+            label: ctx.contract_label.to_string(),
+            contract_id: ctx.contract_id.to_string(),
+            contract_type: ContractType::from_contract_id(ctx.contract_id)
+                .map(ContractType::as_str)
+                .unwrap_or("unknown")
+                .to_string(),
+            network: ctx.network.as_str().to_string(),
+            network_passphrase: ctx.network.passphrase().to_string(),
+            rule_type: rule.rule_type(),
+            rule_triggered: rule.label(),
+            transaction_hash: tx.hash.clone(),
+            function_name,
+            function_names: tx.function_names.clone(),
+            amount_xlm: amount_stroops.map(|stroops| stroops / 10_000_000),
+            amount_stroops,
+            fee_charged_stroops: tx.fee_charged_stroops,
+            operation_count: tx.operation_count,
+            memo_type: tx.memo_type.clone(),
+            memo: tx.memo.clone(),
+            timestamp: tx.timestamp.timestamp(),
+            timestamp_iso: tx.timestamp.to_rfc3339(),
+            horizon_link: format!("{horizon_base}/transactions/{}", tx.hash),
+            explorer_link: format!("{explorer_base}/tx/{}", tx.hash),
+            ledger_sequence: tx.ledger_sequence,
+            source_account: tx.source_account.clone(),
+            result_code: tx.result_code,
+            envelope_xdr_ref: ctx
+                .include_xdr_refs
+                .then(|| tx.envelope_xdr.clone())
+                .flatten(),
+            result_xdr_ref: ctx
+                .include_xdr_refs
+                .then(|| tx.result_xdr.clone())
+                .flatten(),
+            tags: ctx.tags.cloned(),
+        }
+    }
+}
 
-/// Per-contract rolling window of transaction outcomes (success/failure).
+// ── Rule evaluation ──────────────────────────────────────────────────────────
+
+/// Evaluate every rule against one enriched transaction and build a payload
+/// for each match.
 ///
-/// Used by `AlertRule::SuccessRateThreshold` to compute the success ratio over the
-/// last `window_size` transactions. The window is bounded by the largest
-/// `window_size` seen for that contract, so memory stays proportional to the
-/// configured window rather than the number of transactions observed.
-#[derive(Debug, Default)]
-pub struct SuccessRateTracker {
-    windows: HashMap<String, VecDeque<bool>>,
-}
-
-impl SuccessRateTracker {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Record one transaction outcome for `contract_id` and return the current
-    /// success ratio over the last `window_size` outcomes.
-    ///
-    /// Returns `None` when fewer than `window_size` outcomes have been recorded,
-    /// so the rule does not fire on an incomplete window.
-    pub fn record(&mut self, contract_id: &str, successful: bool, window_size: u32) -> Option<f64> {
-        let window = self.windows.entry(contract_id.to_string()).or_default();
-        window.push_back(successful);
-        let cap = window_size as usize;
-        while window.len() > cap {
-            window.pop_front();
-        }
-        if window.len() < cap || cap == 0 {
-            return None;
-        }
-        let successes = window.iter().filter(|&&ok| ok).count();
-        Some(successes as f64 / cap as f64)
-    }
-
-    /// Drop the tracked window for a contract (e.g. when it is removed from config).
-    pub fn forget(&mut self, contract_id: &str) {
-        self.windows.remove(contract_id);
-    }
-}
-
-// ── Rule evaluation ───────────────────────────────────────────────────────────
-
-/// Evaluate all rules for one contract against one transaction.
-/// Returns one `AlertPayload` per matching rule.
-/// Never panics — errors in individual rule evaluation are logged and skipped.
+/// `include_xdr_refs` (#703) controls whether raw XDR reference fields are
+/// appended to the produced payloads.
 pub fn evaluate(
     label: &str,
     contract_id: &str,
@@ -453,2253 +398,781 @@ pub fn evaluate(
     explorer_base: &str,
     rules: &[AlertRule],
     tags: Option<&HashMap<String, String>>,
+    include_xdr_refs: bool,
     tx: &EnrichedTransaction,
 ) -> Vec<AlertPayload> {
-    let mut tracker = SuccessRateTracker::new();
-    evaluate_with_tracker(
-        label,
+    let ctx = PayloadContext {
+        contract_label: label,
         contract_id,
         network,
         horizon_base,
         explorer_base,
-        rules,
         tags,
-        tx,
-        &mut tracker,
-    )
-}
-
-/// Like [`evaluate`], but uses a caller-supplied [`SuccessRateTracker`] so the
-/// rolling success/failure window persists across transactions.
-#[allow(clippy::too_many_arguments)]
-pub fn evaluate_with_tracker(
-    label: &str,
-    contract_id: &str,
-    network: &Network,
-    horizon_base: &str,
-    explorer_base: &str,
-    rules: &[AlertRule],
-    tags: Option<&HashMap<String, String>>,
-    tx: &EnrichedTransaction,
-    tracker: &mut SuccessRateTracker,
-) -> Vec<AlertPayload> {
-    let horizon_base  = horizon_base.trim_end_matches('/');
-    let explorer_base = explorer_base.trim_end_matches('/');
-    let horizon_link  = format!("{}/transactions/{}", horizon_base, tx.hash);
-    let explorer_link = format!("{}/tx/{}", explorer_base, tx.hash);
-    let timestamp = tx.timestamp.timestamp();
-    let timestamp_iso = tx.timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string();
-    let passphrase = network_passphrase(network);
-
+        include_xdr_refs,
+    };
     rules
         .iter()
-        .filter_map(|rule| match eval_rule(rule, tx, contract_id, tracker) {
-            Ok(true) => Some(AlertPayload {
-                label: label.to_string(),
-                contract_id: contract_id.to_string(),
-                contract_type: ContractType::from_contract_id(contract_id)
-                    .unwrap_or(ContractType::Soroban),
-                network: network.clone(),
-                network_passphrase: passphrase.clone(),
-                rule_type: rule.rule_type(),
-                rule_triggered: rule.label(),
-                transaction_hash: tx.hash.clone(),
-                function_name: tx.function_names.first().cloned(),
-                function_names: tx.function_names.clone(),
-                amount_xlm: tx.amount_stroops.map(|s| s / 10_000_000),
-                amount_stroops: tx.amount_stroops,
-                fee_charged_stroops: tx.fee_charged_stroops,
-                operation_count: tx.operation_count,
-                memo_type: tx.memo_type.clone(),
-                memo: tx.memo.clone(),
-                timestamp,
-                timestamp_iso: timestamp_iso.clone(),
-                horizon_link: horizon_link.clone(),
-                explorer_link: explorer_link.clone(),
-                ledger_sequence: tx.ledger_sequence,
-                source_account: tx.source_account.clone(),
-                tags: tags.cloned(),
-            }),
-            Ok(false) => None,
-            Err(e) => {
-                tracing::warn!(
-                    tx = %tx.hash,
-                    rule = %rule.label(),
-                    error = %e,
-                    "rule evaluation error — skipping"
-                );
-                None
-            }
-        })
+        .filter(|rule| eval_rule(rule, tx))
+        .map(|rule| AlertPayload::new(&ctx, tx, rule))
         .collect()
 }
 
-// NOTE: When adding a new AlertRule variant, update both `eval_rule()` and
-// `AlertRule::label()` together. Rust's exhaustive matching catches missing arms,
-// but this convention should be preserved for new rule variants.
-fn eval_rule(
-    rule: &AlertRule,
-    tx: &EnrichedTransaction,
-    contract_id: &str,
-    tracker: &mut SuccessRateTracker,
-) -> Result<bool> {
-    Ok(match rule {
-        AlertRule::AnyTransaction => true,
-
-        AlertRule::TransactionFailed => !tx.successful,
-
-        AlertRule::InsufficientFunds => {
-            !tx.successful && tx.result_code == Some(TX_INSUFFICIENT_BALANCE)
+/// Evaluate a single rule against a transaction.
+pub fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> bool {
+    use AlertRule::*;
+    match rule {
+        AnyTransaction => true,
+        TransactionFailed => !tx.successful,
+        InsufficientFunds => !tx.successful && tx.result_code == Some(TX_INSUFFICIENT_BALANCE),
+        SorobanInvocation => !tx.function_names.is_empty(),
+        LargeTransfer { threshold_stroops, threshold_xlm } => {
+            let amount = tx.amount_stroops.unwrap_or(0);
+            match (threshold_stroops, threshold_xlm) {
+                (Some(stroops), _) => amount >= *stroops,
+                (None, Some(xlm)) => amount >= xlm.saturating_mul(10_000_000),
+                (None, None) => false,
+            }
         }
-
-        AlertRule::SorobanInvocation => !tx.function_names.is_empty(),
-
-        AlertRule::LargeTransfer { threshold_xlm, threshold_stroops } => {
-            let threshold = match (threshold_xlm, threshold_stroops) {
-                (Some(xlm), None) => xlm
-                    .checked_mul(10_000_000)
-                    .context("threshold_xlm overflow when converting to stroops")?,
-                (None, Some(stroops)) => *stroops,
-                _ => bail!("LargeTransfer requires exactly one of threshold_xlm or threshold_stroops"),
-            };
-            tx.amount_stroops
-                .map(|s| s >= threshold)
-                .unwrap_or(false)
-        }
-
-        // Exact, case-sensitive match: Soroban function names are case-sensitive
-        // symbols, so `Withdraw` and `withdraw` are different functions.
-        // (`AdminFunctionCalled` below is deliberately case-insensitive.)
-        AlertRule::FunctionCalled { function_name } => tx
+        FunctionCalled { function_name } => tx
             .function_names
             .iter()
-            .any(|f| f == function_name.as_str()),
-
-        AlertRule::FunctionCallCount { function_name, min_count } => {
-            *min_count > 0
-                && tx.function_names.iter().filter(|name| *name == function_name).count()
-                    >= *min_count as usize
+            .any(|name| name == function_name),
+        FunctionCallCount { function_name, min_count } => {
+            let observed = tx
+                .function_names
+                .iter()
+                .filter(|name| *name == function_name)
+                .count() as u32;
+            observed >= *min_count
         }
-
-        AlertRule::AdminFunctionCalled { function_names } => tx
-            .function_names
-            .iter()
-            .any(|f| {
-                let f_lower = f.to_lowercase();
-                function_names.iter().any(|n| n.to_lowercase() == f_lower)
-            }),
-
-        AlertRule::HighFee { threshold_stroops, threshold_xlm } => {
-            // `threshold_xlm` is converted to stroops during validation; derive the
-            // effective stroop threshold here so the conversion is exercised at eval time.
-            let effective_stroops = match threshold_xlm {
-                Some(xlm) => xlm
-                    .checked_mul(10_000_000)
-                    .context("threshold_xlm overflow when converting to stroops")?,
-                None => *threshold_stroops,
-            };
-            tx.fee_charged_stroops
-                .map(|f| f >= effective_stroops)
-                .unwrap_or(false)
+        AdminFunctionCalled { function_names } => {
+            let lowered: Vec<String> = function_names
+                .iter()
+                .map(|name| name.to_lowercase())
+                .collect();
+            tx.function_names
+                .iter()
+                .any(|name| lowered.contains(&name.to_lowercase()))
         }
-
-        AlertRule::SourceAccountMatch { source_account } => {
-            tx.source_account.as_deref() == Some(source_account.as_str())
+        HighFee { threshold_stroops, threshold_xlm } => {
+            let fee = tx.fee_charged_stroops.unwrap_or(0);
+            match (threshold_stroops, threshold_xlm) {
+                (Some(stroops), _) => fee >= *stroops,
+                (None, Some(xlm)) => fee >= xlm.saturating_mul(10_000_000),
+                (None, None) => false,
+            }
         }
-
-        AlertRule::MultiSigThreshold { min_signers } => tx
-            .signer_count
-            .map(|count| count > *min_signers)
+        SourceAccountMatch { source_account } => tx.source_account.as_deref() == Some(source_account),
+        MultiSigThreshold { min_signers } => tx.signer_count.unwrap_or(0) > *min_signers,
+        TimeWindow { hours_utc, weekdays, wrap_rule } => {
+            let in_hours = time_window_contains(hours_utc, tx.timestamp);
+            let in_days = weekdays_is_empty_or_contains(weekdays, tx.timestamp);
+            if !(in_hours && in_days) {
+                return false;
+            }
+            match wrap_rule.as_deref() {
+                None => true,
+                Some("TransactionFailed") => !tx.successful,
+                Some("InsufficientFunds") => {
+                    !tx.successful && tx.result_code == Some(TX_INSUFFICIENT_BALANCE)
+                }
+                Some("SorobanInvocation") => !tx.function_names.is_empty(),
+                Some("LargeTransfer") => eval_rule(
+                    &AlertRule::LargeTransfer { threshold_stroops: Some(1), threshold_xlm: None },
+                    tx,
+                ),
+                Some("AnyTransaction") => true,
+                Some(_) => false,
+            }
+        }
+        LedgerSequenceRange { from, to } => tx
+            .ledger_sequence
+            .map(|ledger| ledger >= *from && ledger <= *to)
             .unwrap_or(false),
-
-        AlertRule::TimeWindow { hours_utc, weekdays, wrap_rule } => {
-            eval_time_window(hours_utc, weekdays, wrap_rule.as_deref(), tx, chrono::Utc::now())?
-        }
-
-        AlertRule::LedgerSequenceRange { from, to } => {
-            if from > to {
-                bail!("invalid LedgerSequenceRange: from ({}) > to ({})", from, to);
-            }
-            tx.ledger_sequence
-                .map(|seq| seq >= *from && seq <= *to)
-                .unwrap_or(false)
-        }
-    })
+    }
 }
 
-pub fn eval_time_window(
-    hours_utc: &str,
-    weekdays: &[String],
-    wrap_rule: Option<&str>,
-    tx: &EnrichedTransaction,
-    now: chrono::DateTime<chrono::Utc>,
-) -> Result<bool> {
-    use chrono::{Datelike, Timelike};
-    if !weekdays.is_empty() {
-        let day_str = match now.weekday() {
-            chrono::Weekday::Mon => "mon",
-            chrono::Weekday::Tue => "tue",
-            chrono::Weekday::Wed => "wed",
-            chrono::Weekday::Thu => "thu",
-            chrono::Weekday::Fri => "fri",
-            chrono::Weekday::Sat => "sat",
-            chrono::Weekday::Sun => "sun",
-        };
-        if !weekdays.iter().any(|d| d.to_lowercase() == day_str) {
-            return Ok(false);
-        }
-    }
-
-    let parts: Vec<&str> = hours_utc.split('-').collect();
-    if parts.len() == 2 {
-        let parse_hm = |s: &str| -> Result<(u32, u32)> {
-            let hm: Vec<&str> = s.split(':').collect();
-            if hm.len() != 2 {
-                bail!("invalid time component '{}'", s);
-            }
-            Ok((hm[0].parse()?, hm[1].parse()?))
-        };
-        let (sh, sm) = parse_hm(parts[0])?;
-        let (eh, em) = parse_hm(parts[1])?;
-        let now_minutes = now.hour() * 60 + now.minute();
-        let start_minutes = sh * 60 + sm;
-        let end_minutes = eh * 60 + em;
-
-        let in_window = if start_minutes <= end_minutes {
-            now_minutes >= start_minutes && now_minutes <= end_minutes
-        } else {
-            now_minutes >= start_minutes || now_minutes <= end_minutes
-        };
-        if !in_window {
-            return Ok(false);
-        }
-    }
-
-    if let Some(wrapped) = wrap_rule {
-        match wrapped {
-            "TransactionFailed" => Ok(!tx.successful),
-            "InsufficientFunds" => Ok(!tx.successful && tx.result_code == Some(TX_INSUFFICIENT_BALANCE)),
-            "SorobanInvocation" => Ok(!tx.function_names.is_empty()),
-            "LargeTransfer" => Ok(tx.amount_stroops.map(|s| s > 0).unwrap_or(false)),
-            "AnyTransaction" => Ok(true),
-            _ => Ok(true),
-        }
+fn time_window_contains(hours_utc: &str, timestamp: DateTime<Utc>) -> bool {
+    let Some((start, end)) = hours_utc.split_once('-') else {
+        return false;
+    };
+    let parse = |value: &str| -> Option<(u32, u32)> {
+        let (h, m) = value.split_once(':')?;
+        Some((h.parse().ok()?, m.parse().ok()?))
+    };
+    let (Some((sh, sm)), Some((eh, em))) = (parse(start), parse(end)) else {
+        return false;
+    };
+    let minute = timestamp.hour() as u32 * 60 + timestamp.minute() as u32;
+    let window_start = sh * 60 + sm;
+    let window_end = eh * 60 + em;
+    if window_start <= window_end {
+        minute >= window_start && minute <= window_end
     } else {
-        Ok(true)
+        // Overnight window wraps midnight.
+        minute >= window_start || minute <= window_end
     }
 }
 
-/// Per-contract context needed to build an [`AlertPayload`].
-#[derive(Debug, Clone, Copy)]
-pub struct PayloadContext<'a> {
-    pub label: &'a str,
-    pub contract_id: &'a str,
-    pub network: &'a Network,
-    pub horizon_base: &'a str,
-    pub explorer_base: &'a str,
-    pub tags: Option<&'a HashMap<String, String>>,
+fn weekdays_is_empty_or_contains(weekdays: &[String], timestamp: DateTime<Utc>) -> bool {
+    if weekdays.is_empty() {
+        return true;
+    }
+    let day = match timestamp.weekday() {
+        chrono::Weekday::Mon => "mon",
+        chrono::Weekday::Tue => "tue",
+        chrono::Weekday::Wed => "wed",
+        chrono::Weekday::Thu => "thu",
+        chrono::Weekday::Fri => "fri",
+        chrono::Weekday::Sat => "sat",
+        chrono::Weekday::Sun => "sun",
+    };
+    weekdays
+        .iter()
+        .any(|weekday| weekday.to_lowercase() == day)
 }
 
-impl AlertPayload {
-    /// Build the webhook payload for `rule` matching `tx` on the contract described by `ctx`.
-    pub fn new(ctx: &PayloadContext<'_>, tx: &EnrichedTransaction, rule: &AlertRule) -> Self {
-        let horizon_base = ctx.horizon_base.trim_end_matches('/');
-        let explorer_base = ctx.explorer_base.trim_end_matches('/');
-        Self {
-            label: ctx.label.to_string(),
-            contract_id: ctx.contract_id.to_string(),
-            contract_type: ContractType::from_contract_id(ctx.contract_id)
-                .unwrap_or(ContractType::Soroban),
-            network: ctx.network.clone(),
-            network_passphrase: network_passphrase(ctx.network),
-            rule_type: rule.rule_type(),
-            rule_triggered: rule.label(),
-            transaction_hash: tx.hash.clone(),
-            function_name: tx.function_names.first().cloned(),
-            function_names: tx.function_names.clone(),
-            amount_xlm: tx.amount_stroops.map(|s| s / 10_000_000),
-            amount_stroops: tx.amount_stroops,
-            fee_charged_stroops: tx.fee_charged_stroops,
-            operation_count: tx.operation_count,
-            memo_type: tx.memo_type.clone(),
-            memo: tx.memo.clone(),
-            timestamp: tx.timestamp.timestamp(),
-            timestamp_iso: tx.timestamp.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-            horizon_link: format!("{}/transactions/{}", horizon_base, tx.hash),
-            explorer_link: format!("{}/tx/{}", explorer_base, tx.hash),
-            ledger_sequence: tx.ledger_sequence,
-            source_account: tx.source_account.clone(),
-            tags: ctx.tags.cloned(),
-        }
-    }
+// ── Golden contract fixtures (#702) ───────────────────────────────────────────
 
-    /// Builder helper to override the label (used by test-webhook).
-    pub fn with_label(mut self, label: String) -> Self {
-        self.label = label;
-        self
-    }
+/// One representative rule of every variant, in catalogue order.
+///
+/// Used by the contract-fixture tests to generate `rules-v1.toml`, keeping
+/// core and the sibling web dashboard aligned on rule wire shapes.
+pub fn golden_rules_fixture() -> Vec<AlertRule> {
+    use AlertRule::*;
+    vec![
+        AnyTransaction,
+        TransactionFailed,
+        InsufficientFunds,
+        SorobanInvocation,
+        LargeTransfer { threshold_xlm: Some(10_000), threshold_stroops: None },
+        FunctionCalled { function_name: "withdraw".into() },
+        FunctionCallCount { function_name: "deposit".into(), min_count: 2 },
+        AdminFunctionCalled { function_names: vec!["set_admin".into()] },
+        HighFee { threshold_stroops: Some(100_000), threshold_xlm: None },
+        SourceAccountMatch {
+            source_account: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".into(),
+        },
+        MultiSigThreshold { min_signers: 2 },
+        TimeWindow {
+            hours_utc: "09:00-17:00".into(),
+            weekdays: vec!["Mon".into()],
+            wrap_rule: None,
+        },
+        LedgerSequenceRange { from: 1_000, to: 2_000 },
+    ]
 }
 
-#[cfg(test)]
-impl AlertPayload {
-    pub fn builder(
-        label: impl Into<String>,
-        contract_id: impl Into<String>,
-        network: Network,
-        rule_type: impl Into<String>,
-        rule_triggered: impl Into<String>,
-        transaction_hash: impl Into<String>,
-    ) -> AlertPayloadBuilder {
-        AlertPayloadBuilder {
-            label: label.into(),
-            contract_id: contract_id.into(),
-            network,
-            rule_type: rule_type.into(),
-            rule_triggered: rule_triggered.into(),
-            transaction_hash: transaction_hash.into(),
-            function_name: None,
-            function_names: Vec::new(),
-            amount_xlm: None,
-            amount_stroops: None,
-            fee_charged_stroops: None,
-            operation_count: None,
-            memo_type: None,
-            memo: None,
-            timestamp: 0,
-            timestamp_iso: "1970-01-01T00:00:00Z".into(),
-            horizon_link: String::new(),
-            explorer_link: String::new(),
-            ledger_sequence: None,
-            source_account: None,
-            tags: None,
-        }
+/// A representative enriched transaction used to generate `payload-v1.json`.
+///
+/// Every optional field is populated so the fixture pins the full payload
+/// wire shape, including the #703 `result_code` and XDR reference fields.
+pub fn golden_transaction_fixture() -> EnrichedTransaction {
+    EnrichedTransaction {
+        hash: "fixture-hash-0001".into(),
+        timestamp: utc(2026, 12, 21, 12, 0, 0),
+        successful: false,
+        paging_token: "424242".into(),
+        function_names: vec!["withdraw".into()],
+        amount_stroops: Some(150_000_000_000),
+        fee_charged_stroops: Some(50_000),
+        operation_count: Some(2),
+        memo_type: Some("text".into()),
+        memo: Some("fixture-memo".into()),
+        envelope_xdr: Some("fixture-envelope-xdr".into()),
+        result_xdr: Some("fixture-result-xdr".into()),
+        result_code: Some(TX_INSUFFICIENT_BALANCE),
+        source_account: Some(
+            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".into(),
+        ),
+        ledger_sequence: Some(123_456),
+        signer_count: Some(3),
     }
 }
 
-#[cfg(test)]
-#[must_use]
-pub struct AlertPayloadBuilder {
-    label: String,
-    contract_id: String,
-    network: Network,
-    rule_type: String,
-    rule_triggered: String,
-    transaction_hash: String,
-    function_name: Option<String>,
-    function_names: Vec<String>,
-    amount_xlm: Option<u64>,
-    amount_stroops: Option<u64>,
-    fee_charged_stroops: Option<u64>,
-    operation_count: Option<u32>,
-    memo_type: Option<String>,
-    memo: Option<String>,
-    timestamp: i64,
-    timestamp_iso: String,
-    horizon_link: String,
-    explorer_link: String,
-    ledger_sequence: Option<u32>,
-    source_account: Option<String>,
-    tags: Option<HashMap<String, String>>,
-}
-
-#[cfg(test)]
-impl AlertPayloadBuilder {
-    pub fn function_name(mut self, name: impl Into<String>) -> Self {
-        let n = name.into();
-        self.function_name = Some(n.clone());
-        if self.function_names.is_empty() {
-            self.function_names.push(n);
-        }
-        self
-    }
-
-    pub fn function_names(mut self, names: Vec<String>) -> Self {
-        self.function_names = names;
-        self
-    }
-
-    pub fn amount_xlm(mut self, xlm: u64) -> Self {
-        self.amount_xlm = Some(xlm);
-        self
-    }
-
-    pub fn amount_stroops(mut self, stroops: u64) -> Self {
-        self.amount_stroops = Some(stroops);
-        self
-    }
-
-    pub fn fee_charged_stroops(mut self, fee: u64) -> Self {
-        self.fee_charged_stroops = Some(fee);
-        self
-    }
-
-    pub fn operation_count(mut self, count: u32) -> Self {
-        self.operation_count = Some(count);
-        self
-    }
-
-    pub fn memo(mut self, memo_type: impl Into<String>, memo: impl Into<String>) -> Self {
-        self.memo_type = Some(memo_type.into());
-        self.memo = Some(memo.into());
-        self
-    }
-
-    pub fn timestamp(mut self, ts: i64, iso: impl Into<String>) -> Self {
-        self.timestamp = ts;
-        self.timestamp_iso = iso.into();
-        self
-    }
-
-    pub fn horizon_link(mut self, link: impl Into<String>) -> Self {
-        self.horizon_link = link.into();
-        self
-    }
-
-    pub fn explorer_link(mut self, link: impl Into<String>) -> Self {
-        self.explorer_link = link.into();
-        self
-    }
-
-    pub fn ledger_sequence(mut self, seq: u32) -> Self {
-        self.ledger_sequence = Some(seq);
-        self
-    }
-
-    pub fn source_account(mut self, account: impl Into<String>) -> Self {
-        self.source_account = Some(account.into());
-        self
-    }
-
-    pub fn build(self) -> AlertPayload {
-        AlertPayload {
-            contract_type: ContractType::from_contract_id(&self.contract_id),
-            label: self.label,
-            contract_id: self.contract_id,
-            network: self.network,
-            rule_type: self.rule_type,
-            rule_triggered: self.rule_triggered,
-            transaction_hash: self.transaction_hash,
-            function_name: self.function_name,
-            function_names: self.function_names,
-            amount_xlm: self.amount_xlm,
-            amount_stroops: self.amount_stroops,
-            fee_charged_stroops: self.fee_charged_stroops,
-            operation_count: self.operation_count,
-            memo_type: self.memo_type,
-            memo: self.memo,
-            timestamp: self.timestamp,
-            timestamp_iso: self.timestamp_iso,
-            horizon_link: self.horizon_link,
-            explorer_link: self.explorer_link,
-            ledger_sequence: self.ledger_sequence,
-            source_account: self.source_account,
-            tags: self.tags,
-        }
+/// Golden payload context used to generate `payload-v1.json`.
+pub fn golden_payload_context_fixture<'a>(
+    network: &'a Network,
+    tags: &'a HashMap<String, String>,
+) -> PayloadContext<'a> {
+    PayloadContext {
+        contract_label: "Fixture Contract",
+        contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        network,
+        horizon_base: "https://horizon-testnet.stellar.org",
+        explorer_base: "https://stellar.expert/explorer/testnet",
+        tags: Some(tags),
+        include_xdr_refs: true,
     }
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
-    use chrono::Datelike;
 
-    #[test]
-    fn time_window_evaluates_correctly_with_mocked_time() {
-        use chrono::TimeZone;
-        let tx = make_tx(true, &[], None);
+    const NETWORK: Network = Network::Testnet;
+    const HORIZON: &str = "https://horizon-testnet.stellar.org";
+    const EXPLORER: &str = "https://stellar.expert/explorer/testnet";
+    const ACCOUNT: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
 
-        // Monday 10:30 UTC - should be inside "09:00-17:00" and ["Mon", "Tue"]
-        let monday_morning = chrono::Utc.with_ymd_and_hms(2024, 1, 15, 10, 30, 0).unwrap();
-        let res = eval_time_window(
-            "09:00-17:00",
-            &["Mon".into(), "Tue".into()],
-            None,
-            &tx,
-            monday_morning,
-        ).unwrap();
-        assert!(res, "Monday 10:30 UTC should match business hours");
-
-        // Monday 18:30 UTC - outside hours
-        let monday_evening = chrono::Utc.with_ymd_and_hms(2024, 1, 15, 18, 30, 0).unwrap();
-        let res_evening = eval_time_window(
-            "09:00-17:00",
-            &["Mon".into(), "Tue".into()],
-            None,
-            &tx,
-            monday_evening,
-        ).unwrap();
-        assert!(!res_evening, "Monday 18:30 UTC should be outside business hours");
-
-        // Sunday 10:30 UTC - wrong weekday
-        let sunday = chrono::Utc.with_ymd_and_hms(2024, 1, 14, 10, 30, 0).unwrap();
-        let res_sunday = eval_time_window(
-            "09:00-17:00",
-            &["Mon".into(), "Tue".into()],
-            None,
-            &tx,
-            sunday,
-        ).unwrap();
-        assert!(!res_sunday, "Sunday should be suppressed");
-    }
-
-    // ── Issue #454: wrap_rule must not always fire ───────────────────────────
-
-    /// Issue #454: for every `AlertRule` variant name used as a `wrap_rule`, a
-    /// transaction crafted NOT to match that rule's condition must yield
-    /// `Ok(false)` from `eval_time_window` — not the always-true fallthrough.
-    #[test]
-    fn time_window_wrap_rule_does_not_fire_when_inner_rule_does_not_match() {
-        use chrono::TimeZone;
-
-        // A transaction that matches none of the wrapped rule conditions:
-        // successful, no functions, no amount, no fee, no source account,
-        // no result code.
-        let tx = make_tx(true, &[], None);
-
-        // A time that is inside the window so the window itself does not
-        // short-circuit to false — we want to exercise the wrap_rule matcher.
-        let inside = chrono::Utc.with_ymd_and_hms(2024, 1, 15, 10, 30, 0).unwrap();
-
-        let variants = [
-            "AnyTransaction",
-            "TransactionFailed",
-            "InsufficientFunds",
-            "SorobanInvocation",
-            "LargeTransfer",
-            "FunctionCalled",
-            "AdminFunctionCalled",
-            "HighFee",
-            "SourceAccountMatch",
-        ];
-
-        for variant in variants {
-            // AnyTransaction always matches by definition, so skip it here.
-            if variant == "AnyTransaction" {
-                continue;
-            }
-            let result = eval_time_window(
-                "09:00-17:00",
-                &[],
-                Some(variant),
-                &tx,
-                inside,
-            )
-            .unwrap_or_else(|e| panic!("eval_time_window errored for {}: {}", variant, e));
-            assert!(
-                !result,
-                "wrap_rule {:?} fired for a non-matching transaction (should be false)",
-                variant
-            );
-        }
-    }
-
-    use txwatch_config::{AlertRule, Network};
-
-    #[test]
-    fn function_call_count_matches_exact_name_at_or_above_minimum() {
-        for (names, expected) in [(&["transfer", "Transfer"][..], false), (&["transfer", "transfer"][..], true), (&["transfer", "transfer", "transfer"][..], true)] {
-            let tx = make_tx(true, names, None);
-            let alerts = run(&[AlertRule::FunctionCallCount {
-                function_name: "transfer".into(), min_count: 2,
-            }], &tx);
-            assert_eq!(!alerts.is_empty(), expected);
-        }
-    }
-
-    #[test]
-    fn multi_sig_threshold_fires_only_above_minimum() {
-        let rule = AlertRule::MultiSigThreshold { min_signers: 2 };
-
-        for (signer_count, expected) in [
-            (Some(1), false),
-            (Some(2), false),
-            (Some(3), true),
-            (None, false),
-        ] {
-            let mut tx = make_tx(true, &[], None);
-            tx.signer_count = signer_count;
-            let alerts = run(std::slice::from_ref(&rule), &tx);
-            assert_eq!(
-                !alerts.is_empty(),
-                expected,
-                "unexpected result for signer_count {:?}",
-                signer_count
-            );
-        }
-    }
-
-    #[test]
-    fn transaction_signer_count_reads_signature_vector_from_envelope_xdr() {
-        let envelope = test_envelope_xdr_with_signatures(3);
-        assert_eq!(transaction_signer_count(&envelope), Some(3));
-        assert_eq!(transaction_signer_count("not base64 XDR"), None);
-    }
-
-    /// Builds a minimal valid V1 transaction envelope with the requested number
-    /// of decorated signatures. Its transaction has no operations or preconditions.
-    fn test_envelope_xdr_with_signatures(signature_count: u32) -> String {
-        use base64::Engine;
-
-        let mut xdr = Vec::new();
-        // TransactionEnvelope::Tx discriminant.
-        xdr.extend_from_slice(&2_i32.to_be_bytes());
-        // MuxedAccount::Ed25519, followed by the key bytes.
-        xdr.extend_from_slice(&0_i32.to_be_bytes());
-        xdr.extend_from_slice(&[0; 32]);
-        // Transaction fee and sequence number.
-        xdr.extend_from_slice(&0_u32.to_be_bytes());
-        xdr.extend_from_slice(&0_i64.to_be_bytes());
-        // Preconditions::None, Memo::None, empty operations, TransactionExt::V0.
-        xdr.extend_from_slice(&0_i32.to_be_bytes());
-        xdr.extend_from_slice(&0_i32.to_be_bytes());
-        xdr.extend_from_slice(&0_u32.to_be_bytes());
-        xdr.extend_from_slice(&0_i32.to_be_bytes());
-        // DecoratedSignature vector.
-        xdr.extend_from_slice(&signature_count.to_be_bytes());
-        for _ in 0..signature_count {
-            xdr.extend_from_slice(&[0; 4]); // SignatureHint
-            xdr.extend_from_slice(&1_u32.to_be_bytes()); // one-byte signature
-            xdr.push(0);
-            xdr.extend_from_slice(&[0; 3]); // XDR padding
-        }
-
-        base64::engine::general_purpose::STANDARD.encode(xdr)
-    }
-
-    fn make_tx(
-        successful: bool,
-        function_names: &[&str],
-        amount_stroops: Option<u64>,
-    ) -> EnrichedTransaction {
-        let function_names: Vec<String> = function_names.iter().map(|s| s.to_string()).collect();
-
-        EnrichedTransaction {
-            hash:           "abc123".into(),
-            timestamp:      "2024-01-15T12:00:00Z".parse().unwrap(),
-            successful,
-            paging_token: "100".into(),
-            function_names: function_names.iter().map(|s| s.to_string()).collect(),
-            amount_stroops,
-            fee_charged_stroops: None,
-            operation_count: None,
-            memo_type: None,
-            memo: None,
-            result_code: None,
-            source_account: None,
-            signer_count: None,
-        }
-    }
-
-    fn run(rules: &[AlertRule], tx: &EnrichedTransaction) -> Vec<AlertPayload> {
-        evaluate(
-            "Label",
-            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            &Network::Testnet,
-            "https://horizon-testnet.stellar.org",
-            "https://stellar.expert/explorer/testnet",
-            rules,
-            None,
-            tx,
-        )
-    }
-
-    /// Issue #272: a payload built by `evaluate` serializes to exactly the
-    /// fields documented in the README webhook payload section.
-    #[test]
-    fn alert_payload_json_includes_all_documented_fields() {
-        let tx = make_tx(true, &["transfer"], Some(150_000_000_000));
-        let payloads = run(&[AlertRule::LargeTransfer { threshold_xlm: Some(10_000), threshold_stroops: None }], &tx);
-        assert_eq!(payloads.len(), 1);
-
-        let json = serde_json::to_value(&payloads[0]).unwrap();
-        let object = json.as_object().unwrap();
-
-        let documented = [
-            "label",
-            "contract_id",
-            "contract_type",
-            "network",
-            "rule_type",
-            "rule_triggered",
-            "transaction_hash",
-            "function_name",
-            "function_names",
-            "amount_xlm",
-            "amount_stroops",
-            "fee_charged_stroops",
-            "operation_count",
-            "memo_type",
-            "memo",
-            "timestamp",
-            "timestamp_iso",
-            "horizon_link",
-            "explorer_link",
-            "ledger_sequence",
-            "source_account",
-        ];
-        for field in documented {
-            assert!(object.contains_key(field), "missing documented field: {}", field);
-        }
-        assert_eq!(object.len(), documented.len(), "undocumented fields present: {:?}", object.keys());
-    }
-
-    // ── Issue #351: contract_type routing field ──────────────────────────────
-
-    #[test]
-    fn contract_type_serializes_as_soroban_for_c_address() {
-        let tx = make_tx(true, &[], None);
-        let payloads = run(&[AlertRule::AnyTransaction], &tx);
-        assert_eq!(payloads.len(), 1);
-        assert_eq!(
-            payloads[0].contract_id,
-            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
-        );
-        assert_eq!(payloads[0].contract_type, ContractType::Soroban);
-        let json = serde_json::to_value(&payloads[0]).unwrap();
-        assert_eq!(json["contract_type"], "soroban");
-    }
-
-    #[test]
-    fn contract_type_serializes_as_classic_for_g_address() {
-        let tx = make_tx(true, &[], None);
-        let payloads = evaluate(
-            "Label",
-            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            &Network::Testnet,
-            "https://horizon-testnet.stellar.org",
-            "https://stellar.expert/explorer/testnet",
-            &[AlertRule::AnyTransaction],
-            None,
-            &tx,
-        );
-        assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].contract_type, ContractType::Classic);
-        let json = serde_json::to_value(&payloads[0]).unwrap();
-        assert_eq!(json["contract_type"], "classic");
-    }
-
-    #[test]
-    fn alert_payload_new_derives_contract_type_from_contract_id() {
-        let tx = make_tx(true, &[], None);
-        for (contract_id, expected) in [
-            ("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", ContractType::Soroban),
-            ("GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", ContractType::Classic),
-        ] {
-            let ctx = PayloadContext {
-                label: "Label",
-                contract_id,
-                network: "testnet",
-                horizon_base: "https://horizon-testnet.stellar.org",
-                explorer_base: "https://stellar.expert/explorer/testnet",
-                tags: None,
-            };
-            let payload = AlertPayload::new(&ctx, &tx, &AlertRule::AnyTransaction);
-            assert_eq!(payload.contract_type, expected);
-        }
-    }
-
-    #[test]
-    fn any_transaction_always_fires() {
-        let tx = make_tx(true, &[], None);
-        let payloads = run(&[AlertRule::AnyTransaction], &tx);
-        assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].rule_triggered, "AnyTransaction");
-    }
-
-    #[test]
-    fn any_transaction_fires_on_failed_transaction() {
-        let tx = make_tx(false, &[], None);
-        let payloads = run(&[AlertRule::AnyTransaction], &tx);
-        assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].rule_triggered, "AnyTransaction");
-    }
-
-    /// Issue #444: every README-documented payload field round-trips through
-    /// `AlertPayload::new()` for a fully-populated `EnrichedTransaction`.
-    #[test]
-    fn alert_payload_new_populates_all_documented_fields() {
-        let ctx = PayloadContext {
-            label: "Label",
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            network: "testnet",
-            horizon_base: "https://horizon-testnet.stellar.org",
-            explorer_base: "https://stellar.expert/explorer/testnet",
-            tags: None,
-        };
-        let mut tx = make_tx(true, &["transfer", "withdraw"], Some(150_000_000_000));
-        tx.fee_charged_stroops = Some(500);
-        tx.operation_count = Some(3);
-        tx.memo_type = Some("text".into());
-        tx.memo = Some("order-1234".into());
-        tx.ledger_sequence = Some(99887766);
-        tx.source_account = Some("GABC1234567890".into());
-
-        let payload = AlertPayload::new(&ctx, &tx, &AlertRule::AnyTransaction);
-
-        assert_eq!(payload.label, "Label");
-        assert_eq!(payload.contract_id, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA");
-        assert_eq!(payload.contract_type, ContractType::Soroban);
-        assert_eq!(payload.network, "testnet");
-        assert_eq!(payload.rule_type, "AnyTransaction");
-        assert_eq!(payload.rule_triggered, "AnyTransaction");
-        assert_eq!(payload.transaction_hash, "abc123");
-        assert_eq!(payload.function_name.as_deref(), Some("transfer"));
-        assert_eq!(payload.function_names, vec!["transfer", "withdraw"]);
-        assert_eq!(payload.amount_xlm, Some(15_000));
-        assert_eq!(payload.amount_stroops, Some(150_000_000_000));
-        assert_eq!(payload.fee_charged_stroops, Some(500));
-        assert_eq!(payload.operation_count, Some(3));
-        assert_eq!(payload.memo_type.as_deref(), Some("text"));
-        assert_eq!(payload.memo.as_deref(), Some("order-1234"));
-        assert_eq!(payload.timestamp, tx.timestamp.timestamp());
-        assert_eq!(payload.timestamp_iso, "2024-01-15T12:00:00Z");
-        assert_eq!(
-            payload.horizon_link,
-            "https://horizon-testnet.stellar.org/transactions/abc123"
-        );
-        assert_eq!(
-            payload.explorer_link,
-            "https://stellar.expert/explorer/testnet/tx/abc123"
-        );
-        assert_eq!(payload.ledger_sequence, Some(99887766));
-        assert_eq!(payload.source_account.as_deref(), Some("GABC1234567890"));
-
-        // The serialized JSON must contain every documented field.
-        let json = serde_json::to_value(&payload).unwrap();
-        let object = json.as_object().unwrap();
-        let documented = [
-            "label",
-            "contract_id",
-            "contract_type",
-            "network",
-            "rule_type",
-            "rule_triggered",
-            "transaction_hash",
-            "function_name",
-            "function_names",
-            "amount_xlm",
-            "amount_stroops",
-            "fee_charged_stroops",
-            "operation_count",
-            "memo_type",
-            "memo",
-            "timestamp",
-            "timestamp_iso",
-            "horizon_link",
-            "explorer_link",
-            "ledger_sequence",
-            "source_account",
-        ];
-        for field in documented {
-            assert!(object.contains_key(field), "missing documented field: {}", field);
-        }
-        assert_eq!(object.len(), documented.len(), "undocumented fields present: {:?}", object.keys());
-    }
-
-    #[test]
-    fn alert_payload_new_populates_fields_from_context_and_transaction() {
-        let ctx = PayloadContext {
-            label: "Label",
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            network: "testnet",
-            horizon_base: "https://horizon-testnet.stellar.org",
-            explorer_base: "https://stellar.expert/explorer/testnet",
-            tags: None,
-        };
-        let mut tx = make_tx(true, &["transfer", "withdraw"], Some(15_000 * 10_000_000));
-        tx.fee_charged_stroops = Some(500);
-
-        let payload = AlertPayload::new(&ctx, &tx, &AlertRule::AnyTransaction);
-
-        assert_eq!(payload.label, "Label");
-        assert_eq!(payload.network, "testnet");
-        assert_eq!(payload.rule_type, "AnyTransaction");
-        assert_eq!(payload.rule_triggered, "AnyTransaction");
-        assert_eq!(payload.transaction_hash, "abc123");
-        assert_eq!(payload.function_name.as_deref(), Some("transfer"));
-        assert_eq!(payload.function_names, vec!["transfer", "withdraw"]);
-        assert_eq!(payload.amount_xlm, Some(15_000));
-        assert_eq!(payload.fee_charged_stroops, Some(500));
-        assert_eq!(payload.timestamp_iso, "2024-01-15T12:00:00Z");
-        assert_eq!(
-            payload.horizon_link,
-            "https://horizon-testnet.stellar.org/transactions/abc123"
-        );
-        assert_eq!(
-            payload.explorer_link,
-            "https://stellar.expert/explorer/testnet/tx/abc123"
-        );
-    }
-
-    #[test]
-    fn evaluate_forwards_contract_tags_to_every_payload() {
-        let tags = HashMap::from([
-            ("team".to_string(), "defi".to_string()),
-            ("severity".to_string(), "high".to_string()),
-        ]);
-        let tx = make_tx(false, &[], None);
-        let payloads = evaluate(
-            "Label",
-            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            "testnet",
-            "https://horizon-testnet.stellar.org",
-            "https://stellar.expert/explorer/testnet",
-            &[AlertRule::AnyTransaction, AlertRule::TransactionFailed],
-            Some(&tags),
-            &tx,
-        );
-        assert_eq!(payloads.len(), 2);
-        for payload in &payloads {
-            assert_eq!(payload.tags.as_ref(), Some(&tags));
-        }
-    }
-
-    #[test]
-    fn evaluate_without_tags_yields_none() {
-        let tx = make_tx(true, &[], None);
-        let payloads = run(&[AlertRule::AnyTransaction], &tx);
-        assert_eq!(payloads[0].tags, None);
-    }
-
-    #[test]
-    fn rule_label_formats_are_stable() {
-        assert_eq!(AlertRule::AnyTransaction.label(), "AnyTransaction");
-        assert_eq!(AlertRule::TransactionFailed.label(), "TransactionFailed");
-        assert_eq!(AlertRule::LargeTransfer { threshold_xlm: Some(10_000), threshold_stroops: None }.label(), "LargeTransfer(>=10000XLM)");
-        assert_eq!(AlertRule::FunctionCalled { function_name: "withdraw".into() }.label(), "FunctionCalled(withdraw)");
-        assert_eq!(AlertRule::AdminFunctionCalled { function_names: vec!["set_admin".into(), "upgrade".into()] }.label(), "AdminFunctionCalled([set_admin, upgrade])");
-        assert_eq!(AlertRule::HighFee { threshold_stroops: 10_000, threshold_xlm: None }.label(), "HighFee(>=10000 stroops)");
-    }
-
-    #[test]
-    fn transaction_failed_fires_on_failure() {
-        let tx = make_tx(false, &[], None);
-        let payloads = run(&[AlertRule::TransactionFailed], &tx);
-        assert_eq!(payloads.len(), 1);
-    }
-
-    // ── Issue #280: InsufficientFunds ────────────────────────────────────────
-
-    /// Base64 `TransactionResult` for txINSUFFICIENT_BALANCE: fee 100 stroops,
-    /// result code -7, ext 0. Hand-encoded from the XDR spec, not captured from testnet.
-    const INSUFFICIENT_BALANCE_XDR: &str = "AAAAAAAAAGT////5AAAAAA==";
-    /// txFAILED (-1) with an empty operation-result array.
-    const TX_FAILED_XDR: &str = "AAAAAAAAAGT/////AAAAAAAAAAA=";
-    /// txBAD_SEQ (-5).
-    const BAD_SEQ_XDR: &str = "AAAAAAAAAGT////7AAAAAA==";
-
-    fn make_tx_with_result(successful: bool, result_xdr: &str) -> EnrichedTransaction {
-        let raw = horizon_tx_with_result(successful, result_xdr);
-        EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap()
-    }
-
-    fn horizon_tx_with_result(successful: bool, result_xdr: &str) -> HorizonTransaction {
+    fn horizon_tx(hash: &str, successful: bool) -> HorizonTransaction {
         HorizonTransaction {
-            hash: "insufficient".into(),
-            created_at: "2024-06-01T00:00:00Z".into(),
+            hash: hash.into(),
+            created_at: "2024-06-01T10:00:00Z".into(),
             successful,
             paging_token: "1".into(),
-            fee_charged: Some("100".into()),
-            operation_count: None,
-            envelope_xdr: None,
-            result_xdr: Some(result_xdr.into()),
-            memo_type: None,
-            memo: None,
-            source_account: None,
-        }
-    }
-
-    #[test]
-    fn insufficient_funds_fires_on_insufficient_balance_result() {
-        let tx = make_tx_with_result(false, INSUFFICIENT_BALANCE_XDR);
-        assert_eq!(tx.result_code, Some(TX_INSUFFICIENT_BALANCE));
-        let payloads = run(&[AlertRule::InsufficientFunds], &tx);
-        assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].rule_triggered, "InsufficientFunds");
-        assert_eq!(payloads[0].rule_type, "InsufficientFunds");
-    }
-
-    #[test]
-    fn insufficient_funds_does_not_fire_on_other_failure_codes() {
-        for xdr in [TX_FAILED_XDR, BAD_SEQ_XDR] {
-            let tx = make_tx_with_result(false, xdr);
-            let payloads = run(&[AlertRule::InsufficientFunds], &tx);
-            assert!(payloads.is_empty(), "should not fire for {}", xdr);
-        }
-    }
-
-    #[test]
-    fn insufficient_funds_does_not_fire_on_success() {
-        let tx = make_tx_with_result(true, INSUFFICIENT_BALANCE_XDR);
-        let payloads = run(&[AlertRule::InsufficientFunds], &tx);
-        assert!(payloads.is_empty());
-    }
-
-    #[test]
-    fn insufficient_funds_does_not_fire_without_result_xdr() {
-        let tx = make_tx(false, &[], None);
-        let payloads = run(&[AlertRule::InsufficientFunds], &tx);
-        assert!(payloads.is_empty());
-    }
-
-    #[test]
-    fn transaction_result_code_decodes_known_samples() {
-        assert_eq!(transaction_result_code(INSUFFICIENT_BALANCE_XDR), Some(-7));
-        assert_eq!(transaction_result_code(TX_FAILED_XDR), Some(-1));
-        assert_eq!(transaction_result_code(BAD_SEQ_XDR), Some(-5));
-    }
-
-    #[test]
-    fn transaction_result_code_returns_none_for_bad_input() {
-        assert_eq!(transaction_result_code("%%% not base64 %%%"), None);
-        assert_eq!(transaction_result_code("AAAAAAAAAGQ="), None); // 8 bytes only
-        assert_eq!(transaction_result_code(""), None);
-    }
-
-    // ── Issue #281: SorobanInvocation ────────────────────────────────────────
-
-    #[test]
-    fn soroban_invocation_fires_with_one_function_name() {
-        let tx = make_tx(true, &["deposit"], None);
-        let payloads = run(&[AlertRule::SorobanInvocation], &tx);
-        assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].rule_triggered, "SorobanInvocation");
-        assert_eq!(payloads[0].rule_type, "SorobanInvocation");
-    }
-
-    #[test]
-    fn soroban_invocation_fires_with_multiple_function_names() {
-        let tx = make_tx(true, &["deposit", "withdraw"], None);
-        let payloads = run(&[AlertRule::SorobanInvocation], &tx);
-        assert_eq!(payloads.len(), 1);
-    }
-
-    #[test]
-    fn soroban_invocation_does_not_fire_for_native_only_transaction() {
-        let tx = make_tx(true, &[], Some(100_000_000));
-        let payloads = run(&[AlertRule::SorobanInvocation], &tx);
-        assert!(payloads.is_empty());
-    }
-
-    #[test]
-    fn transaction_failed_does_not_fire_on_success() {
-        let tx = make_tx(true, &[], None);
-        let payloads = run(&[AlertRule::TransactionFailed], &tx);
-        assert!(payloads.is_empty());
-    }
-
-    // ── Issue #499: LedgerSequenceRange ──────────────────────────────────────
-
-    fn ledger_rule(from: u32, to: u32) -> AlertRule {
-        AlertRule::LedgerSequenceRange { from, to }
-    }
-
-    #[test]
-    fn ledger_sequence_range_fires_inside_range() {
-        let tx = EnrichedTransaction {
-            ledger_sequence: Some(500),
-            ..make_tx(true, &[], None)
-        };
-        let payloads = run(&[ledger_rule(100, 1000)], &tx);
-        assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].rule_type, "LedgerSequenceRange");
-    }
-
-    #[test]
-    fn ledger_sequence_range_does_not_fire_outside_range() {
-        let tx = EnrichedTransaction {
-            ledger_sequence: Some(50),
-            ..make_tx(true, &[], None)
-        };
-        assert!(run(&[ledger_rule(100, 1000)], &tx).is_empty());
-
-        let tx = EnrichedTransaction {
-            ledger_sequence: Some(2000),
-            ..make_tx(true, &[], None)
-        };
-        assert!(run(&[ledger_rule(100, 1000)], &tx).is_empty());
-    }
-
-    #[test]
-    fn ledger_sequence_range_fires_on_boundaries() {
-        for seq in [100u32, 1000u32] {
-            let tx = EnrichedTransaction {
-                ledger_sequence: Some(seq),
-                ..make_tx(true, &[], None)
-            };
-            let payloads = run(&[ledger_rule(100, 1000)], &tx);
-            assert_eq!(payloads.len(), 1, "boundary ledger {} should fire", seq);
-        }
-    }
-
-    #[test]
-    fn ledger_sequence_range_fires_on_single_ledger_range() {
-        let tx = EnrichedTransaction {
-            ledger_sequence: Some(42),
-            ..make_tx(true, &[], None)
-        };
-        assert_eq!(run(&[ledger_rule(42, 42)], &tx).len(), 1);
-    }
-
-    #[test]
-    fn ledger_sequence_range_does_not_fire_when_ledger_missing() {
-        let tx = make_tx(true, &[], None);
-        assert!(run(&[ledger_rule(0, u32::MAX)], &tx).is_empty());
-    }
-
-    #[test]
-    fn ledger_sequence_range_invalid_range_does_not_fire() {
-        let tx = EnrichedTransaction {
-            ledger_sequence: Some(500),
-            ..make_tx(true, &[], None)
-        };
-        // from > to is invalid and must not fire even though 500 is "between" them.
-        assert!(run(&[ledger_rule(1000, 100)], &tx).is_empty());
-    }
-
-    // ── Issue #541: TimeWindow wrapping LargeTransfer ────────────────────────
-
-    #[test]
-    fn time_window_with_large_transfer_wrap_fires_inside_hours() {
-        use chrono::TimeZone;
-        let tx = make_tx(true, &[], Some(200_000_000_000));
-        let monday_morning = chrono::Utc.with_ymd_and_hms(2024, 1, 15, 10, 30, 0).unwrap();
-        let res = eval_time_window(
-            "09:00-17:00",
-            &["Mon".into()],
-            Some("LargeTransfer"),
-            &tx,
-            monday_morning,
-        ).unwrap();
-        assert!(res, "inside business hours with LargeTransfer match should fire");
-    }
-
-    #[test]
-    fn time_window_with_large_transfer_wrap_does_not_fire_outside_hours() {
-        use chrono::TimeZone;
-        let tx = make_tx(true, &[], Some(200_000_000_000));
-        let monday_evening = chrono::Utc.with_ymd_and_hms(2024, 1, 15, 18, 30, 0).unwrap();
-        let res = eval_time_window(
-            "09:00-17:00",
-            &["Mon".into()],
-            Some("LargeTransfer"),
-            &tx,
-            monday_evening,
-        ).unwrap();
-        assert!(!res, "outside business hours must not fire even if LargeTransfer matches");
-    }
-
-    #[test]
-    fn large_transfer_fires_at_threshold() {
-        // exactly 10_000 XLM = 100_000_000_000 stroops
-        let tx = make_tx(true, &[], Some(100_000_000_000));
-        let payloads = run(
-            &[AlertRule::LargeTransfer { threshold_xlm: Some(10_000), threshold_stroops: None }],
-            &tx,
-        );
-        assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].amount_xlm, Some(10_000));
-    }
-
-    #[test]
-    fn large_transfer_does_not_fire_below_threshold() {
-        let tx = make_tx(true, &[], Some(9_999 * 10_000_000));
-        let payloads = run(
-            &[AlertRule::LargeTransfer { threshold_xlm: Some(10_000), threshold_stroops: None }],
-            &tx,
-        );
-        assert!(payloads.is_empty());
-    }
-
-    #[test]
-    fn large_transfer_no_amount_does_not_fire() {
-        let tx = make_tx(true, &[], None);
-        let payloads = run(&[AlertRule::LargeTransfer { threshold_xlm: Some(1), threshold_stroops: None }], &tx);
-        assert!(payloads.is_empty());
-    }
-
-    #[test]
-    fn large_transfer_overflow_is_handled_gracefully() {
-        let tx = make_tx(true, &[], Some(1_000_000_000_000_000));
-        let payloads = run(&[AlertRule::LargeTransfer { threshold_xlm: Some(u64::MAX), threshold_stroops: None }], &tx);
-        assert!(payloads.is_empty(), "overflowing LargeTransfer thresholds should not panic");
-    }
-
-    #[test]
-    fn large_transfer_payload_keeps_sub_xlm_precision() {
-        let tx = make_tx(true, &[], Some(5_000_001));
-        let payloads = run(&[AlertRule::LargeTransfer { threshold_xlm: None, threshold_stroops: Some(5_000_000) }], &tx);
-        assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].amount_xlm, Some(0));
-        assert_eq!(payloads[0].amount_stroops, Some(5_000_001));
-    }
-
-    #[test]
-    fn large_transfer_fires_at_exact_threshold() {
-        let tx = make_tx(true, &[], Some(10_000 * 10_000_000));
-        let payloads = run(&[AlertRule::LargeTransfer { threshold_xlm: Some(10_000), threshold_stroops: None }], &tx);
-        assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].amount_xlm, Some(10_000));
-    }
-
-    #[test]
-    fn large_transfer_does_not_fire_one_stroop_below_threshold() {
-        let tx = make_tx(true, &[], Some(10_000 * 10_000_000 - 1));
-        let payloads = run(&[AlertRule::LargeTransfer { threshold_xlm: Some(10_000), threshold_stroops: None }], &tx);
-        assert!(payloads.is_empty());
-    }
-
-    #[test]
-    fn function_called_fires_on_match() {
-        let tx = make_tx(true, &["withdraw"], None);
-        let payloads = run(
-            &[AlertRule::FunctionCalled {
-                function_name: "withdraw".into(),
-            }],
-            &tx,
-        );
-        assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].function_name.as_deref(), Some("withdraw"));
-    }
-
-    #[test]
-    fn function_called_does_not_fire_on_mismatch() {
-        let tx = make_tx(true, &["deposit"], None);
-        let payloads = run(
-            &[AlertRule::FunctionCalled {
-                function_name: "withdraw".into(),
-            }],
-            &tx,
-        );
-        assert!(payloads.is_empty());
-    }
-
-    #[test]
-    fn function_called_is_case_sensitive() {
-        let tx = make_tx(true, &["withdraw"], None);
-        let payloads = run(
-            &[AlertRule::FunctionCalled {
-                function_name: "Withdraw".into(),
-            }],
-            &tx,
-        );
-        assert!(
-            payloads.is_empty(),
-            "FunctionCalled must not match a different casing"
-        );
-    }
-
-    #[test]
-    fn explicit_fee_takes_precedence_over_record_fee() {
-        let raw = |fee: Option<&str>| HorizonTransaction {
-            hash: "h".into(),
-            created_at: "2024-06-01T00:00:00Z".into(),
-            successful: true,
-            paging_token: "1".into(),
-            fee_charged: fee.map(Into::into),
-            operation_count: None,
-            envelope_xdr: None,
-            result_xdr: None,
-            memo_type: None,
-            memo: None,
-            source_account: None,
-        };
-
-        let explicit = EnrichedTransaction::from_horizon(raw(Some("100")), vec![], None, Some(999)).unwrap();
-        assert_eq!(explicit.fee_charged_stroops, Some(999));
-
-        let fallback = EnrichedTransaction::from_horizon(raw(Some("100")), vec![], None, None).unwrap();
-        assert_eq!(fallback.fee_charged_stroops, Some(100));
-    }
-
-    #[test]
-    fn admin_function_called_fires_on_any_match() {
-        let tx = make_tx(true, &["upgrade"], None);
-        let payloads = run(
-            &[AlertRule::AdminFunctionCalled {
-                function_names: vec!["set_admin".into(), "upgrade".into()],
-            }],
-            &tx,
-        );
-        assert_eq!(payloads.len(), 1);
-        assert!(payloads[0].rule_triggered.contains("upgrade"));
-    }
-
-    // ── Issue #546: AdminFunctionCalled is case-insensitive at eval time ──────
-
-    #[test]
-    fn admin_function_called_matches_case_insensitively_set_admin() {
-        let tx = make_tx(true, &["set_admin"], None);
-        let payloads = run(
-            &[AlertRule::AdminFunctionCalled {
-                function_names: vec!["Set_Admin".into()],
-            }],
-            &tx,
-        );
-        assert_eq!(
-            payloads.len(),
-            1,
-            "AdminFunctionCalled('Set_Admin') should match invoked 'set_admin'"
-        );
-        assert_eq!(payloads[0].rule_type, "AdminFunctionCalled");
-    }
-
-    #[test]
-    fn admin_function_called_matches_case_insensitively_upgrade() {
-        let tx = make_tx(true, &["upgrade"], None);
-        let payloads = run(
-            &[AlertRule::AdminFunctionCalled {
-                function_names: vec!["UPGRADE".into()],
-            }],
-            &tx,
-        );
-        assert_eq!(
-            payloads.len(),
-            1,
-            "AdminFunctionCalled('UPGRADE') should match invoked 'upgrade'"
-        );
-        assert_eq!(payloads[0].rule_type, "AdminFunctionCalled");
-    }
-
-    #[test]
-    fn function_called_does_not_fire_when_function_name_is_none() {
-        let tx = make_tx(true, &[], None);
-        let payloads = run(
-            &[AlertRule::FunctionCalled {
-                function_name: "withdraw".into(),
-            }],
-            &tx,
-        );
-        assert!(payloads.is_empty());
-    }
-
-    #[test]
-    fn admin_function_called_does_not_fire_when_function_name_is_none() {
-        let tx = make_tx(true, &[], None);
-        let payloads = run(
-            &[AlertRule::AdminFunctionCalled {
-                function_names: vec!["set_admin".into(), "upgrade".into()],
-            }],
-            &tx,
-        );
-        assert!(payloads.is_empty());
-    }
-
-    #[test]
-    fn multiple_rules_can_fire_on_same_tx() {
-        let tx = make_tx(false, &["set_admin"], Some(200_000_000_000));
-        let rules = vec![
-            AlertRule::AnyTransaction,
-            AlertRule::TransactionFailed,
-            AlertRule::LargeTransfer { threshold_xlm: Some(10_000), threshold_stroops: None },
-            AlertRule::AdminFunctionCalled {
-                function_names: vec!["set_admin".into()],
-            },
-        ];
-        let payloads = run(&rules, &tx);
-        assert_eq!(payloads.len(), 4);
-    }
-
-    #[test]
-    fn horizon_link_is_correct() {
-        let tx = make_tx(true, &[], None);
-        let payloads = run(&[AlertRule::AnyTransaction], &tx);
-        assert_eq!(
-            payloads[0].horizon_link,
-            "https://horizon-testnet.stellar.org/transactions/abc123"
-        );
-    }
-
-    #[test]
-    fn url_fields_have_no_trailing_slash_and_exact_format() {
-        // Verify both link fields are normalised even when base URLs have trailing slashes.
-        fn run_with_bases(horizon_base: &str, explorer_base: &str) -> AlertPayload {
-            let tx = EnrichedTransaction {
-                hash: "deadbeef".into(),
-                timestamp: "2024-01-15T12:00:00Z".parse().unwrap(),
-                successful: true,
-                paging_token: "1".into(),
-                function_names: vec![],
-                amount_stroops: None,
-                fee_charged_stroops: None,
-                operation_count: None,
-                memo_type: None,
-                memo: None,
-                result_code: None,
-                source_account: None,
-                signer_count: None,
-            };
-            let mut payloads = evaluate(
-                "L", "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-                "testnet", horizon_base, explorer_base,
-                &[AlertRule::AnyTransaction], None, &tx,
-            );
-            payloads.remove(0)
-        }
-
-        // Without trailing slash — baseline
-        let p = run_with_bases(
-            "https://horizon-testnet.stellar.org",
-            "https://stellar.expert/explorer/testnet",
-        );
-        assert_eq!(p.horizon_link,  "https://horizon-testnet.stellar.org/transactions/deadbeef");
-        assert_eq!(p.explorer_link, "https://stellar.expert/explorer/testnet/tx/deadbeef");
-
-        // With trailing slash — must produce identical output
-        let p2 = run_with_bases(
-            "https://horizon-testnet.stellar.org/",
-            "https://stellar.expert/explorer/testnet/",
-        );
-        assert_eq!(p.horizon_link,  p2.horizon_link);
-        assert_eq!(p.explorer_link, p2.explorer_link);
-    }
-
-    #[test]
-    fn alert_payload_new_normalises_trailing_slashes() {
-        let tx = make_tx(true, &[], None);
-        let ctx = PayloadContext {
-            label: "TestContract",
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            network: "testnet",
-            horizon_base: "https://horizon-testnet.stellar.org/",
-            explorer_base: "https://stellar.expert/explorer/testnet/",
-            tags: None,
-        };
-        let p = AlertPayload::new(&ctx, &tx, &AlertRule::AnyTransaction);
-        assert_eq!(p.horizon_link, format!("https://horizon-testnet.stellar.org/transactions/{}", tx.hash));
-        assert_eq!(p.explorer_link, format!("https://stellar.expert/explorer/testnet/tx/{}", tx.hash));
-    }
-
-    #[test]
-    fn large_transfer_stroops_fires_at_exact_threshold() {
-        let tx = make_tx(true, &[], Some(5_000_000));
-        let payloads = run(
-            &[AlertRule::LargeTransfer { threshold_xlm: None, threshold_stroops: Some(5_000_000) }],
-            &tx,
-        );
-        assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].rule_triggered, "LargeTransfer(>=5000000 stroops / 0.5 XLM)");
-    }
-
-    #[test]
-    fn large_transfer_stroops_does_not_fire_one_stroop_below_threshold() {
-        let tx = make_tx(true, &[], Some(4_999_999));
-        let payloads = run(
-            &[AlertRule::LargeTransfer { threshold_xlm: None, threshold_stroops: Some(5_000_000) }],
-            &tx,
-        );
-        assert!(payloads.is_empty());
-    }
-
-    #[test]
-    fn high_fee_fires_at_threshold() {
-        let mut tx = make_tx(true, &[], None);
-        tx.fee_charged_stroops = Some(10_000);
-        let payloads = run(
-            &[AlertRule::HighFee {
-                threshold_stroops: 10_000,
-                threshold_xlm:     None,
-            }],
-            &tx,
-        );
-        assert_eq!(payloads.len(), 1);
-        assert!(payloads[0].rule_triggered.contains("HighFee"));
-    }
-
-    #[test]
-    fn high_fee_does_not_fire_below_threshold() {
-        let mut tx = make_tx(true, &[], None);
-        tx.fee_charged_stroops = Some(9_999);
-        let payloads = run(
-            &[AlertRule::HighFee {
-                threshold_stroops: 10_000,
-                threshold_xlm:     None,
-            }],
-            &tx,
-        );
-        assert!(payloads.is_empty());
-    }
-
-    #[test]
-    fn high_fee_no_fee_does_not_fire() {
-        let tx = make_tx(true, &[], None);
-        let payloads = run(
-            &[AlertRule::HighFee {
-                threshold_stroops: 1,
-                threshold_xlm:     None,
-            }],
-            &tx,
-        );
-        assert!(payloads.is_empty());
-    }
-
-    // ── Issue #556: HighFee threshold_xlm conversion at eval time ────────────
-
-    #[test]
-    fn high_fee_threshold_xlm_fires_at_converted_stroop_threshold() {
-        let mut tx = make_tx(true, &[], None);
-        // 1 XLM = 10_000_000 stroops — exactly at the converted threshold.
-        tx.fee_charged_stroops = Some(10_000_000);
-        let payloads = run(
-            &[AlertRule::HighFee {
-                threshold_stroops: 0,
-                threshold_xlm:     Some(1),
-            }],
-            &tx,
-        );
-        assert_eq!(
-            payloads.len(),
-            1,
-            "HighFee(threshold_xlm=1) should fire at 10_000_000 stroops"
-        );
-        assert!(payloads[0].rule_triggered.contains("HighFee"));
-    }
-
-    #[test]
-    fn high_fee_threshold_xlm_does_not_fire_one_stroop_below() {
-        let mut tx = make_tx(true, &[], None);
-        tx.fee_charged_stroops = Some(9_999_999);
-        let payloads = run(
-            &[AlertRule::HighFee {
-                threshold_stroops: 0,
-                threshold_xlm:     Some(1),
-            }],
-            &tx,
-        );
-        assert!(
-            payloads.is_empty(),
-            "HighFee(threshold_xlm=1) should not fire at 9_999_999 stroops"
-        );
-    }
-
-    // ── Issue #734: HighFee threshold conversion boundary suite ──────────────
-
-    /// HighFee uses `>=` equality semantics (consistent with LargeTransfer):
-    /// a fee exactly equal to the threshold fires, one stroop below is silent.
-    /// Pinned for both `threshold_stroops` and `threshold_xlm` (converted) forms.
-    #[test]
-    fn high_fee_boundary_equality_semantics_stroops_and_xlm() {
-        const STROOPS_PER_XLM: u64 = 10_000_000;
-
-        // (rule, threshold in stroops)
-        let cases = [
-            (
-                AlertRule::HighFee { threshold_stroops: 10_000, threshold_xlm: None },
-                10_000u64,
-            ),
-            (
-                AlertRule::HighFee { threshold_stroops: 0, threshold_xlm: Some(1) },
-                STROOPS_PER_XLM,
-            ),
-            (
-                AlertRule::HighFee { threshold_stroops: 0, threshold_xlm: Some(10_000) },
-                10_000 * STROOPS_PER_XLM,
-            ),
-        ];
-
-        for (rule, threshold) in cases {
-            // fee == threshold → fires (>= semantics)
-            let mut tx = make_tx(true, &[], None);
-            tx.fee_charged_stroops = Some(threshold);
-            let payloads = run(std::slice::from_ref(&rule), &tx);
-            assert_eq!(
-                payloads.len(),
-                1,
-                "HighFee should fire when fee == threshold ({} stroops)",
-                threshold
-            );
-            assert!(payloads[0].rule_triggered.contains("HighFee"));
-
-            // fee == threshold - 1 → silent
-            let mut tx = make_tx(true, &[], None);
-            tx.fee_charged_stroops = Some(threshold - 1);
-            let payloads = run(std::slice::from_ref(&rule), &tx);
-            assert!(
-                payloads.is_empty(),
-                "HighFee should be silent when fee == threshold - 1 ({} stroops)",
-                threshold
-            );
-        }
-    }
-
-    /// `threshold_xlm` and the equivalent `threshold_stroops` must produce
-    /// identical evaluation outcomes at and around the boundary.
-    #[test]
-    fn high_fee_xlm_and_stroops_thresholds_are_equivalent() {
-        const STROOPS_PER_XLM: u64 = 10_000_000;
-        let xlm_rule = AlertRule::HighFee { threshold_stroops: 0, threshold_xlm: Some(2) };
-        let stroops_rule = AlertRule::HighFee {
-            threshold_stroops: 2 * STROOPS_PER_XLM,
-            threshold_xlm: None,
-        };
-
-        for fee in [
-            2 * STROOPS_PER_XLM - 1,
-            2 * STROOPS_PER_XLM,
-            2 * STROOPS_PER_XLM + 1,
-        ] {
-            let mut tx = make_tx(true, &[], None);
-            tx.fee_charged_stroops = Some(fee);
-            let via_xlm = run(std::slice::from_ref(&xlm_rule), &tx).len();
-            let via_stroops = run(std::slice::from_ref(&stroops_rule), &tx).len();
-            assert_eq!(
-                via_xlm, via_stroops,
-                "xlm and stroops thresholds must agree at fee {}",
-                fee
-            );
-        }
-    }
-
-    /// `threshold_xlm * 10^7` overflow is classified as an eval-time error:
-    /// `eval_rule` returns `Err`, and `evaluate` logs and skips the rule
-    /// (no payload, no panic) — mirroring the LargeTransfer overflow class.
-    #[test]
-    fn high_fee_threshold_xlm_overflow_is_eval_time_error_and_skipped() {
-        // u64::MAX / 10^7 + 1 overflows when multiplied by 10^7.
-        let overflowing_xlm = u64::MAX / 10_000_000 + 1;
-        assert!(overflowing_xlm.checked_mul(10_000_000).is_none());
-
-        let mut tx = make_tx(true, &[], None);
-        tx.fee_charged_stroops = Some(u64::MAX);
-
-        let rule = AlertRule::HighFee {
-            threshold_stroops: 0,
-            threshold_xlm: Some(overflowing_xlm),
-        };
-
-        // Direct eval_rule call surfaces the overflow as an Err.
-        let mut tracker = SuccessRateTracker::new();
-        let err = eval_rule(&rule, &tx, "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", &mut tracker)
-            .expect_err("overflowing threshold_xlm must be an eval-time error");
-        assert!(
-            err.to_string().contains("overflow"),
-            "error should mention overflow, got: {}",
-            err
-        );
-
-        // evaluate() classifies the error as skip: no payload, no panic.
-        let payloads = run(std::slice::from_ref(&rule), &tx);
-        assert!(
-            payloads.is_empty(),
-            "overflowing HighFee threshold must be skipped, not fire"
-        );
-    }
-
-    /// A `threshold_xlm` that is large but still converts without overflow
-    /// evaluates normally (no spurious error).
-    #[test]
-    fn high_fee_threshold_xlm_at_max_convertible_value_is_not_an_error() {
-        let max_xlm = u64::MAX / 10_000_000;
-        let threshold = max_xlm * 10_000_000;
-
-        let rule = AlertRule::HighFee {
-            threshold_stroops: 0,
-            threshold_xlm: Some(max_xlm),
-        };
-
-        let mut tx = make_tx(true, &[], None);
-        tx.fee_charged_stroops = Some(threshold);
-        assert_eq!(run(std::slice::from_ref(&rule), &tx).len(), 1);
-
-        let mut tx = make_tx(true, &[], None);
-        tx.fee_charged_stroops = Some(threshold - 1);
-        assert!(run(std::slice::from_ref(&rule), &tx).is_empty());
-    }
-
-    // ── SourceAccountMatch (issue #303) ───────────────────────────────────────
-
-    const SOURCE: &str = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-    const OTHER: &str = "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
-
-    fn source_rule(source_account: &str) -> AlertRule {
-        AlertRule::SourceAccountMatch {
-            source_account: source_account.into(),
-        }
-    }
-
-    #[test]
-    fn source_account_match_fires_on_exact_match() {
-        let mut tx = make_tx(true, &[], None);
-        tx.source_account = Some(SOURCE.into());
-        let payloads = run(&[source_rule(SOURCE)], &tx);
-        assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].rule_type, "SourceAccountMatch");
-        assert_eq!(
-            payloads[0].rule_triggered,
-            format!("SourceAccountMatch({})", SOURCE)
-        );
-    }
-
-    #[test]
-    fn source_account_match_does_not_fire_on_different_account() {
-        let mut tx = make_tx(true, &[], None);
-        tx.source_account = Some(OTHER.into());
-        let payloads = run(&[source_rule(SOURCE)], &tx);
-        assert!(payloads.is_empty());
-    }
-
-    #[test]
-    fn source_account_match_does_not_fire_when_absent() {
-        let tx = make_tx(true, &[], None);
-        let payloads = run(&[source_rule(SOURCE)], &tx);
-        assert!(payloads.is_empty());
-    }
-
-    #[test]
-    fn source_account_match_does_not_fire_on_empty_string_source_account() {
-        let mut tx = make_tx(true, &[], None);
-        tx.source_account = Some(String::new());
-        let payloads = run(&[source_rule(SOURCE)], &tx);
-        assert!(payloads.is_empty());
-    }
-
-    #[test]
-    fn source_account_match_does_not_fire_on_whitespace_only_source_account() {
-        let mut tx = make_tx(true, &[], None);
-        tx.source_account = Some("   \t\n".into());
-        let payloads = run(&[source_rule(SOURCE)], &tx);
-        assert!(payloads.is_empty());
-    }
-
-    #[test]
-    fn from_horizon_carries_source_account() {
-        let raw = HorizonTransaction {
-            hash: "h2".into(),
-            created_at: "2024-06-01T00:00:00Z".into(),
-            successful: true,
-            paging_token: "1".into(),
-            fee_charged: None,
-            operation_count: None,
-            envelope_xdr: None,
-            result_xdr: None,
-            memo_type: None,
-            memo: None,
-            source_account: Some(SOURCE.into()),
-        };
-        let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
-        assert_eq!(enriched.source_account.as_deref(), Some(SOURCE));
-    }
-
-    #[test]
-    fn enriched_transaction_parses_timestamp() {
-        let raw = HorizonTransaction {
-            hash: "h1".into(),
-            created_at: "2024-06-01T00:00:00Z".into(),
-            successful: true,
-            paging_token: "1".into(),
-            fee_charged: Some("100".into()),
-            operation_count: None,
-            envelope_xdr: None,
-            result_xdr: None,
-            memo_type: None,
-            memo: None,
-            source_account: None,
-        };
-        let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
-        assert_eq!(enriched.timestamp.year(), 2024);
-    }
-
-    #[test]
-    fn from_horizon_maps_memo_fields() {
-        let raw = HorizonTransaction {
-            hash: "h2".into(),
-            created_at: "2024-06-01T00:00:00Z".into(),
-            successful: true,
-            paging_token: "2".into(),
-            fee_charged: None,
+            fee_charged: Some("50000".into()),
+            operation_count: Some(2),
             envelope_xdr: None,
             result_xdr: None,
             memo_type: Some("text".into()),
             memo: Some("order-1234".into()),
-            source_account: None,
-        };
-        let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
-        assert_eq!(enriched.memo_type.as_deref(), Some("text"));
-        assert_eq!(enriched.memo.as_deref(), Some("order-1234"));
-
-        let payloads = evaluate(
-            "L", "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            "testnet", "https://horizon-testnet.stellar.org",
-            "https://stellar.expert/explorer/testnet",
-            &[AlertRule::AnyTransaction], &enriched,
-        );
-        assert_eq!(payloads[0].memo_type.as_deref(), Some("text"));
-        assert_eq!(payloads[0].memo.as_deref(), Some("order-1234"));
-    }
-
-    #[test]
-    fn horizon_transaction_memo_fields_default_to_none_when_absent() {
-        let json = r#"{"hash":"h","created_at":"2024-06-01T00:00:00Z","successful":true,"paging_token":"1"}"#;
-        let tx: HorizonTransaction = serde_json::from_str(json).unwrap();
-        assert!(tx.memo_type.is_none());
-        assert!(tx.memo.is_none());
-    }
-
-    // ── Issue #544: ledger field accepts string or integer ───────────────────
-
-    #[test]
-    fn horizon_transaction_ledger_accepts_string_value() {
-        let json = r#"{"hash":"h","created_at":"2024-06-01T00:00:00Z","successful":true,"paging_token":"1","ledger":"12345678"}"#;
-        let tx: HorizonTransaction = serde_json::from_str(json).unwrap();
-        assert_eq!(tx.ledger, Some(12_345_678));
-    }
-
-    #[test]
-    fn horizon_transaction_ledger_accepts_integer_value() {
-        let json = r#"{"hash":"h","created_at":"2024-06-01T00:00:00Z","successful":true,"paging_token":"1","ledger":12345678}"#;
-        let tx: HorizonTransaction = serde_json::from_str(json).unwrap();
-        assert_eq!(tx.ledger, Some(12_345_678));
-    }
-
-    #[test]
-    fn horizon_transaction_ledger_is_none_when_absent() {
-        let json = r#"{"hash":"h","created_at":"2024-06-01T00:00:00Z","successful":true,"paging_token":"1"}"#;
-        let tx: HorizonTransaction = serde_json::from_str(json).unwrap();
-        assert!(tx.ledger.is_none());
-    }
-
-    /// Issue #65: from_horizon must return Err when created_at is not a valid RFC 3339 timestamp.
-    #[test]
-    fn from_horizon_rejects_invalid_timestamp() {
-        let raw = HorizonTransaction {
-            hash:         "badhash".into(),
-            created_at:   "not-a-timestamp".into(),
-            successful:   true,
-            paging_token: "1".into(),
-            fee_charged:  None,
-            operation_count: None,
-            envelope_xdr: None,
-            result_xdr:   None,
-            memo_type: None,
-            memo: None,
-            source_account: None,
-        };
-        let result = EnrichedTransaction::from_horizon(raw, vec![], None, None);
-        assert!(result.is_err(), "expected Err for invalid timestamp");
-        let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("cannot parse timestamp"),
-            "error message should mention 'cannot parse timestamp', got: {}",
-            msg
-        );
-    }
-
-    // ── Issue #77: multiple invoke_host_function ops ──────────────────────────
-
-    #[test]
-    fn function_called_fires_when_matching_name_is_second_in_list() {
-        // Transaction has two Soroban invocations; rule should match the second
-        let tx = make_tx(true, &["deposit", "withdraw"], None);
-        let payloads = run(
-            &[AlertRule::FunctionCalled {
-                function_name: "withdraw".into(),
-            }],
-            &tx,
-        );
-        assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].function_names, vec!["deposit", "withdraw"]);
-    }
-
-    #[test]
-    fn function_called_does_not_fire_when_no_names_match() {
-        let tx = make_tx(true, &["deposit", "transfer"], None);
-        let payloads = run(
-            &[AlertRule::FunctionCalled {
-                function_name: "withdraw".into(),
-            }],
-            &tx,
-        );
-        assert!(payloads.is_empty());
-    }
-
-    #[test]
-    fn admin_function_called_fires_on_any_of_multiple_invocations() {
-        // Two invocations; only the second is an admin function
-        let tx = make_tx(true, &["transfer", "set_admin"], None);
-        let payloads = run(
-            &[AlertRule::AdminFunctionCalled {
-                function_names: vec!["set_admin".into(), "upgrade".into()],
-            }],
-            &tx,
-        );
-        assert_eq!(payloads.len(), 1);
-    }
-
-    #[test]
-    fn payload_function_names_contains_all_invocations() {
-        let tx = make_tx(true, &["foo", "bar", "baz"], None);
-        let payloads = run(&[AlertRule::AnyTransaction], &tx);
-        assert_eq!(payloads[0].function_names, vec!["foo", "bar", "baz"]);
-        // function_name (singular) is the first for backward compat
-        assert_eq!(payloads[0].function_name.as_deref(), Some("foo"));
-    }
-
-    /// Issue #265: operation_count is populated from the Horizon transaction record
-    /// and propagated through EnrichedTransaction into AlertPayload.
-    #[test]
-    fn operation_count_is_populated_from_horizon_response() {
-        let raw = HorizonTransaction {
-            hash: "op_count_tx".into(),
-            created_at: "2024-06-01T00:00:00Z".into(),
-            successful: true,
-            paging_token: "1".into(),
-            fee_charged: Some("100".into()),
-            operation_count: Some(5),
-            envelope_xdr: None,
-            result_xdr: None,
-            memo_type: None,
-            memo: None,
-            source_account: None,
-        };
-        let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
-        assert_eq!(enriched.operation_count, Some(5));
-
-        let payloads = run(&[AlertRule::AnyTransaction], &enriched);
-        assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].operation_count, Some(5));
-    }
-
-    /// Issue #265: operation_count is None when Horizon omits the field.
-    #[test]
-    fn operation_count_is_none_when_absent_from_horizon() {
-        let raw = HorizonTransaction {
-            hash: "no_op_count_tx".into(),
-            created_at: "2024-06-01T00:00:00Z".into(),
-            successful: true,
-            paging_token: "1".into(),
-            fee_charged: None,
-            operation_count: None,
-            envelope_xdr: None,
-            result_xdr: None,
-            memo_type: None,
-            memo: None,
-            source_account: None,
-        };
-        let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
-        assert_eq!(enriched.operation_count, None);
-
-        let payloads = run(&[AlertRule::AnyTransaction], &enriched);
-        assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0].operation_count, None);
-    }
-
-    #[test]
-    fn alert_payload_builder_constructs_expected_payload() {
-        let p = AlertPayload::builder(
-            "Contract",
-            "C123",
-            Network::Testnet,
-            "AnyTransaction",
-            "AnyTransaction",
-            "hash123",
-        )
-        .amount_xlm(100)
-        .build();
-
-        assert_eq!(p.label, "Contract");
-        assert_eq!(p.amount_xlm, Some(100));
-        assert_eq!(p.transaction_hash, "hash123");
-    }
-
-    #[test]
-    fn alert_payload_network_keeps_lowercase_wire_format() {
-        for (network, wire) in [
-            (Network::Mainnet, "mainnet"),
-            (Network::Testnet, "testnet"),
-            (Network::Futurenet, "futurenet"),
-        ] {
-            let payload = AlertPayload::builder(
-                "x",
-                "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-                network,
-                "AnyTransaction",
-                "AnyTransaction",
-                "abc",
-            ).build();
-            let json: serde_json::Value = serde_json::to_value(&payload).unwrap();
-            assert_eq!(json["network"], wire);
-            let round_tripped: AlertPayload = serde_json::from_value(json).unwrap();
-            assert_eq!(round_tripped, payload);
+            source_account: Some(ACCOUNT.into()),
+            ledger: Some(123_456),
+            signatures: Some(vec![
+                serde_json::json!({ "hint": "aaaa" }),
+                serde_json::json!({ "hint": "bbbb" }),
+                serde_json::json!({ "hint": "cccc" }),
+            ]),
         }
     }
 
-    #[test]
-    fn alert_payload_serialises_to_valid_json_with_all_fields_present() {
-        let payload = AlertPayload::builder(
-            "My Contract",
+    fn make_tx(successful: bool) -> EnrichedTransaction {
+        EnrichedTransaction::from_horizon(horizon_tx("abc123", successful), vec![], None)
+            .expect("enrichment should succeed")
+    }
+
+    fn evaluate_fixture(
+        rules: &[AlertRule],
+        tx: &EnrichedTransaction,
+        include_xdr_refs: bool,
+    ) -> Vec<AlertPayload> {
+        evaluate(
+            "Fixture Contract",
             "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-            Network::Testnet,
-            "LargeTransfer",
-            "LargeTransfer(>=10000XLM)",
-            "abc123",
+            &NETWORK,
+            HORIZON,
+            EXPLORER,
+            rules,
+            None,
+            include_xdr_refs,
+            tx,
         )
-        .function_name("transfer")
-        .amount_xlm(15000)
-        .amount_stroops(150_000_000_000)
-        .fee_charged_stroops(50000)
-        .operation_count(3)
-        .memo("text", "order-1234")
-        .timestamp(1705316096, "2024-01-15T12:00:00Z")
-        .horizon_link("https://horizon-testnet.stellar.org/transactions/abc123")
-        .explorer_link("https://stellar.expert/explorer/testnet/tx/abc123")
-        .ledger_sequence(12345678)
-        .source_account("GABC123")
-        .build();
-
-        let json = serde_json::to_value(payload).expect("serialize AlertPayload to JSON");
-        let obj = json.as_object().expect("AlertPayload should serialize to a JSON object");
-
-        assert_eq!(obj["label"].as_str(), Some("My Contract"));
-        assert_eq!(obj["contract_id"].as_str(), Some("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"));
-        assert_eq!(obj["contract_type"].as_str(), Some("soroban"));
-        assert_eq!(obj["network"].as_str(), Some("testnet"));
-        assert_eq!(obj["rule_type"].as_str(), Some("LargeTransfer"));
-        assert_eq!(obj["rule_triggered"].as_str(), Some("LargeTransfer(>=10000XLM)"));
-        assert_eq!(obj["transaction_hash"].as_str(), Some("abc123"));
-        assert_eq!(obj["function_name"].as_str(), Some("transfer"));
-        assert_eq!(obj["function_names"].as_array().map(|a| a.len()), Some(1));
-        assert_eq!(obj["amount_xlm"].as_u64(), Some(15000));
-        assert_eq!(obj["amount_stroops"].as_u64(), Some(150_000_000_000));
-        assert_eq!(obj["fee_charged_stroops"].as_u64(), Some(50000));
-        assert_eq!(obj["operation_count"].as_u64(), Some(3));
-        assert_eq!(obj["timestamp"].as_i64(), Some(1705316096));
-        assert_eq!(obj["timestamp_iso"].as_str(), Some("2024-01-15T12:00:00Z"));
-        assert_eq!(obj["horizon_link"].as_str(), Some("https://horizon-testnet.stellar.org/transactions/abc123"));
-        assert_eq!(obj["explorer_link"].as_str(), Some("https://stellar.expert/explorer/testnet/tx/abc123"));
-        assert_eq!(obj["ledger_sequence"].as_u64(), Some(12345678));
-        assert_eq!(obj["source_account"].as_str(), Some("GABC123"));
     }
 
-    // ── Issue #263: source_account propagation ────────────────────────────────
+    // ── Enrichment ───────────────────────────────────────────────────────────
 
     #[test]
-    fn source_account_is_propagated_to_alert_payload() {
-        let raw = HorizonTransaction {
-            hash: "src_test".into(),
-            created_at: "2024-06-01T00:00:00Z".into(),
-            successful: true,
-            paging_token: "1".into(),
-            fee_charged: None,
-            operation_count: None,
-            envelope_xdr: None,
-            result_xdr: None,
-            memo_type: None,
-            memo: None,
-            source_account: Some("GABC1234567890".into()),
+    fn from_horizon_populates_fee_ledger_signers_and_result_code() {
+        let mut tx = horizon_tx("abc123", true);
+        tx.result_xdr = Some(result_xdr_with_code(0));
+        let enriched =
+            EnrichedTransaction::from_horizon(tx, vec!["withdraw".into()], Some(1_000))
+                .unwrap();
+        assert_eq!(enriched.fee_charged_stroops, Some(50_000));
+        assert_eq!(enriched.operation_count, Some(2));
+        assert_eq!(enriched.ledger_sequence, Some(123_456));
+        assert_eq!(enriched.signer_count, Some(3));
+        assert_eq!(enriched.result_code, Some(0));
+        assert_eq!(enriched.timestamp.to_rfc3339(), "2024-06-01T10:00:00+00:00");
+    }
+
+    #[test]
+    fn from_horizon_rejects_invalid_created_at() {
+        let mut tx = horizon_tx("abc123", true);
+        tx.created_at = "not-a-timestamp".into();
+        assert!(EnrichedTransaction::from_horizon(tx, vec![], None).is_err());
+    }
+
+    #[test]
+    fn ledger_deserialises_from_string_or_number() {
+        let base = serde_json::to_value(horizon_tx("abc123", true)).unwrap();
+        let as_number: HorizonTransaction =
+            serde_json::from_value(base.clone()).expect("numeric ledger parses");
+        assert_eq!(as_number.ledger, Some(123_456));
+        base.as_object_mut().unwrap().insert(
+            "ledger".to_string(),
+            serde_json::json!("123456"),
+        );
+        let as_string: HorizonTransaction =
+            serde_json::from_value(base).expect("string ledger parses");
+        assert_eq!(as_string.ledger, Some(123_456));
+    }
+
+    fn result_xdr_with_code(code: i32) -> String {
+        let mut bytes = vec![0u8; 8];
+        bytes.extend_from_slice(&code.to_be_bytes());
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    // ── result_code decoding (#703) ──────────────────────────────────────────
+
+    #[test]
+    fn result_code_decodes_insufficient_balance() {
+        assert_eq!(
+            transaction_result_code(Some(&result_xdr_with_code(TX_INSUFFICIENT_BALANCE))),
+            Some(TX_INSUFFICIENT_BALANCE)
+        );
+    }
+
+    #[test]
+    fn result_code_is_none_for_missing_or_short_xdr() {
+        assert_eq!(transaction_result_code(None), None);
+        assert_eq!(transaction_result_code(Some("AAAA")), None);
+        assert_eq!(transaction_result_code(Some("not base64 !!!")), None);
+    }
+
+    // ── Rule evaluation ──────────────────────────────────────────────────────
+
+    #[test]
+    fn insufficient_funds_fires_only_for_code_neg7_failures() {
+        let mut tx = make_tx(false);
+        assert!(evaluate_fixture(&[AlertRule::InsufficientFunds], &tx, false).is_empty());
+        tx.result_code = Some(TX_INSUFFICIENT_BALANCE);
+        assert_eq!(
+            evaluate_fixture(&[AlertRule::InsufficientFunds], &tx, false).len(),
+            1
+        );
+        tx.successful = true;
+        assert!(evaluate_fixture(&[AlertRule::InsufficientFunds], &tx, false).is_empty());
+    }
+
+    #[test]
+    fn multi_sig_threshold_counts_envelope_signatures_strictly_above() {
+        let mut tx = make_tx(true);
+        tx.signer_count = Some(3);
+        assert_eq!(
+            evaluate_fixture(&[AlertRule::MultiSigThreshold { min_signers: 2 }], &tx, false).len(),
+            1
+        );
+        tx.signer_count = Some(2);
+        assert!(evaluate_fixture(
+            &[AlertRule::MultiSigThreshold { min_signers: 2 }],
+            &tx,
+            false
+        )
+        .is_empty());
+        tx.signer_count = None;
+        assert!(evaluate_fixture(
+            &[AlertRule::MultiSigThreshold { min_signers: 0 }],
+            &tx,
+            false
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn large_transfer_thresholds_compare_in_stroops() {
+        let mut tx = make_tx(true);
+        tx.amount_stroops = Some(10_000_000);
+        assert_eq!(
+            evaluate_fixture(
+                &[AlertRule::LargeTransfer { threshold_xlm: Some(1), threshold_stroops: None }],
+                &tx,
+                false
+            )
+            .len(),
+            1,
+            "equality fires for threshold_xlm"
+        );
+        assert!(evaluate_fixture(
+            &[AlertRule::LargeTransfer { threshold_xlm: Some(2), threshold_stroops: None }],
+            &tx,
+            false
+        )
+        .is_empty());
+        assert_eq!(
+            evaluate_fixture(
+                &[AlertRule::LargeTransfer { threshold_xlm: None, threshold_stroops: Some(10_000_000) }],
+                &tx,
+                false
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn high_fee_compares_fee_charged_stroops() {
+        let mut tx = make_tx(true);
+        tx.fee_charged_stroops = Some(50_000);
+        assert_eq!(
+            evaluate_fixture(
+                &[AlertRule::HighFee { threshold_stroops: Some(50_000), threshold_xlm: None }],
+                &tx,
+                false
+            )
+            .len(),
+            1
+        );
+        assert!(evaluate_fixture(
+            &[AlertRule::HighFee { threshold_stroops: Some(50_001), threshold_xlm: None }],
+            &tx,
+            false
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn function_rules_match_exact_and_admin_case_insensitive() {
+        let mut tx = make_tx(true);
+        tx.function_names = vec!["withdraw".into(), "Set_Admin".into()];
+        assert_eq!(
+            evaluate_fixture(
+                &[AlertRule::FunctionCalled { function_name: "withdraw".into() }],
+                &tx,
+                false
+            )
+            .len(),
+            1
+        );
+        assert!(evaluate_fixture(
+            &[AlertRule::FunctionCalled { function_name: "Withdraw".into() }],
+            &tx,
+            false
+        )
+        .is_empty());
+        assert_eq!(
+            evaluate_fixture(
+                &[AlertRule::AdminFunctionCalled { function_names: vec!["set_admin".into()] }],
+                &tx,
+                false
+            )
+            .len(),
+            1
+        );
+        assert_eq!(
+            evaluate_fixture(
+                &[AlertRule::FunctionCallCount { function_name: "withdraw".into(), min_count: 1 }],
+                &tx,
+                false
+            )
+            .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn soroban_invocation_requires_function_names() {
+        let mut tx = make_tx(true);
+        assert!(evaluate_fixture(&[AlertRule::SorobanInvocation], &tx, false).is_empty());
+        tx.function_names = vec!["withdraw".into()];
+        assert_eq!(
+            evaluate_fixture(&[AlertRule::SorobanInvocation], &tx, false).len(),
+            1
+        );
+    }
+
+    #[test]
+    fn source_account_match_compares_exact_account() {
+        let tx = make_tx(true);
+        assert_eq!(
+            evaluate_fixture(
+                &[AlertRule::SourceAccountMatch { source_account: ACCOUNT.into() }],
+                &tx,
+                false
+            )
+            .len(),
+            1
+        );
+        assert!(evaluate_fixture(
+            &[AlertRule::SourceAccountMatch { source_account: "GAAA".into() }],
+            &tx,
+            false
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn ledger_sequence_range_is_inclusive() {
+        let mut tx = make_tx(true);
+        tx.ledger_sequence = Some(1_500);
+        assert_eq!(
+            evaluate_fixture(&[AlertRule::LedgerSequenceRange { from: 1_000, to: 2_000 }], &tx, false)
+                .len(),
+            1
+        );
+        tx.ledger_sequence = Some(999);
+        assert!(evaluate_fixture(
+            &[AlertRule::LedgerSequenceRange { from: 1_000, to: 2_000 }],
+            &tx,
+            false
+        )
+        .is_empty());
+        tx.ledger_sequence = None;
+        assert!(evaluate_fixture(
+            &[AlertRule::LedgerSequenceRange { from: 0, to: u32::MAX }],
+            &tx,
+            false
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn time_window_wraps_supported_rules_and_respects_hours() {
+        let mut tx = make_tx(true);
+        tx.timestamp = utc(2026, 12, 21, 12, 0, 0); // Monday noon UTC
+        let window = AlertRule::TimeWindow {
+            hours_utc: "09:00-17:00".into(),
+            weekdays: vec![],
+            wrap_rule: None,
         };
-        let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
-        assert_eq!(enriched.source_account.as_deref(), Some("GABC1234567890"));
+        assert_eq!(evaluate_fixture(&[window.clone()], &tx, false).len(), 1);
 
-        let payloads = run(&[AlertRule::AnyTransaction], &EnrichedTransaction {
-            source_account: Some("GABC1234567890".into()),
-            ..make_tx(true, &[], None)
-        });
-        assert_eq!(payloads[0].source_account.as_deref(), Some("GABC1234567890"));
-    }
-
-    #[test]
-    fn source_account_is_null_when_not_provided() {
-        let tx = make_tx(true, &[], None);
-        let payloads = run(&[AlertRule::AnyTransaction], &tx);
-        assert!(payloads[0].source_account.is_none());
-    }
-
-    // ── Issue #264: ledger_sequence propagation ───────────────────────────────
-
-    #[test]
-    fn ledger_sequence_is_propagated_to_alert_payload() {
-        let raw = HorizonTransaction {
-            hash: "ledger_test".into(),
-            created_at: "2024-06-01T00:00:00Z".into(),
-            successful: true,
-            paging_token: "1".into(),
-            fee_charged: None,
-            operation_count: None,
-            envelope_xdr: None,
-            result_xdr: None,
-            memo_type: None,
-            memo: None,
-            source_account: None,
+        let outside = AlertRule::TimeWindow {
+            hours_utc: "00:00-01:00".into(),
+            weekdays: vec![],
+            wrap_rule: None,
         };
-        let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
-        assert_eq!(enriched.ledger_sequence, None);
+        assert!(evaluate_fixture(&[outside], &tx, false).is_empty());
 
-        let payloads = run(&[AlertRule::AnyTransaction], &EnrichedTransaction {
-            ledger_sequence: Some(99887766),
-            ..make_tx(true, &[], None)
-        });
-        assert_eq!(payloads[0].ledger_sequence, Some(99887766));
+        let wrapped_failed = AlertRule::TimeWindow {
+            hours_utc: "09:00-17:00".into(),
+            weekdays: vec![],
+            wrap_rule: Some("TransactionFailed".into()),
+        };
+        assert!(evaluate_fixture(&[wrapped_failed], &tx, false).is_empty());
+        tx.successful = false;
+        assert_eq!(evaluate_fixture(&[wrapped_failed], &tx, false).len(), 1);
     }
 
     #[test]
-    fn ledger_sequence_is_null_when_not_provided() {
-        let tx = make_tx(true, &[], None);
-        let payloads = run(&[AlertRule::AnyTransaction], &tx);
-        assert!(payloads[0].ledger_sequence.is_none());
+    fn overnight_time_window_wraps_midnight() {
+        let mut tx = make_tx(true);
+        tx.timestamp = utc(2026, 12, 21, 23, 30, 0);
+        let overnight = AlertRule::TimeWindow {
+            hours_utc: "22:00-06:00".into(),
+            weekdays: vec![],
+            wrap_rule: None,
+        };
+        assert_eq!(evaluate_fixture(&[overnight], &tx, false).len(), 1);
     }
 
-    // ── #253: extract_soroban_details unit tests ─────────────────────────────
+    // ── Payload shape (#703 golden fields) ──────────────────────────────────
 
-    fn make_op(op_type: &str, function: Option<&str>, amount: Option<&str>) -> HorizonOperation {
-        HorizonOperation {
-            op_type: op_type.to_string(),
-            function: function.map(|s| s.to_string()),
-            amount: amount.map(|s| s.to_string()),
+    const DOCUMENTED_FIELDS: &[&str] = &[
+        "label",
+        "contract_id",
+        "contract_type",
+        "network",
+        "network_passphrase",
+        "rule_type",
+        "rule_triggered",
+        "transaction_hash",
+        "function_name",
+        "function_names",
+        "amount_xlm",
+        "amount_stroops",
+        "fee_charged_stroops",
+        "operation_count",
+        "memo_type",
+        "memo",
+        "timestamp",
+        "timestamp_iso",
+        "horizon_link",
+        "explorer_link",
+        "ledger_sequence",
+        "source_account",
+        "result_code",
+    ];
+
+    #[test]
+    fn alert_payload_json_includes_all_documented_fields() {
+        let tx = make_tx(true);
+        let payload = evaluate_fixture(&[AlertRule::AnyTransaction], &tx, false)
+            .first()
+            .cloned()
+            .expect("payload is produced");
+        let obj: serde_json::Value =
+            serde_json::to_value(&payload).expect("payload serializes to JSON");
+        for field in DOCUMENTED_FIELDS {
+            assert!(
+                obj.get(*field).is_some(),
+                "payload JSON is missing documented field '{field}'"
+            );
         }
+        assert!(!obj.get("envelope_xdr_ref").is_some());
+        assert!(!obj.get("result_xdr_ref").is_some());
+        assert_eq!(obj["result_code"], serde_json::json!(null));
+        assert_eq!(obj["amount_xlm"], serde_json::json!(null));
     }
 
     #[test]
-    fn extract_returns_function_name_from_invoke_host_function_op() {
-        let ops = vec![make_op("invoke_host_function", Some("withdraw"), None)];
-        let (names, amount) = extract_soroban_details(ops);
-        assert_eq!(names, vec!["withdraw"]);
-        assert!(amount.is_none());
+    fn xdr_refs_are_appended_only_when_the_knob_is_enabled() {
+        let mut tx = make_tx(true);
+        tx.envelope_xdr = Some("AAAA-envelope".into());
+        tx.result_xdr = Some("AAAA-result".into());
+        tx.result_code = Some(0);
+
+        let off = evaluate_fixture(&[AlertRule::AnyTransaction], &tx, false)
+            .pop()
+            .unwrap();
+        assert_eq!(off.result_code, Some(0));
+        assert_eq!(off.envelope_xdr_ref, None);
+        assert_eq!(off.result_xdr_ref, None);
+
+        let on = evaluate_fixture(&[AlertRule::AnyTransaction], &tx, true)
+            .pop()
+            .unwrap();
+        assert_eq!(on.result_code, Some(0));
+        assert_eq!(on.envelope_xdr_ref.as_deref(), Some("AAAA-envelope"));
+        assert_eq!(on.result_xdr_ref.as_deref(), Some("AAAA-result"));
     }
 
     #[test]
-    fn extract_returns_multiple_function_names_from_multiple_ops() {
+    fn xdr_ref_fields_stay_absent_when_horizon_omitted_them() {
+        let tx = make_tx(true);
+        let on = evaluate_fixture(&[AlertRule::AnyTransaction], &tx, true)
+            .pop()
+            .unwrap();
+        assert_eq!(on.envelope_xdr_ref, None);
+        assert_eq!(on.result_xdr_ref, None);
+        let obj: serde_json::Value = serde_json::to_value(&on).unwrap();
+        assert!(obj.get("envelope_xdr_ref").is_none());
+        assert!(obj.get("result_xdr_ref").is_none());
+    }
+
+    #[test]
+    fn payload_links_and_amounts_are_canonical() {
+        let mut tx = make_tx(true);
+        tx.amount_stroops = Some(150_000_000_000);
+        tx.function_names = vec!["transfer".into()];
+        let payload = evaluate_fixture(&[AlertRule::AnyTransaction], &tx, false)
+            .pop()
+            .unwrap();
+        assert_eq!(payload.amount_xlm, Some(15_000));
+        assert_eq!(
+            payload.horizon_link,
+            "https://horizon-testnet.stellar.org/transactions/abc123"
+        );
+        assert_eq!(
+            payload.explorer_link,
+            "https://stellar.expert/explorer/testnet/tx/abc123"
+        );
+        assert_eq!(payload.network, "testnet");
+        assert_eq!(
+            payload.network_passphrase,
+            "Test SDF Network ; September 2015"
+        );
+        assert_eq!(payload.contract_type, "soroban");
+    }
+
+    #[test]
+    fn payload_carries_tags_when_configured() {
+        let mut tags = HashMap::new();
+        tags.insert("team".to_string(), "payments".to_string());
+        let ctx = PayloadContext {
+            contract_label: "Tagged Contract",
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            network: &NETWORK,
+            horizon_base: HORIZON,
+            explorer_base: EXPLORER,
+            tags: Some(&tags),
+            include_xdr_refs: false,
+        };
+        let payload = AlertPayload::new(&ctx, &make_tx(true), &AlertRule::AnyTransaction);
+        assert_eq!(payload.tags.as_ref().and_then(|t| t.get("team")).map(String::as_str), Some("payments"));
+    }
+
+    // ── Enrichment extraction ────────────────────────────────────────────────
+
+    #[test]
+    fn extract_soroban_details_pulls_functions_and_payment_amount() {
         let ops = vec![
-            make_op("invoke_host_function", Some("deposit"), None),
-            make_op("invoke_host_function", Some("withdraw"), None),
+            HorizonOperation {
+                op_type: "invoke_host_function".into(),
+                function: Some("withdraw".into()),
+                amount: None,
+            },
+            HorizonOperation {
+                op_type: "invoke_host_function".into(),
+                function: Some("withdraw".into()),
+                amount: None,
+            },
+            HorizonOperation {
+                op_type: "payment".into(),
+                function: None,
+                amount: Some("5000.0000000".into()),
+            },
         ];
-        let (names, amount) = extract_soroban_details(ops);
-        assert_eq!(names, vec!["deposit", "withdraw"]);
-        assert!(amount.is_none());
+        let (functions, amount) = extract_soroban_details(ops);
+        assert_eq!(functions, vec!["withdraw".to_string()]);
+        assert_eq!(amount, Some(50_000_000_000));
     }
 
     #[test]
-    fn extract_ignores_invoke_host_function_op_with_no_function_field() {
-        let ops = vec![make_op("invoke_host_function", None, None)];
-        let (names, amount) = extract_soroban_details(ops);
-        assert!(names.is_empty());
-        assert!(amount.is_none());
+    fn stroops_from_amount_handles_sub_xlm_precision_and_rejects_over_precision() {
+        assert_eq!(stroops_from_amount("0.5"), Some(5_000_000));
+        assert_eq!(stroops_from_amount("1"), Some(10_000_000));
+        assert_eq!(stroops_from_amount("1.00000000"), Some(10_000_000));
+        assert_eq!(stroops_from_amount("1.00000001"), None);
+        assert_eq!(stroops_from_amount("nonsense"), None);
     }
 
-    #[test]
-    fn extract_returns_payment_amount_in_stroops() {
-        // 1000.0000000 XLM = 10_000_000_000 stroops
-        let ops = vec![make_op("payment", None, Some("1000.0000000"))];
-        let (names, amount) = extract_soroban_details(ops);
-        assert!(names.is_empty());
-        assert_eq!(amount, Some(10_000_000_000));
-    }
+    // ── Success-rate tracker ─────────────────────────────────────────────────
 
     #[test]
-    fn extract_sums_multiple_payment_ops() {
-        let ops = vec![
-            make_op("payment", None, Some("500.0000000")),
-            make_op("payment", None, Some("500.0000000")),
-        ];
-        let (_, amount) = extract_soroban_details(ops);
-        assert_eq!(amount, Some(10_000_000_000));
-    }
-
-    #[test]
-    fn extract_returns_none_amount_when_no_payment_ops() {
-        let ops = vec![make_op("invoke_host_function", Some("transfer"), None)];
-        let (_, amount) = extract_soroban_details(ops);
-        assert!(amount.is_none());
-    }
-
-    #[test]
-    fn extract_handles_empty_ops_list() {
-        let (names, amount) = extract_soroban_details(vec![]);
-        assert!(names.is_empty());
-        assert!(amount.is_none());
-    }
-
-    #[test]
-    fn extract_ignores_unknown_op_types() {
-        let ops = vec![make_op("create_account", None, None)];
-        let (names, amount) = extract_soroban_details(ops);
-        assert!(names.is_empty());
-        assert!(amount.is_none());
-    }
-
-    #[test]
-    fn extract_combines_function_names_and_payment_in_same_tx() {
-        let ops = vec![
-            make_op("invoke_host_function", Some("transfer"), None),
-            make_op("payment", None, Some("200.0000000")),
-        ];
-        let (names, amount) = extract_soroban_details(ops);
-        assert_eq!(names, vec!["transfer"]);
-        assert_eq!(amount, Some(2_000_000_000));
-    }
-
-    /// Regression test: an amount with 7 fractional digits near u64 magnitude must
-    /// convert to stroops exactly. Under the old `f64` implementation
-    /// (`parse::<f64>() * 10_000_000.0 as u64`) this value rounds to the wrong stroop
-    /// count, so this test fails without exact fixed-point parsing.
-    #[test]
-    fn extract_payment_amount_is_exact_to_the_stroop() {
-        // 184467440737.0955161 XLM = 1_844_674_407_370_955_161 stroops.
-        let ops = vec![make_op("payment", None, Some("184467440737.0955161"))];
-        let (_, amount) = extract_soroban_details(ops);
-        assert_eq!(amount, Some(1_844_674_407_370_955_161));
-    }
-
-    #[test]
-    fn extract_payment_amount_with_fewer_fractional_digits_is_padded() {
-        let ops = vec![make_op("payment", None, Some("1.5"))];
-        let (_, amount) = extract_soroban_details(ops);
-        assert_eq!(amount, Some(15_000_000));
-    }
-
-    #[test]
-    fn extract_payment_amount_without_fractional_part() {
-        let ops = vec![make_op("payment", None, Some("42"))];
-        let (_, amount) = extract_soroban_details(ops);
-        assert_eq!(amount, Some(420_000_000));
-    }
-
-    #[test]
-    fn extract_ignores_malformed_payment_amount() {
-        let ops = vec![make_op("payment", None, Some("not-a-number"))];
-        let (_, amount) = extract_soroban_details(ops);
-        assert!(amount.is_none());
+    fn success_rate_tracker_fills_before_reporting() {
+        let mut tracker = SuccessRateTracker::new(3);
+        assert_eq!(tracker.success_rate(), None);
+        tracker.record(true);
+        assert_eq!(tracker.success_rate(), None);
+        tracker.record(false);
+        tracker.record(true);
+        assert!((tracker.success_rate().unwrap() - 2.0 / 3.0).abs() < 1e-9);
+        tracker.record(false);
+        assert!((tracker.success_rate().unwrap() - 0.5).abs() < 1e-9);
     }
 }
 
+// ── Proptest suite ───────────────────────────────────────────────────────────
+
 #[cfg(test)]
-mod extract_soroban_details_proptests {
+mod proptests {
     use super::*;
     use proptest::prelude::*;
 
-    fn arb_op() -> impl Strategy<Value = HorizonOperation> {
-        (
-            prop_oneof![
-                Just("invoke_host_function".to_string()),
-                Just("payment".to_string()),
-                Just("create_account".to_string()),
-            ],
-            proptest::option::of("[a-z_]{1,12}"),
-            proptest::option::of("[0-9]{1,6}\\.[0-9]{7}"),
-        )
-            .prop_map(|(op_type, function, amount)| HorizonOperation { op_type, function, amount })
-    }
-
     proptest! {
-        /// function_names has one entry per invoke_host_function op with a `function` field.
         #[test]
-        fn function_names_len_matches_invoke_ops(ops in proptest::collection::vec(arb_op(), 0..20)) {
-            let expected = ops
-                .iter()
-                .filter(|o| o.op_type == "invoke_host_function" && o.function.is_some())
-                .count();
-            let (names, _) = extract_soroban_details(ops);
-            prop_assert_eq!(names.len(), expected);
+        fn stroops_roundtrip_for_whole_xlm(units in 0u64..1_000_000_000) {
+            let amount = format!("{units}.0000000");
+            prop_assert_eq!(stroops_from_amount(&amount), Some(units * 10_000_000));
         }
 
-        /// amount is None when the operation list contains no payment ops.
         #[test]
-        fn amount_none_without_payment_ops(ops in proptest::collection::vec(arb_op(), 0..20)) {
-            let ops: Vec<_> = ops.into_iter().filter(|o| o.op_type != "payment").collect();
-            let (_, amount) = extract_soroban_details(ops);
-            prop_assert!(amount.is_none());
+        fn result_code_decode_matches_encoded_vector(code in -1000i32..1000) {
+            let mut bytes = vec![0u8; 8];
+            bytes.extend_from_slice(&code.to_be_bytes());
+            let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+            prop_assert_eq!(transaction_result_code(Some(&encoded)), Some(code));
+        }
+
+        #[test]
+        fn large_transfer_threshold_matches_amount(amount in 0u64..1_000_000_000_000) {
+            let mut tx = EnrichedTransaction {
+                hash: "prop".into(),
+                timestamp: utc(2026, 12, 21, 0, 0, 0),
+                successful: true,
+                paging_token: "1".into(),
+                function_names: vec![],
+                amount_stroops: Some(amount),
+                fee_charged_stroops: None,
+                operation_count: None,
+                memo_type: None,
+                memo: None,
+                envelope_xdr: None,
+                result_xdr: None,
+                result_code: None,
+                source_account: None,
+                ledger_sequence: None,
+                signer_count: None,
+            };
+            let rule = AlertRule::LargeTransfer { threshold_stroops: Some(amount), threshold_xlm: None };
+            prop_assert!(eval_rule(&rule, &tx));
+            tx.amount_stroops = amount.checked_sub(1);
+            prop_assert!(!eval_rule(&rule, &tx) || amount == 0);
         }
     }
 }

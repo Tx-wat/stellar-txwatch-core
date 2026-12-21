@@ -34,6 +34,11 @@
       "default": false,
       "type": "boolean"
     },
+    "include_xdr_refs": {
+      "description": "#703: global default for appending raw `envelope_xdr_ref` / `result_xdr_ref` fields to alert payloads. A contract's own `include_xdr_refs = true` also enables the fields. Default: false.",
+      "default": false,
+      "type": "boolean"
+    },
     "http_connection_verbose": {
       "description": "Enable verbose output for HTTP connection pool debug information. Only useful for troubleshooting connection issues. Default: false.",
       "default": null,
@@ -451,6 +456,11 @@
             "string",
             "null"
           ]
+        },
+        "include_xdr_refs": {
+          "description": "#703: append raw `envelope_xdr_ref` / `result_xdr_ref` fields to this contract's alert payloads when Horizon supplied the underlying XDR. Raw XDR materially increases payload size; enable with care for high-frequency rules. The decoded `result_code` is always included regardless of this knob. Defaults to `false`.",
+          "default": false,
+          "type": "boolean"
         },
         "label": {
           "type": "string"

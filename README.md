@@ -392,6 +392,7 @@ See [docs/alert-rules.md](docs/alert-rules.md) for full details.
   "explorer_link":    "https://stellar.expert/explorer/testnet/tx/abc123...",
   "ledger_sequence":  12345678,
   "source_account":   "GABC...",
+  "result_code":     -7,
   "tags":             { "team": "payments", "env": "prod" }
 }
 ```
@@ -400,6 +401,19 @@ See [docs/alert-rules.md](docs/alert-rules.md) for full details.
 > contract has no `tags` configured, so existing receivers are unaffected. When present it
 > is a JSON object mapping string keys to string values, copied from the contract's
 > `tags` config and useful for routing and filtering in downstream systems.
+
+> **`result_code` (#703):** every payload carries the decoded Horizon transaction
+> result code as a nullable integer, so receivers can route failure taxonomies (for
+> example `-7` for `txINSUFFICIENT_BALANCE`) without re-fetching Horizon. Successful
+> transactions report their own code (commonly `0`); transactions without a `result_xdr`
+> report `null`.
+
+> **Optional XDR reference fields (#703):** setting `include_xdr_refs = true` on a
+> contract (or globally) appends `envelope_xdr_ref` and `result_xdr_ref` carrying the
+> raw base64 XDR Horizon supplied, for forensic receivers that need the full envelope.
+> The fields are omitted when the knob is off or Horizon supplied no XDR. **Caution:**
+> raw XDR is large — on high-frequency rules it multiplies webhook payload size and
+> delivery cost, so enable it only where deep triage justifies the bandwidth.
 
 **Webhook headers:**
 - `Content-Type: application/json`

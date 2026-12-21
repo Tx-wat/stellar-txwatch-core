@@ -174,6 +174,18 @@ impl Network {
             Network::Futurenet => "https://stellar.expert/explorer/futurenet",
         }
     }
+
+    /// Canonical Stellar network passphrase for this network.
+    ///
+    /// Payloads carry this as `network_passphrase` so receivers can bind an
+    /// alert to a chain identity without maintaining their own mapping.
+    pub fn passphrase(&self) -> &'static str {
+        match self {
+            Network::Mainnet => "Public Global Stellar Network ; September 2015",
+            Network::Testnet => "Test SDF Network ; September 2015",
+            Network::Futurenet => "Test SDF Future Network ; October 2022",
+        }
+    }
 }
 
 impl fmt::Display for Network {
@@ -778,6 +790,13 @@ pub struct WatchedContract {
     /// is sent with `Content-Encoding: gzip`. Defaults to `false`.
     #[serde(default)]
     pub webhook_compress: bool,
+    /// #703: append raw `envelope_xdr_ref` / `result_xdr_ref` fields to this
+    /// contract's alert payloads when Horizon supplied the underlying XDR.
+    /// Raw XDR materially increases payload size; enable with care for
+    /// high-frequency rules. The decoded `result_code` is always included
+    /// regardless of this knob. Defaults to `false`.
+    #[serde(default)]
+    pub include_xdr_refs: bool,
     /// Set to `false` to temporarily stop monitoring this contract without
     /// removing it from the config (Issue #532). Defaults to `true`.
     #[serde(default = "default_enabled")]
@@ -1175,6 +1194,11 @@ pub struct AppConfig {
     /// Warn-only: a failed probe never aborts the poller. Default: false.
     #[serde(default)]
     pub horizon_startup_check: bool,
+    /// #703: global default for appending raw `envelope_xdr_ref` /
+    /// `result_xdr_ref` fields to alert payloads. A contract's own
+    /// `include_xdr_refs = true` also enables the fields. Default: false.
+    #[serde(default)]
+    pub include_xdr_refs: bool,
 }
 
 /// Default webhook delivery timeout in seconds (Issue #462).

@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - JSON Schema export with `txwatch schema` and a CI check for configuration schema drift (#522)
+- Typed Horizon URL builder: every transactions/operations request — first page and continuation alike — flows through one canonical builder with an identical, canonically ordered parameter set (#704)
+- `result_code` in every alert payload: the decoded Horizon transaction result code, nullable, enabling failure-taxonomy routing without re-fetching Horizon (#703)
+- Optional `include_xdr_refs` knob (per contract or global) appending raw `envelope_xdr_ref` / `result_xdr_ref` payload fields for forensic receivers, with a documented payload-size caution (#703)
 - Four additional alert rule types: `InsufficientFunds`, `SorobanInvocation`, `SourceAccountMatch`, `TimeWindow`
 - mTLS support for webhook delivery, including pinned-certificate verification
 - SSRF guard for webhook URLs, rejecting requests to private/internal addresses

@@ -33,6 +33,7 @@ pub fn contract(webhook_url: &str, rules: Vec<AlertRule>) -> WatchedContract {
         webhook_tls_cert_pem: None,
         webhook_rule_filter: Vec::new(),
         webhook_compress: false,
+        include_xdr_refs: false,
         enabled: true,
         test_horizon_base_url: None,
     }
@@ -53,6 +54,7 @@ pub fn config(contracts: Vec<WatchedContract>) -> txwatch_config::AppConfig {
         max_alerts_per_cycle: None,
         allow_internal_webhook_urls: None,
         horizon_startup_check: None,
+        include_xdr_refs: false,
     }
 }
 

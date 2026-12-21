@@ -91,7 +91,6 @@ Matches when the Soroban `invoke_host_function` operation calls exactly `functio
 > **Case sensitivity:** `FunctionCalled` is **case-sensitive**: `function_name = "Withdraw"` never matches a transaction that calls `withdraw`. This is intentional, because Soroban function names are case-sensitive symbols and `Withdraw` and `withdraw` are different functions. `AdminFunctionCalled` is the exception: it is case-insensitive (names are lower-cased in validation and compared in lower case at runtime).
 
 > **Note:** This case-sensitivity asymmetry with `AdminFunctionCalled` is a deliberate design decision, not an oversight. `FunctionCalled` matches the exact symbol as written in the config, while `AdminFunctionCalled` normalises names to lowercase at validation time (in `AlertRule::validate()`). Do not assume a differently-cased `function_name` will match — it silently never fires.
-======
 
 ```toml
 [[contracts.rules]]
@@ -299,6 +298,23 @@ compatibility with future networks.
 > **Canonical field list:** the root [`README.md`](../README.md#webhook-payload) "Webhook payload"
 > section is the single source of truth for the payload schema. The table above mirrors it; if the
 > two ever disagree, trust the README.
+
+### `result_code` and optional XDR reference fields (#703)
+
+Every payload carries `result_code`, the decoded Horizon transaction result code, as a
+nullable integer. Failing transactions report their failure code (for example `-7` for
+`txINSUFFICIENT_BALANCE`, which is also the signal behind the `InsufficientFunds` rule);
+successful transactions report their own code and transactions without `result_xdr`
+report `null`. Receivers can use this field for failure-taxonomy routing at zero size
+cost.
+
+Setting `include_xdr_refs = true` on a contract (or globally) additionally appends
+`envelope_xdr_ref` and `result_xdr_ref` carrying the raw base64 XDR Horizon supplied.
+The fields appear only when the knob is enabled and Horizon actually supplied the XDR.
+
+> **Payload size caution:** raw XDR is large. On high-frequency rules these fields
+> multiply payload size and webhook delivery cost; enable them only for forensic
+> receivers that need the full envelope.
 
 ## Rule catalogue (`txwatch list-rules`)
 
