@@ -357,6 +357,13 @@ pub fn inc_horizon_error(status_code: u16) {
     horizon_errors_total().with_label_values(&[label.as_str()]).inc();
 }
 
+/// Increment the `txwatch_horizon_errors_total` counter for a non-numeric
+/// `status_code` label, e.g. `"transport"` for a request that never received
+/// an HTTP response at all (DNS/TCP/TLS/timeout failures) (see issue #679).
+pub fn inc_horizon_error_label(label: &str) {
+    horizon_errors_total().with_label_values(&[label]).inc();
+}
+
 /// Set the `txwatch_contracts_active` gauge for `state` (`enabled` or `disabled`).
 ///
 /// Call this at startup and after each config reload so dashboards can track
