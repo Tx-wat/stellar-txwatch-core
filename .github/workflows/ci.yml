@@ -152,6 +152,154 @@ jobs:
         # Run only the config crate so this check is independent of the poller.
         run: cargo test --locked -p txwatch-config --test schema
 
+      - name: Verify committed config/schema.json matches `txwatch schema`
+        # Regenerates the schema from the CLI and fails if the committed file
+        # has drifted. Fix locally with `make schema` and commit the result.
+        run: |
+          set -euo pipefail
+          cargo build --locked -p txwatch
+          ./target/debug/txwatch schema > /tmp/schema.json
+          if ! diff -u config/schema.json /tmp/schema.json > /tmp/schema.diff; then
+            echo "::error::config/schema.json is out of date with \`txwatch schema\` output."
+            cat /tmp/schema.diff
+            echo "Run \`make schema\` locally and commit the regenerated config/schema.json."
+            exit 1
+          fi
+          echo "config/schema.json is up to date."
+=======
+
+  # ── Secret placeholder lint ─────────────────────────────────────────────────
+  secret-lint:
+    name: Secret placeholder lint
+    needs: [manifest]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Lint fixtures and docs for inline secrets
+        # Fails CI when fixture/doc files contain high-entropy strings in fields
+        # named *secret*/*token* (or similar) unless they are documented
+        # placeholders such as ${VAR_NAME} or obvious test values.
+        # See issue #659.
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import math
+          import os
+          import re
+          import sys
+
+          ROOT = "."
+          SCAN_DIRS = ["config", "docs", "fixtures", "tests", "crates"]
+          SCAN_EXTS = {".toml", ".json", ".yaml", ".yml", ".md", ".txt", ".rs"}
+          SKIP_DIRS = {".git", "target", "node_modules"}
+
+          # Field names whose values must never be inline secrets.
+          FIELD_RE = re.compile(
+              r"""(?ix)
+              (?:^|[\s{,])["']?
+              [A-Za-z0-9_.-]*
+              (?:secret|token|password|passwd|api[_-]?key|private[_-]?key)
+              [A-Za-z0-9_.-]*
+              ["']?\s*[:=]\s*
+              (?P<q>["']?)(?P<val>[^"'\s,}\]]+)(?P=q)
+              """
+          )
+
+          # Documented placeholders / obvious non-secrets.
+          PLACEHOLDER_RE = re.compile(
+              r"""(?ix)^(
+                  \$\{[A-Za-z_][A-Za-z0-9_]*\}          # ${VAR_NAME}
+                | \$[A-Za-z_][A-Za-z0-9_]*              # $VAR_NAME
+                | <[^>]+>                               # <placeholder>
+                | (?:test|example|dummy|fake|placeholder|changeme|redacted|none|null|empty|todo)
+                  (?:[-_][A-Za-z0-9]+)*
+                | x{4,}                                 # xxxx
+                | \*{3,}                                # ***
+                | ""|''                                 # empty
+              )$"""
+          )
+
+          def entropy(s: str) -> float:
+              if not s:
+                  return 0.0
+              counts = {}
+              for ch in s:
+                  counts[ch] = counts.get(ch, 0) + 1
+              n = len(s)
+              return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+          def looks_like_secret(val: str) -> bool:
+              if PLACEHOLDER_RE.match(val):
+                  return False
+              if len(val) < 16:
+                  return False
+              # High entropy and mixed character classes.
+              if entropy(val) < 3.5:
+                  return False
+              classes = sum(
+                  1
+                  for pred in (
+                      str.islower,
+                      str.isupper,
+                      str.isdigit,
+                  )
+                  if any(pred(c) for c in val)
+              )
+              return classes >= 2
+
+          def scan_text(path: str, text: str):
+              findings = []
+              for lineno, line in enumerate(text.splitlines(), 1):
+                  for m in FIELD_RE.finditer(line):
+                      val = m.group("val")
+                      if looks_like_secret(val):
+                          findings.append((path, lineno, m.group(0).strip()))
+              return findings
+
+          def scan_tree():
+              findings = []
+              for base in SCAN_DIRS:
+                  if not os.path.isdir(base):
+                      continue
+                  for dirpath, dirnames, filenames in os.walk(base):
+                      dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
+                      for fn in filenames:
+                          if os.path.splitext(fn)[1].lower() not in SCAN_EXTS:
+                              continue
+                          p = os.path.join(dirpath, fn)
+                          try:
+                              with open(p, "r", encoding="utf-8", errors="ignore") as fh:
+                                  text = fh.read()
+                          except OSError:
+                              continue
+                          findings.extend(scan_text(p, text))
+              return findings
+
+          # Self-test: an injected canary must be detected.
+          canary_val = "".join(
+              ["A1b2C3d4", "E5f6G7h8", "I9j0K1l2", "M3n4O5p6"]
+          )
+          canary = f'webhook_secret = "{canary_val}"\n'
+          if not scan_text("<canary>", canary):
+              print("::error::secret-lint self-test failed: canary not detected")
+              sys.exit(1)
+
+          findings = scan_tree()
+          if findings:
+              for path, lineno, snippet in findings:
+                  print(
+                      f"::error file={path},line={lineno}::"
+                      f"Possible inline secret in field: {snippet}"
+                  )
+              print(
+                  "Use ${VAR_NAME} interpolation or a documented placeholder "
+                  "instead of inline secrets (issue #659)."
+              )
+              sys.exit(1)
+          print("secret-lint: no inline secrets found.")
+          PY
+
   # ── Docs drift ──────────────────────────────────────────────────────────────
   docs-drift:
     name: Generated docs drift check
@@ -263,6 +411,70 @@ jobs:
           echo "Add an entry under '## [Unreleased]' in CHANGELOG.md,"
           echo "or apply the 'skip-changelog' label if no entry is warranted."
           exit 1
+
+  # ── Semver checks ───────────────────────────────────────────────────────────
+  semver-checks:
+    name: Semver checks (cargo-semver-checks)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-semver-${{ hashFiles('**/Cargo.lock') }}-${{ hashFiles('rust-toolchain*') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-semver-
+
+      - name: Install cargo-semver-checks
+        run: cargo install cargo-semver-checks --locked
+
+      - name: Run cargo-semver-checks
+        env:
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          set -euo pipefail
+
+          # Baseline: latest tag, falling back to the current main commit on
+          # the first run when no tags exist yet.
+          baseline=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          if [ -z "$baseline" ]; then
+            baseline=$(git rev-parse HEAD)
+            echo "::notice::No tags found; using current main ($baseline) as baseline."
+          fi
+          echo "Semver baseline: $baseline"
+
+          set +e
+          cargo semver-checks --baseline-rev "$baseline" --all-features 2>&1 | tee semver-report.txt
+          status=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$status" -ne 0 ]; then
+            if printf '%s\n' "$PR_LABELS" | tr ',' '\n' | grep -qx 'breaking-approved'; then
+              echo "::warning::Breaking API changes detected but PR is labelled 'breaking-approved'; not failing."
+            else
+              echo "::error::Breaking API changes detected. Label the PR 'breaking-approved' if intentional."
+              exit "$status"
+            fi
+          fi
+
+      - name: Upload semver report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semver-checks-report
+          path: semver-report.txt
+          retention-days: 7
 
   # ── Cross-compilation ───────────────────────────────────────────────────────
   cross-compile-aarch64:
