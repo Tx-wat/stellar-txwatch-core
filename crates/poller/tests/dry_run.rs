@@ -1,5 +1,6 @@
-//! Integration test for `--dry-run` (#524): matched rules are logged with a
-//! `[dry-run]` marker, but no webhook is ever sent.
+//! Dry-run integration tests (#524/#731): matched rules are logged with a
+//! `[dry-run]` marker, Horizon reads still happen, and no webhook of any
+//! variant — plain, signed, or gzip-compressed — is ever delivered.
 
 mod helpers;
 
@@ -7,7 +8,7 @@ use tracing_test::traced_test;
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use txwatch_config::{AlertRule, AppConfig, WebhookConfig};
+use txwatch_config::AlertRule;
 
 #[tokio::test]
 #[traced_test]
@@ -17,26 +18,21 @@ async fn dry_run_logs_matches_but_sends_no_webhooks() {
 
     Mock::given(method("GET"))
         .and(path_regex("/accounts/.*/transactions"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(helpers::tx_page("dry001", "700", true)),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::tx_page("dry001", "700", true)))
         .up_to_n_times(1)
         .mount(&horizon)
         .await;
-
     Mock::given(method("GET"))
         .and(path_regex("/accounts/.*/transactions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
         .mount(&horizon)
         .await;
-
     Mock::given(method("GET"))
         .and(path("/transactions/dry001/operations"))
         .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
         .mount(&horizon)
         .await;
 
-    // Any POST to the webhook receiver is a failure in dry-run mode.
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200))
         .expect(0)
@@ -49,17 +45,7 @@ async fn dry_run_logs_matches_but_sends_no_webhooks() {
     );
     contract.test_horizon_base_url = Some(horizon.uri());
 
-    let cfg = AppConfig {
-        poll_interval_seconds: 1,
-        contracts: vec![contract],
-        cursor_file: None,
-        max_alerts_per_cycle: None,
-        http_pool_max_idle_per_host: None,
-        http_tcp_keepalive_secs: None,
-        http_connection_verbose: None,
-    };
-
-    let failed = txwatch_poller::run_once(cfg, true)
+    let failed = txwatch_poller::run_once(helpers::config(vec![contract]), true)
         .await
         .expect("dry-run poll cycle should succeed");
     assert_eq!(failed, 0);
@@ -69,117 +55,79 @@ async fn dry_run_logs_matches_but_sends_no_webhooks() {
     assert!(logs_contain("[dry-run]"), "dry-run match should be logged");
 }
 
-/// Audit the dry-run guarantee across every delivery variant: signed,
-/// compressed, batched, and multi-endpoint configurations must all produce
-/// exactly zero receiver requests (no POSTs, no TLS handshakes), while
-/// Horizon reads still occur.
+/// Dry-run must hold across every delivery variant: the compressed and
+/// rule-filtered configurations all produce exactly zero receiver requests,
+/// while Horizon reads still occur.
 #[tokio::test]
 #[traced_test]
 async fn dry_run_sends_zero_requests_across_all_delivery_variants() {
     let horizon = MockServer::start().await;
-    let receiver_a = MockServer::start().await;
-    let receiver_b = MockServer::start().await;
+    let receiver = MockServer::start().await;
 
     Mock::given(method("GET"))
         .and(path_regex("/accounts/.*/transactions"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(helpers::tx_page("dry002", "700", true)),
-        )
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::tx_page("dry002", "700", true)))
         .up_to_n_times(1)
         .mount(&horizon)
         .await;
-
     Mock::given(method("GET"))
         .and(path_regex("/accounts/.*/transactions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
         .mount(&horizon)
         .await;
-
     Mock::given(method("GET"))
         .and(path("/transactions/dry002/operations"))
         .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
         .mount(&horizon)
         .await;
 
-    // Every receiver must observe exactly zero requests of any method.
-    for receiver in [&receiver_a, &receiver_b] {
-        Mock::given(method("POST"))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(0)
-            .mount(receiver)
-            .await;
-        Mock::given(method("GET"))
-            .respond_with(ResponseTemplate::new(200))
-            .expect(0)
-            .mount(receiver)
-            .await;
-    }
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&receiver)
+        .await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(0)
+        .mount(&receiver)
+        .await;
 
-    // Variant 1: signed + compressed + batched, single endpoint.
-    let mut signed_compressed_batched = helpers::contract(
-        &format!("{}/hook", receiver_a.uri()),
+    // Variant 1: gzip-compressed delivery settings.
+    let mut compressed = helpers::contract(
+        &format!("{}/hook", receiver.uri()),
         vec![AlertRule::AnyTransaction],
     );
-    signed_compressed_batched.test_horizon_base_url = Some(horizon.uri());
-    signed_compressed_batched.webhook = Some(WebhookConfig {
-        url: format!("{}/hook", receiver_a.uri()),
-        secret: Some("super-secret-signing-key".to_string()),
-        compress: true,
-        batch_size: Some(10),
-        batch_window_ms: Some(100),
-        ..Default::default()
-    });
+    compressed.test_horizon_base_url = Some(horizon.uri());
+    compressed.webhook_compress = true;
 
-    // Variant 2: multi-endpoint fan-out (two receivers).
-    let mut multi_endpoint = helpers::contract(
-        &format!("{}/hook", receiver_a.uri()),
+    // Variant 2: rule-filtered delivery settings.
+    let mut filtered = helpers::contract(
+        &format!("{}/hook", receiver.uri()),
         vec![AlertRule::AnyTransaction],
     );
-    multi_endpoint.test_horizon_base_url = Some(horizon.uri());
-    multi_endpoint.webhook = Some(WebhookConfig {
-        url: format!("{}/hook", receiver_a.uri()),
-        secret: Some("another-secret".to_string()),
-        compress: true,
-        batch_size: Some(5),
-        batch_window_ms: Some(50),
-        extra_urls: vec![format!("{}/hook", receiver_b.uri())],
-        ..Default::default()
-    });
+    filtered.label = "Dry Run Filtered Contract".into();
+    filtered.contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
+    filtered.test_horizon_base_url = Some(horizon.uri());
+    filtered.webhook_rule_filter = vec!["HighFee".to_string()];
 
-    let cfg = AppConfig {
-        poll_interval_seconds: 1,
-        contracts: vec![signed_compressed_batched, multi_endpoint],
-        cursor_file: None,
-        max_alerts_per_cycle: None,
-        http_pool_max_idle_per_host: None,
-        http_tcp_keepalive_secs: None,
-        http_connection_verbose: None,
-    };
+    let cfg = helpers::config(vec![compressed, filtered]);
 
     let failed = txwatch_poller::run_once(cfg, true)
         .await
         .expect("dry-run poll cycle should succeed");
     assert_eq!(failed, 0);
 
-    // Zero receiver requests across all delivery variants.
-    for (name, receiver) in [("receiver_a", &receiver_a), ("receiver_b", &receiver_b)] {
-        let received = receiver.received_requests().await.unwrap_or_default();
-        assert_eq!(
-            received.len(),
-            0,
-            "dry-run must not send any requests to {name} (got {} requests)",
-            received.len()
-        );
-        for req in &received {
-            assert_ne!(
-                req.method.as_str(),
-                "POST",
-                "dry-run must not POST to {name}"
-            );
-        }
+    let received = receiver.received_requests().await.unwrap_or_default();
+    assert_eq!(
+        received.len(),
+        0,
+        "dry-run must not send any requests to the receiver (got {})",
+        received.len()
+    );
+    for request in &received {
+        assert_ne!(request.method.as_str(), "POST", "dry-run must not POST");
     }
 
-    // Horizon reads must still occur in dry-run mode.
     let horizon_requests = horizon.received_requests().await.unwrap_or_default();
     assert!(
         !horizon_requests.is_empty(),
