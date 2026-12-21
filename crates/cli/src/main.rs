@@ -1024,6 +1024,16 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Schema => {
+            let schema = serde_json::to_string_pretty(&AppConfig::json_schema())?;
+            println!("{}", schema);
+            return Ok(());
+        }
+        
+        Command::Healthcheck => {
+            check_container_process()?;
+            return Ok(());
+        }
+        
             // Schema generation must be feature-independent: always emit the
             // same AppConfig::json_schema() document regardless of which
             // optional features are compiled in, and keep stdout free of logs.
