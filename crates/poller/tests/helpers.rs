@@ -12,7 +12,7 @@ pub fn shutdown_rx() -> tokio::sync::oneshot::Receiver<()> {
 pub fn contract(webhook_url: &str, rules: Vec<AlertRule>) -> WatchedContract {
     WatchedContract {
         label: "Integration Test Contract".into(),
-        contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+        contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
         network: Network::Testnet,
         rules,
         webhook_url: webhook_url.to_string(),
@@ -85,6 +85,20 @@ pub fn payment_ops_page(amount_str: &str) -> serde_json::Value {
 
 pub fn empty_page() -> serde_json::Value {
     serde_json::json!({ "_embedded": { "records": [] } })
+}
+
+/// Builds a contract with an explicit `enabled` flag and contract id, so tests
+/// can mix enabled and disabled contracts in a single config.
+pub fn contract_with_enabled(
+    webhook_url: &str,
+    rules: Vec<AlertRule>,
+    contract_id: &str,
+    enabled: bool,
+) -> WatchedContract {
+    let mut c = contract(webhook_url, rules);
+    c.contract_id = contract_id.to_string();
+    c.enabled = enabled;
+    c
 }
 
 /// Builds a contract with explicit suppression settings (per-cycle cap,
@@ -259,6 +273,75 @@ impl FlakyWebhook {
             let _ = axum::serve(listener, app).await;
         });
         format!("http://{addr}/hook")
+    }
+}
+
+/// A Horizon mock server that counts requests per contract path (the path
+/// segment following `/contracts/`) and serves an empty transactions page for
+/// every request. Used to prove disabled contracts are never polled.
+#[derive(Clone)]
+pub struct CountingHorizon {
+    pub hits: std::sync::Arc<
+        std::sync::Mutex<std::collections::HashMap<String, usize>>,
+    >,
+}
+
+impl CountingHorizon {
+    pub fn new() -> Self {
+        Self {
+            hits: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+        }
+    }
+
+    /// Number of requests observed for the given contract id.
+    pub fn hits_for(&self, contract_id: &str) -> usize {
+        self.hits
+            .lock()
+            .unwrap()
+            .get(contract_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Total number of requests observed across all contracts.
+    pub fn total_hits(&self) -> usize {
+        self.hits.lock().unwrap().values().sum()
+    }
+
+    /// Spawns the mock server on an ephemeral port and returns its base URL.
+    pub async fn spawn(self) -> String {
+        use axum::{routing::any, Router};
+
+        let state = self;
+        let app = Router::new().fallback(any(move |req: axum::extract::Request| {
+            let state = state.clone();
+            async move {
+                let path = req.uri().path().to_string();
+                if let Some(rest) = path.split("/contracts/").nth(1) {
+                    let contract_id = rest.split('/').next().unwrap_or("").to_string();
+                    if !contract_id.is_empty() {
+                        *state
+                            .hits
+                            .lock()
+                            .unwrap()
+                            .entry(contract_id)
+                            .or_insert(0) += 1;
+                    }
+                }
+                axum::Json(serde_json::json!({ "_embedded": { "records": [] } }))
+            }
+        }));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind counting horizon");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        format!("http://{addr}")
     }
 }
 

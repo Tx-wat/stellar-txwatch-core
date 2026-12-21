@@ -13,6 +13,7 @@ use reqwest::{Certificate, Client, Identity};
 use sha2::Sha256;
 use std::fs;
 use std::io::Write;
+use std::net::SocketAddr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use zeroize::Zeroizing;
 #[cfg(feature = "metrics")]
@@ -116,12 +117,43 @@ pub async fn dispatch_alerts(
     batch_alerts_per_tx: bool,
     shutdown:            oneshot::Receiver<()>,
 ) -> Vec<Result<DeliveryResult>> {
+    dispatch_alerts_with_cycle_id(
+        client,
+        url,
+        payloads,
+        secret,
+        batch_alerts_per_tx,
+        None,
+        shutdown,
+    )
+    .await
+}
+
+/// Like [`dispatch_alerts`], but attaches an optional poll-cycle correlation id
+/// (Issue #660) to every POST sent by this dispatch.
+pub async fn dispatch_alerts_with_cycle_id(
+    client:              &Client,
+    url:                 &str,
+    payloads:            &[AlertPayload],
+    secret:              Option<&str>,
+    batch_alerts_per_tx: bool,
+    cycle_id:            Option<&str>,
+    shutdown:            oneshot::Receiver<()>,
+) -> Vec<Result<DeliveryResult>> {
     if batch_alerts_per_tx {
         let batches = group_by_transaction(payloads);
         let mut results = Vec::with_capacity(batches.len());
         for batch in &batches {
             results.push(
-                send_batched_webhook(client, url, batch, secret, shutdown_reset(&shutdown)).await,
+                send_batched_webhook_with_cycle_id(
+                    client,
+                    url,
+                    batch,
+                    secret,
+                    cycle_id,
+                    shutdown_reset(&shutdown),
+                )
+                .await,
             );
         }
         results
@@ -129,7 +161,15 @@ pub async fn dispatch_alerts(
         let mut results = Vec::with_capacity(payloads.len());
         for payload in payloads {
             results.push(
-                send_webhook(client, url, payload, secret, shutdown_reset(&shutdown)).await,
+                send_webhook_with_cycle_id(
+                    client,
+                    url,
+                    payload,
+                    secret,
+                    cycle_id,
+                    shutdown_reset(&shutdown),
+                )
+                .await,
             );
         }
         results
@@ -174,6 +214,211 @@ pub const MAX_ATTEMPT_DELTAS_LOGGED: usize = 16;
 /// Maximum number of honoured `Retry-After` values emitted in the terminal
 /// failure log (Issue #736).
 pub const MAX_RETRY_AFTER_LOGGED: usize = 16;
+
+/// Default maximum size (in bytes) of the dead-letter JSONL file before it is
+/// rotated (Issue #634). 10 MiB.
+pub const DEFAULT_DEAD_LETTER_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Configuration for the dead-letter file that records permanently failed
+/// webhook deliveries (Issue #634).
+///
+/// The dead-letter file is disabled by default (`file: None`). When enabled,
+/// every delivery that exhausts [`MAX_RETRIES`] appends one JSONL line
+/// containing the full payload, the target URL, the contract id, the ISO-8601
+/// timestamp of the first attempt, the number of attempts made and the last
+/// error message.
+#[derive(Debug, Clone, Default)]
+pub struct DeadLetterConfig {
+    /// Path of the JSONL dead-letter file. `None` disables dead-lettering.
+    pub file: Option<PathBuf>,
+    /// Maximum size in bytes before the file is rotated. Defaults to
+    /// [`DEFAULT_DEAD_LETTER_MAX_BYTES`].
+    pub max_bytes: u64,
+}
+
+impl DeadLetterConfig {
+    /// Create a disabled dead-letter configuration.
+    pub fn disabled() -> Self {
+        Self::default()
+    }
+
+    /// Create an enabled dead-letter configuration for `path` with the default
+    /// maximum size.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            file: Some(path.into()),
+            max_bytes: DEFAULT_DEAD_LETTER_MAX_BYTES,
+        }
+    }
+
+    /// Override the maximum file size before rotation.
+    pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Returns `true` when dead-lettering is enabled.
+    pub fn is_enabled(&self) -> bool {
+        self.file.is_some()
+    }
+}
+
+/// One dead-letter record, serialized as a single JSONL line (Issue #634).
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct DeadLetterRecord {
+    /// The full alert payload that could not be delivered.
+    pub payload: AlertPayload,
+    /// The webhook URL the delivery was attempted against.
+    pub url: String,
+    /// The contract id the payload belongs to.
+    pub contract_id: String,
+    /// ISO-8601 UTC timestamp of the first delivery attempt.
+    pub first_attempt_iso: String,
+    /// Number of attempts made before giving up.
+    pub attempts: u32,
+    /// The last error message observed.
+    pub last_error: String,
+}
+
+/// Append one dead-letter record to `config.file`, rotating the file first if
+/// appending would exceed `config.max_bytes` (Issue #634).
+///
+/// Rotation renames the current file to `<file>.1` (replacing any previous
+/// rotated file) and logs a warning. The parent directory is created if it
+/// does not exist. Returns `Ok(())` when dead-lettering is disabled.
+pub fn append_dead_letter(config: &DeadLetterConfig, record: &DeadLetterRecord) -> Result<()> {
+    let Some(path) = config.file.as_deref() else {
+        return Ok(());
+    };
+
+    let mut line = serde_json::to_string(record)?;
+    line.push('\n');
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                anyhow!("cannot create dead-letter directory '{}': {}", parent.display(), e)
+            })?;
+        }
+    }
+
+    let current_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let max_bytes = if config.max_bytes == 0 {
+        DEFAULT_DEAD_LETTER_MAX_BYTES
+    } else {
+        config.max_bytes
+    };
+    if current_len > 0 && current_len.saturating_add(line.len() as u64) > max_bytes {
+        let rotated = rotated_path(path);
+        fs::rename(path, &rotated).map_err(|e| {
+            anyhow!(
+                "cannot rotate dead-letter file '{}' to '{}': {}",
+                path.display(),
+                rotated.display(),
+                e
+            )
+        })?;
+        warn!(
+            dead_letter_file = %path.display(),
+            rotated_to       = %rotated.display(),
+            previous_bytes   = current_len,
+            max_bytes        = max_bytes,
+            "dead-letter file rotated after exceeding max size"
+        );
+    }
+
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| anyhow!("cannot open dead-letter file '{}': {}", path.display(), e))?;
+    file.write_all(line.as_bytes())
+        .map_err(|e| anyhow!("cannot write dead-letter file '{}': {}", path.display(), e))?;
+    Ok(())
+}
+
+/// Path used when rotating `path`: `<path>.1`.
+fn rotated_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".1");
+    PathBuf::from(name)
+}
+
+/// Read every dead-letter record from `path`, skipping blank lines (Issue #634).
+pub fn read_dead_letters(path: &Path) -> Result<Vec<DeadLetterRecord>> {
+    let contents = fs::read_to_string(path)
+        .map_err(|e| anyhow!("cannot read dead-letter file '{}': {}", path.display(), e))?;
+    let mut records = Vec::new();
+    for (idx, line) in contents.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let record: DeadLetterRecord = serde_json::from_str(trimmed).map_err(|e| {
+            anyhow!(
+                "invalid dead-letter record at {}:{}: {}",
+                path.display(),
+                idx + 1,
+                e
+            )
+        })?;
+        records.push(record);
+    }
+    Ok(records)
+}
+
+/// Atomically rewrite `path` with only the records for which `keep` returns
+/// `true` (Issue #634). Used by replay to remove successfully replayed lines.
+pub fn rewrite_dead_letters<F>(path: &Path, keep: F) -> Result<usize>
+where
+    F: Fn(&DeadLetterRecord) -> bool,
+{
+    let records = read_dead_letters(path)?;
+    let mut kept = Vec::new();
+    let mut removed = 0usize;
+    for record in records {
+        if keep(&record) {
+            kept.push(record);
+        } else {
+            removed += 1;
+        }
+    }
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp_path = PathBuf::from(tmp);
+    {
+        let mut file = fs::File::create(&tmp_path)
+            .map_err(|e| anyhow!("cannot create '{}': {}", tmp_path.display(), e))?;
+        for record in &kept {
+            let mut line = serde_json::to_string(record)?;
+            line.push('\n');
+            file.write_all(line.as_bytes())
+                .map_err(|e| anyhow!("cannot write '{}': {}", tmp_path.display(), e))?;
+        }
+        file.sync_all().ok();
+    }
+    fs::rename(&tmp_path, path).map_err(|e| {
+        anyhow!(
+            "cannot replace dead-letter file '{}' with '{}': {}",
+            path.display(),
+            tmp_path.display(),
+            e
+        )
+    })?;
+    Ok(removed)
+}
+
+/// Replay a single dead-letter record by re-sending its payload to `url`
+/// (Issue #634). Returns the delivery result on success.
+pub async fn replay_dead_letter(
+    client: &Client,
+    record: &DeadLetterRecord,
+    url_override: Option<&str>,
+    secret: Option<&str>,
+) -> Result<DeliveryResult> {
+    let url = url_override.unwrap_or(&record.url);
+    send_webhook(client, url, &record.payload, secret, dummy_shutdown()).await
+}
 
 /// Bounded, structured timing evidence for a delivery that failed permanently
 /// (Issue #736). Emitted on the terminal failure log line so support can
@@ -251,6 +496,33 @@ pub struct DeliveryResult {
 /// incident/correlation id (Issue #744).
 pub const RECEIVER_ID_HEADER: &str = "X-TxWatch-Receiver-Id";
 
+/// Request header carrying the poll-cycle correlation id (Issue #660).
+///
+/// The value identifies the poll cycle that produced the alert, so a receiver
+/// can correlate deliveries that were fired by the same cycle. It is stable
+/// per cycle, not per delivery: retries and batched POSTs from the same cycle
+/// carry the same value.
+pub const CYCLE_ID_HEADER: &str = "X-TxWatch-Cycle-Id";
+
+/// Maximum length (in characters) accepted for a cycle correlation id
+/// (Issue #660). Longer values are rejected.
+pub const MAX_CYCLE_ID_LEN: usize = 128;
+
+/// Validate and normalize a candidate cycle correlation id (Issue #660).
+///
+/// Trims surrounding whitespace and rejects empty values, values longer than
+/// [`MAX_CYCLE_ID_LEN`] characters, and values containing control characters.
+fn normalize_cycle_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_CYCLE_ID_LEN {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 /// Maximum length (in characters) accepted for a receiver-supplied id
 /// (Issue #744). Longer values are rejected.
 pub const MAX_RECEIVER_ID_LEN: usize = 256;
@@ -310,6 +582,8 @@ pub struct HttpClientSettings {
     pub tcp_keepalive: Option<Duration>,
     /// Per-request timeout for webhook deliveries.
     pub timeout: Duration,
+    /// Validated DNS results for configured webhook hosts.
+    pub dns_overrides: HashMap<String, Vec<SocketAddr>>,
 }
 
 impl Default for HttpClientSettings {
@@ -319,6 +593,7 @@ impl Default for HttpClientSettings {
             pool_max_idle_per_host: 10,
             tcp_keepalive: Some(Duration::from_secs(60)),
             timeout: Duration::from_secs(DEFAULT_WEBHOOK_TIMEOUT_SECS),
+            dns_overrides: HashMap::new(),
         }
     }
 }
@@ -337,6 +612,9 @@ impl HttpClientSettings {
             .pool_max_idle_per_host(self.pool_max_idle_per_host);
         if let Some(keepalive) = self.tcp_keepalive {
             builder = builder.tcp_keepalive(keepalive);
+        }
+        for (domain, addresses) in &self.dns_overrides {
+            builder = builder.resolve_to_addrs(domain, addresses);
         }
         builder
     }
@@ -607,7 +885,29 @@ pub async fn send_webhook(
     secret:   Option<&str>,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
-    send_webhook_with_backoff(client, url, payload, secret, RETRY_BASE_DELAY, shutdown).await
+    send_webhook_with_cycle_id(client, url, payload, secret, None, shutdown).await
+}
+
+/// Like [`send_webhook`], but attaches an optional poll-cycle correlation id
+/// (Issue #660) as the `X-TxWatch-Cycle-Id` header on every attempt.
+pub async fn send_webhook_with_cycle_id(
+    client:   &Client,
+    url:      &str,
+    payload:  &AlertPayload,
+    secret:   Option<&str>,
+    cycle_id: Option<&str>,
+    shutdown: oneshot::Receiver<()>,
+) -> Result<DeliveryResult> {
+    send_webhook_with_backoff_and_cycle_id(
+        client,
+        url,
+        payload,
+        secret,
+        RETRY_BASE_DELAY,
+        cycle_id,
+        shutdown,
+    )
+    .await
 }
 
 /// Deliver an alert with per-contract HTTP headers. Use a redirect-disabled webhook client.
@@ -620,6 +920,24 @@ pub async fn send_webhook_with_headers(
     compress: bool,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
+    send_webhook_with_headers_and_cycle_id(
+        client, url, payload, secret, headers, compress, None, shutdown,
+    )
+    .await
+}
+
+/// Like [`send_webhook_with_headers`], but attaches an optional poll-cycle
+/// correlation id (Issue #660) as the `X-TxWatch-Cycle-Id` header.
+pub async fn send_webhook_with_headers_and_cycle_id(
+    client: &Client,
+    url: &str,
+    payload: &AlertPayload,
+    secret: Option<&str>,
+    headers: &HashMap<String, String>,
+    compress: bool,
+    cycle_id: Option<&str>,
+    shutdown: oneshot::Receiver<()>,
+) -> Result<DeliveryResult> {
     txwatch_config::validate_webhook_headers(headers)?;
     let mut fields = HeaderMap::new();
     for (name, value) in headers {
@@ -628,7 +946,18 @@ pub async fn send_webhook_with_headers(
         value.set_sensitive(true);
         fields.insert(name, value);
     }
-    send_webhook_with_backoff_opts(client, url, payload, secret, compress, fields, RETRY_BASE_DELAY, shutdown).await
+    send_webhook_with_backoff_opts(
+        client,
+        url,
+        payload,
+        secret,
+        compress,
+        fields,
+        RETRY_BASE_DELAY,
+        cycle_id,
+        shutdown,
+    )
+    .await
 }
 
 /// Convenience wrapper around [`send_webhook`] for one-shot callers that have no
@@ -656,10 +985,41 @@ async fn send_webhook_with_backoff(
     payload:       &AlertPayload,
     secret:        Option<&str>,
     backoff_base:  Duration,
-    mut shutdown:  oneshot::Receiver<()>,
+    shutdown:      oneshot::Receiver<()>,
+) -> Result<DeliveryResult> {
+    send_webhook_with_backoff_and_cycle_id(
+        client,
+        url,
+        payload,
+        secret,
+        backoff_base,
+        None,
+        shutdown,
+    )
+    .await
+}
+
+/// Internal variant of [`send_webhook_with_backoff`] that carries an optional
+/// poll-cycle correlation id (Issue #660).
+async fn send_webhook_with_backoff_and_cycle_id(
+    client:        &Client,
+    url:           &str,
+    payload:       &AlertPayload,
+    secret:        Option<&str>,
+    backoff_base:  Duration,
+    cycle_id:      Option<&str>,
+    shutdown:      oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
     send_webhook_with_backoff_opts(
-        client, url, payload, secret, false, HeaderMap::new(), backoff_base, shutdown,
+        client,
+        url,
+        payload,
+        secret,
+        false,
+        HeaderMap::new(),
+        backoff_base,
+        cycle_id,
+        shutdown,
     )
     .await
 }
@@ -685,13 +1045,46 @@ async fn send_webhook_with_backoff_opts(
     compress:      bool,
     headers:       HeaderMap,
     backoff_base:  Duration,
+    cycle_id:      Option<&str>,
+    mut shutdown:  oneshot::Receiver<()>,
+) -> Result<DeliveryResult> {
+    send_webhook_with_backoff_opts_dlq(
+        client,
+        url,
+        payload,
+        secret,
+        compress,
+        headers,
+        backoff_base,
+        &DeadLetterConfig::disabled(),
+        shutdown,
+    )
+    .await
+}
+
+/// Core delivery loop with dead-letter support (Issue #634).
+///
+/// When `dead_letter` is enabled and the delivery exhausts [`MAX_RETRIES`], one
+/// JSONL record is appended to the configured dead-letter file before the
+/// error is returned.
+#[allow(clippy::too_many_arguments)]
+async fn send_webhook_with_backoff_opts_dlq(
+    client:        &Client,
+    url:           &str,
+    payload:       &AlertPayload,
+    secret:        Option<&str>,
+    compress:      bool,
+    headers:       HeaderMap,
+    backoff_base:  Duration,
+    dead_letter:   &DeadLetterConfig,
     mut shutdown:  oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
     let span = span!(
         Level::INFO,
         "send_webhook",
         contract = %payload.label,
-        rule     = %payload.rule_triggered
+        rule     = %payload.rule_triggered,
+        cycle_id = normalized_cycle_id.as_deref().unwrap_or("")
     );
     let _enter = span.enter();
 
@@ -705,6 +1098,7 @@ async fn send_webhook_with_backoff_opts(
     };
     let mut last_err: Option<anyhow::Error> = None;
     let mut schedule = AttemptSchedule::default();
+    let first_attempt_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
 
     for attempt in 1..=MAX_RETRIES {
         schedule.record_start();
@@ -725,6 +1119,10 @@ async fn send_webhook_with_backoff_opts(
             .header("X-TxWatch-Version", env!("CARGO_PKG_VERSION"))
             .header("X-TxWatch-Idempotency-Key", idempotency_key)
             .body(body.clone());
+
+        if let Some(ref cid) = normalized_cycle_id {
+            req = req.header(CYCLE_ID_HEADER, cid);
+        }
 
         if compress {
             req = req.header("Content-Encoding", "gzip");
@@ -865,6 +1263,25 @@ async fn send_webhook_with_backoff_opts(
         "webhook delivery failed permanently: {}",
         err
     );
+
+    if dead_letter.is_enabled() {
+        let record = DeadLetterRecord {
+            payload: payload.clone(),
+            url: url.to_string(),
+            contract_id: payload.contract_id.clone(),
+            first_attempt_iso,
+            attempts: schedule.starts.len() as u32,
+            last_error: err.to_string(),
+        };
+        if let Err(dlq_err) = append_dead_letter(dead_letter, &record) {
+            error!(
+                url   = %url,
+                error = %dlq_err,
+                "failed to write dead-letter record"
+            );
+        }
+    }
+
     Err(err)
 }
 
@@ -906,7 +1323,29 @@ pub async fn send_batched_webhook(
     secret:   Option<&str>,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
-    send_batched_webhook_with_backoff(client, url, batch, secret, RETRY_BASE_DELAY, shutdown).await
+    send_batched_webhook_with_cycle_id(client, url, batch, secret, None, shutdown).await
+}
+
+/// Like [`send_batched_webhook`], but attaches an optional poll-cycle
+/// correlation id (Issue #660) as the `X-TxWatch-Cycle-Id` header.
+pub async fn send_batched_webhook_with_cycle_id(
+    client:   &Client,
+    url:      &str,
+    batch:    &BatchedAlertPayload,
+    secret:   Option<&str>,
+    cycle_id: Option<&str>,
+    shutdown: oneshot::Receiver<()>,
+) -> Result<DeliveryResult> {
+    send_batched_webhook_with_backoff(
+        client,
+        url,
+        batch,
+        secret,
+        RETRY_BASE_DELAY,
+        cycle_id,
+        shutdown,
+    )
+    .await
 }
 
 /// Internal variant of [`send_batched_webhook`] accepting a custom backoff base.
@@ -916,13 +1355,16 @@ async fn send_batched_webhook_with_backoff(
     batch:        &BatchedAlertPayload,
     secret:       Option<&str>,
     backoff_base: Duration,
+    cycle_id:     Option<&str>,
     mut shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
+    let normalized_cycle_id = cycle_id.and_then(normalize_cycle_id);
     let span = span!(
         Level::INFO,
         "send_batched_webhook",
         tx         = %batch.transaction_hash,
-        rule_count = batch.rule_count
+        rule_count = batch.rule_count,
+        cycle_id   = normalized_cycle_id.as_deref().unwrap_or("")
     );
     let _enter = span.enter();
 
@@ -946,6 +1388,10 @@ async fn send_batched_webhook_with_backoff(
             .header("X-TxWatch-Idempotency-Key", idempotency_key)
             .header("X-TxWatch-Batched", "true")
             .body(body.clone());
+
+        if let Some(ref cid) = normalized_cycle_id {
+            req = req.header(CYCLE_ID_HEADER, cid);
+        }
 
         if let Some(s) = secret {
             let mut mac = Hmac::<Sha256>::new_from_slice(s.as_bytes())
@@ -1168,6 +1614,30 @@ pub(crate) async fn send_webhook_with_backoff_test(
     send_webhook_with_backoff(client, url, payload, secret, backoff_base, rx).await
 }
 
+/// Test-only: call the delivery loop with a custom backoff base and cycle id.
+#[cfg(test)]
+pub(crate) async fn send_webhook_with_cycle_id_test(
+    client:       &Client,
+    url:          &str,
+    payload:      &AlertPayload,
+    secret:       Option<&str>,
+    cycle_id:     Option<&str>,
+    backoff_base: Duration,
+) -> Result<DeliveryResult> {
+    let (_tx, rx) = oneshot::channel();
+    std::mem::forget(_tx);
+    send_webhook_with_backoff_and_cycle_id(
+        client,
+        url,
+        payload,
+        secret,
+        backoff_base,
+        cycle_id,
+        rx,
+    )
+    .await
+}
+
 /// Test-only: call the compression-aware delivery loop with a custom backoff base.
 #[cfg(test)]
 pub(crate) async fn send_webhook_with_compression_test(
@@ -1180,7 +1650,45 @@ pub(crate) async fn send_webhook_with_compression_test(
 ) -> Result<DeliveryResult> {
     let (_tx, rx) = oneshot::channel();
     std::mem::forget(_tx);
-    send_webhook_with_backoff_opts(client, url, payload, secret, compress, HeaderMap::new(), backoff_base, rx).await
+    send_webhook_with_backoff_opts(
+        client,
+        url,
+        payload,
+        secret,
+        compress,
+        HeaderMap::new(),
+        backoff_base,
+        None,
+        rx,
+    )
+    .await
+}
+
+/// Test-only: call the compression-aware delivery loop with dead-letter config.
+#[cfg(test)]
+pub(crate) async fn send_webhook_with_dead_letter_test(
+    client:       &Client,
+    url:          &str,
+    payload:      &AlertPayload,
+    secret:       Option<&str>,
+    compress:     bool,
+    backoff_base: Duration,
+    dead_letter:  &DeadLetterConfig,
+) -> Result<DeliveryResult> {
+    let (_tx, rx) = oneshot::channel();
+    std::mem::forget(_tx);
+    send_webhook_with_backoff_opts_dlq(
+        client,
+        url,
+        payload,
+        secret,
+        compress,
+        HeaderMap::new(),
+        backoff_base,
+        dead_letter,
+        rx,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1453,7 +1961,7 @@ mod tests {
     }
 
     fn sample_payload() -> AlertPayload {
-        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
         AlertPayload {
             label:               "Test Contract".into(),
             contract_id:         contract_id.into(),
@@ -2438,6 +2946,169 @@ mod tests {
             &batch_req.body,
             batch_sig
         ));
+    }
+
+    /// Issue #628: the HMAC signature covers the uncompressed JSON body for
+    /// both compressed and uncompressed deliveries. A receiver must decompress
+    /// a `Content-Encoding: gzip` body before verifying.
+    #[tokio::test]
+    async fn signature_verifies_against_uncompressed_body_for_both_encodings() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let secret = "hmac-contract-secret";
+        let payload = sample_payload();
+        let expected_json = serde_json::to_string(&payload).unwrap();
+
+        for compress in [false, true] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/hook"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = build_client().unwrap();
+            let url = format!("{}/hook", server.uri());
+            send_webhook_with_compression_test(
+                &client,
+                &url,
+                &payload,
+                Some(secret),
+                compress,
+                Duration::ZERO,
+            )
+            .await
+            .expect("delivery should succeed");
+
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            let req = &requests[0];
+
+            // Receiver-side verification: decompress first when gzip is used.
+            let uncompressed: Vec<u8> = if compress {
+                assert_eq!(
+                    req.headers.get("content-encoding").unwrap(),
+                    "gzip",
+                    "compressed delivery must advertise gzip"
+                );
+                let mut decoder = GzDecoder::new(req.body.as_slice());
+                let mut out = Vec::new();
+                decoder.read_to_end(&mut out).unwrap();
+                out
+            } else {
+                assert!(
+                    !req.headers.contains_key("content-encoding"),
+                    "uncompressed delivery must not set Content-Encoding"
+                );
+                req.body.clone()
+            };
+
+            assert_eq!(
+                String::from_utf8(uncompressed.clone()).unwrap(),
+                expected_json,
+                "decompressed body must equal the serialized payload"
+            );
+
+            let sig = req
+                .headers
+                .get("x-txwatch-signature")
+                .expect("signature header must be present")
+                .to_str()
+                .unwrap();
+            assert!(
+                verify_signature_constant_time(secret.as_bytes(), &uncompressed, sig),
+                "signature must verify against the uncompressed body (compress={})",
+                compress
+            );
+            // Verifying against the raw (possibly compressed) wire bytes must fail
+            // when compression is enabled, proving the decompress-first contract.
+            if compress {
+                assert!(
+                    !verify_signature_constant_time(secret.as_bytes(), &req.body, sig),
+                    "signature must not verify against the compressed wire bytes"
+                );
+            }
+        }
+    }
+
+    /// Issue #634: a permanent failure writes exactly one JSONL line with the
+    /// full payload to the configured dead-letter file.
+    #[tokio::test]
+    async fn permanent_failure_writes_one_dead_letter_line() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let dir = TempDir::new();
+        let dlq_path = dir.path.join("dead-letter.jsonl");
+        let config = DeadLetterConfig::new(&dlq_path);
+
+        let payload = sample_payload();
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let result = send_webhook_with_dead_letter_test(
+            &client,
+            &url,
+            &payload,
+            None,
+            false,
+            Duration::ZERO,
+            &config,
+        )
+        .await;
+        assert!(result.is_err(), "persistent 500 must fail permanently");
+
+        let contents = fs::read_to_string(&dlq_path).expect("dead-letter file must exist");
+        let lines: Vec<&str> = contents.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 1, "exactly one JSONL line must be written");
+
+        let record: DeadLetterRecord = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(record.url, url);
+        assert_eq!(record.contract_id, payload.contract_id);
+        assert_eq!(record.attempts, MAX_RETRIES);
+        assert!(record.last_error.contains("500"));
+        assert!(!record.first_attempt_iso.is_empty());
+        assert_eq!(
+            serde_json::to_value(&record.payload).unwrap(),
+            serde_json::to_value(&payload).unwrap(),
+            "dead-letter record must carry the full payload"
+        );
+
+        // Reading back through the helper yields the same record.
+        let records = read_dead_letters(&dlq_path).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].contract_id, payload.contract_id);
+    }
+
+    /// Issue #634: the dead-letter file rotates once it would exceed max_bytes.
+    #[test]
+    fn dead_letter_file_rotates_beyond_max_bytes() {
+        let dir = TempDir::new();
+        let dlq_path = dir.path.join("dead-letter.jsonl");
+        let config = DeadLetterConfig::new(&dlq_path).with_max_bytes(64);
+
+        let payload = sample_payload();
+        let record = DeadLetterRecord {
+            payload: payload.clone(),
+            url: "https://example.com/hook".into(),
+            contract_id: payload.contract_id.clone(),
+            first_attempt_iso: "2024-01-01T00:00:00Z".into(),
+            attempts: MAX_RETRIES,
+            last_error: "HTTP 500".into(),
+        };
+
+        append_dead_letter(&config, &record).unwrap();
+        append_dead_letter(&config, &record).unwrap();
+
+        let rotated = rotated_path(&dlq_path);
+        assert!(rotated.exists(), "previous file must be rotated to .1");
+        assert_eq!(read_dead_letters(&dlq_path).unwrap().len(), 1);
+        assert_eq!(read_dead_letters(&rotated).unwrap().len(), 1);
     }
 
     #[tokio::test]

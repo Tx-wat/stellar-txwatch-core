@@ -125,6 +125,17 @@ jobs:
         # config schema (missing/unknown fields).
         run: cargo run -- --config config/example.toml validate
 
+      - name: Golden payload fixture diff test
+        # Serialises a constructed AlertPayload per AlertRule variant and diffs
+        # it field-by-field against the committed fixtures in
+        # crates/rules/tests/fixtures/, enforcing exact key sets.
+        run: cargo test --locked -p txwatch-rules --test golden_payload
+
+      - name: Cross-check payload fixtures against docs tables
+        # Fails if the README webhook payload table / docs/alert-rules.md fields
+        # table and the serde keys in the golden fixtures diverge.
+        run: ./scripts/check-payload-docs.sh
+
   # ── Config schema ───────────────────────────────────────────────────────────
   config-schema:
     name: Config schema and drift check
@@ -151,6 +162,22 @@ jobs:
         # The snapshot test compares the generated schema with config/schema.json.
         # Run only the config crate so this check is independent of the poller.
         run: cargo test --locked -p txwatch-config --test schema
+
+      - name: Verify committed config/schema.json matches `txwatch schema`
+        # Regenerates the schema from the CLI and fails if the committed file
+        # has drifted. Fix locally with `make schema` and commit the result.
+        run: |
+          set -euo pipefail
+          cargo build --locked -p txwatch
+          ./target/debug/txwatch schema > /tmp/schema.json
+          if ! diff -u config/schema.json /tmp/schema.json > /tmp/schema.diff; then
+            echo "::error::config/schema.json is out of date with \`txwatch schema\` output."
+            cat /tmp/schema.diff
+            echo "Run \`make schema\` locally and commit the regenerated config/schema.json."
+            exit 1
+          fi
+          echo "config/schema.json is up to date."
+=======
 
   # ── Secret placeholder lint ─────────────────────────────────────────────────
   secret-lint:
@@ -395,6 +422,70 @@ jobs:
           echo "Add an entry under '## [Unreleased]' in CHANGELOG.md,"
           echo "or apply the 'skip-changelog' label if no entry is warranted."
           exit 1
+
+  # ── Semver checks ───────────────────────────────────────────────────────────
+  semver-checks:
+    name: Semver checks (cargo-semver-checks)
+    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-semver-${{ hashFiles('**/Cargo.lock') }}-${{ hashFiles('rust-toolchain*') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-semver-
+
+      - name: Install cargo-semver-checks
+        run: cargo install cargo-semver-checks --locked
+
+      - name: Run cargo-semver-checks
+        env:
+          PR_LABELS: ${{ join(github.event.pull_request.labels.*.name, ',') }}
+        run: |
+          set -euo pipefail
+
+          # Baseline: latest tag, falling back to the current main commit on
+          # the first run when no tags exist yet.
+          baseline=$(git describe --tags --abbrev=0 2>/dev/null || true)
+          if [ -z "$baseline" ]; then
+            baseline=$(git rev-parse HEAD)
+            echo "::notice::No tags found; using current main ($baseline) as baseline."
+          fi
+          echo "Semver baseline: $baseline"
+
+          set +e
+          cargo semver-checks --baseline-rev "$baseline" --all-features 2>&1 | tee semver-report.txt
+          status=${PIPESTATUS[0]}
+          set -e
+
+          if [ "$status" -ne 0 ]; then
+            if printf '%s\n' "$PR_LABELS" | tr ',' '\n' | grep -qx 'breaking-approved'; then
+              echo "::warning::Breaking API changes detected but PR is labelled 'breaking-approved'; not failing."
+            else
+              echo "::error::Breaking API changes detected. Label the PR 'breaking-approved' if intentional."
+              exit "$status"
+            fi
+          fi
+
+      - name: Upload semver report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semver-checks-report
+          path: semver-report.txt
+          retention-days: 7
 
   # ── Cross-compilation ───────────────────────────────────────────────────────
   cross-compile-aarch64:

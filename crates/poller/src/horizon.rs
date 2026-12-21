@@ -1,7 +1,8 @@
-//! Horizon client and contract polling.
+//! Horizon client and contract polling (DEAD CODE - not currently used).
 //!
-//! Provides a thin wrapper around the Horizon REST API used by the poller to
-//! fetch contract events and advance a cursor.
+//! This module contains experimental/alternative implementations of Horizon
+//! integration patterns. The active implementations are in lib.rs.
+//! Future refactorings may consolidate these approaches.
 
 use anyhow::Result;
 use serde::Deserialize;
@@ -14,18 +15,6 @@ pub struct TransactionRecord {
     pub paging_token: String,
 }
 
-/// A page of transactions returned by Horizon.
-#[derive(Debug, Clone, Deserialize)]
-pub struct TransactionPage {
-    #[serde(rename = "_embedded")]
-    pub embedded: EmbeddedRecords,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct EmbeddedRecords {
-    pub records: Vec<TransactionRecord>,
-}
-
 /// Result of a single `poll_contract` invocation.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PollResult {
@@ -36,19 +25,8 @@ pub struct PollResult {
 
 // ── Transactions endpoint ─────────────────────────────────────────────────────
 
-/// A Horizon transaction record that may include inline operations returned
-/// when the `join=operations` query parameter is used.
-#[derive(Deserialize)]
-pub(crate) struct HorizonTransactionWithOps {
-    /// The transaction record. `source_account` is captured on
-    /// `HorizonTransaction` itself (via `#[serde(rename = "source_account")]`),
-    /// and `#[serde(flatten)]` passes it through unchanged here.
-    #[serde(flatten)]
-    pub tx: HorizonTransaction,
-    /// Inline operations embedded by Horizon when `join=operations` is used.
-    #[serde(default)]
-    pub operations: Vec<HorizonOperation>,
-}
+// NOTE: HorizonTransactionWithOps and pagination types are defined in lib.rs
+// to serve as the canonical wire format. This module should not duplicate them.
 
 /// Per-status-code counters backing the `txwatch_horizon_errors_total` metric.
 ///
@@ -143,23 +121,6 @@ impl std::fmt::Display for HorizonStatusError {
 
 impl std::error::Error for HorizonStatusError {}
 
-/// Poll a contract for new transactions, advancing the cursor only when new
-/// records are present.
-pub fn poll_contract<C: HorizonClient>(
-    client: &C,
-    cursor: Option<&str>,
-) -> Result<PollResult> {
-    let page = fetch_page(client, cursor)?;
-    let records = page.embedded.records;
-
-    if records.is_empty() {
-        return Ok(PollResult {
-            transactions: 0,
-            alerts: 0,
-            cursor: cursor.map(|c| c.to_string()),
-        });
-    }
-
 // ── Horizon URL resolution ────────────────────────────────────────────────────
 
 /// Resolve the effective Horizon base URL for a contract.
@@ -178,83 +139,9 @@ pub(crate) fn resolve_horizon_url<'a>(
     }
 }
 
-// ── Startup connectivity check ────────────────────────────────────────────────
-
-    Ok(PollResult {
-        transactions: records.len(),
-        alerts: records.len(),
-        cursor: new_cursor,
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    struct MockHorizon {
-        page: TransactionPage,
-    }
-
-    impl HorizonClient for MockHorizon {
-        fn fetch_transactions(&self, _cursor: Option<&str>) -> Result<TransactionPage> {
-            Ok(self.page.clone())
-        }
-    }
-
-    struct FailingHorizon {
-        status_code: u16,
-    }
-
-    impl HorizonClient for FailingHorizon {
-        fn fetch_transactions(&self, _cursor: Option<&str>) -> Result<TransactionPage> {
-            Err(HorizonStatusError {
-                status_code: self.status_code,
-            }
-            .into())
-        }
-    }
-
-    fn empty_page() -> TransactionPage {
-        TransactionPage {
-            embedded: EmbeddedRecords { records: vec![] },
-        }
-    }
-
-    #[test]
-    fn poll_contract_empty_page_does_not_advance_cursor() {
-        let client = MockHorizon { page: empty_page() };
-        let initial_cursor = Some("cursor-123");
-
-        let result = poll_contract(&client, initial_cursor).expect("poll should succeed");
-
-        assert_eq!(result.transactions, 0, "expected 0 transactions");
-        assert_eq!(result.alerts, 0, "expected 0 alerts");
-        assert_eq!(
-            result.cursor.as_deref(),
-            initial_cursor,
-            "cursor must not advance on an empty page"
-        );
-    }
-
-    #[test]
-    fn poll_contract_empty_page_with_no_cursor_stays_none() {
-        let client = MockHorizon { page: empty_page() };
-
-        let result = poll_contract(&client, None).expect("poll should succeed");
-
-        assert_eq!(result.transactions, 0);
-        assert_eq!(result.alerts, 0);
-        assert_eq!(result.cursor, None, "cursor must remain unset");
-    }
-
-    #[test]
-    fn fetch_page_increments_error_counter_by_status_code() {
-        let before = horizon_errors_total(500);
-        let client = FailingHorizon { status_code: 500 };
-
-        assert!(fetch_page(&client, None).is_err());
-        assert_eq!(horizon_errors_total(500), before + 1);
-    }
 
     #[test]
     fn resolve_prefers_contract_override() {

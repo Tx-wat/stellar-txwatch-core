@@ -196,7 +196,7 @@ threshold_xlm = 100.0
 horizon_url = "https://private-horizon.example.com"
 
 [[contracts]]
-contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+contract_id = "CAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQMCJB"
 threshold_xlm = 50.0
 "#;
     let cfg = AppConfig::from_str(toml).expect("config should parse");

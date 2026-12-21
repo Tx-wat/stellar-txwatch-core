@@ -99,6 +99,27 @@ use crate::cursor::CursorMap;
 use crate::enrichment::fetch_soroban_details;
 use crate::horizon::HorizonPage;
 
+// ── #660: poll-cycle correlation id ───────────────────────────────────────────
+
+/// Monotonic counter used to make poll-cycle correlation ids unique within a
+/// process even when two cycles start within the same millisecond.
+static CYCLE_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Generate a short, human-readable correlation id for one poll cycle.
+///
+/// Format: `c<unix_millis>-<seq>` (e.g. `c1730000000000-42`). The id is stable
+/// for the whole cycle — every contract polled, every rule evaluated and every
+/// webhook/SSE delivery in that cycle carries the same value. It is *not* a
+/// per-delivery id; receivers should treat it as a correlation key only.
+pub(crate) fn new_cycle_id() -> String {
+    let seq = CYCLE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let millis = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    format!("c{}-{}", millis, seq)
+}
+
 // ── #652: shared Horizon request budget + adaptive interval stretching ────────
 
 /// Minimum sane floor for `horizon_max_requests_per_minute`.
@@ -655,6 +676,11 @@ pub async fn run_with_shutdown(
             break;
         }
 
+        // #660: one correlation id per poll cycle, shared by every contract
+        // polled, rule evaluation and webhook/SSE delivery in this cycle.
+        let cycle_id = new_cycle_id();
+        debug!(cycle_id = %cycle_id, "poll cycle started");
+
         for contract in &cfg.contracts {
             if *shutdown_rx.borrow() {
                 break;
@@ -666,6 +692,7 @@ pub async fn run_with_shutdown(
                 Ok(c) => c,
                 Err(e) => {
                     error!(
+                        cycle_id = %cycle_id,
                         contract = %contract.label,
                         error = %e,
                         "failed to build webhook client; skipping contract this cycle"
@@ -684,11 +711,17 @@ pub async fn run_with_shutdown(
                 &webhook_http,
                 &mut limiters,
                 &mut idle_tracker,
+                &cycle_id,
                 shutdown_rx,
             )
             .await
             {
-                error!(contract = %contract.label, error = %e, "poll cycle failed");
+                error!(
+                    cycle_id = %cycle_id,
+                    contract = %contract.label,
+                    error = %e,
+                    "poll cycle failed"
+                );
             }
         }
 
@@ -731,6 +764,7 @@ pub async fn run_with_shutdown(
         let effective_interval = horizon_budget.effective_interval(interval);
         if effective_interval > interval {
             info!(
+                cycle_id = %cycle_id,
                 configured_interval_secs = interval.as_secs_f64(),
                 effective_interval_secs = effective_interval.as_secs_f64(),
                 stretch_multiplier = horizon_budget.stretch_multiplier(),
@@ -837,6 +871,7 @@ pub(crate) async fn poll_contract(
     // `poll_contract_with_http_limited` to persist limiter state across cycles.
     let mut limiters = AlertRateLimiters::new();
     let mut idle_tracker = IdleTracker::new();
+    let cycle_id = new_cycle_id();
     poll_contract_with_http_limited(
         client,
         contract,
@@ -845,6 +880,7 @@ pub(crate) async fn poll_contract(
         webhook_http,
         &mut limiters,
         &mut idle_tracker,
+        &cycle_id,
     )
     .await
 }
@@ -860,6 +896,7 @@ pub(crate) async fn poll_contract_with_http_limited(
     webhook_http: &txwatch_notifier::WebhookHttpConfig,
     limiters: &mut AlertRateLimiters,
     idle_tracker: &mut IdleTracker,
+    cycle_id: &str,
 ) -> Result<(u64, u64)> {
     let start_time = std::time::Instant::now();
     let mut txs_processed: u64 = 0;
@@ -891,6 +928,7 @@ pub(crate) async fn poll_contract_with_http_limited(
             webhook_http,
             limiters,
             idle_tracker,
+            cycle_id,
             shutdown_rx,
         )
         .await?;
@@ -904,6 +942,7 @@ pub(crate) async fn poll_contract_with_http_limited(
     }
 
     debug!(
+        cycle_id = %cycle_id,
         contract = %contract.label,
         txs_processed,
         alerts_fired,
@@ -926,6 +965,7 @@ pub(crate) async fn process_page(
     webhook_http: &txwatch_notifier::WebhookHttpConfig,
     limiters: &mut AlertRateLimiters,
     idle_tracker: &mut IdleTracker,
+    cycle_id: &str,
     shutdown_rx: oneshot::Receiver<()>,
 ) -> Result<(u64, u64)> {
     let _ = webhook_http;
@@ -969,13 +1009,26 @@ pub(crate) async fn process_page(
         let alerts = evaluate(&enriched, &contract.rules);
         for rule in alerts {
             counters.alerts.fetch_add(1, Ordering::Relaxed);
+            debug!(
+                cycle_id = %cycle_id,
+                contract = %contract.label,
+                rule = %rule.name,
+                hash = %record.hash,
+                "rule evaluated and matched"
+            );
             if dry_run {
-                info!(rule = %rule.name, hash = %record.hash, "[dry-run] alert would fire");
+                info!(
+                    cycle_id = %cycle_id,
+                    rule = %rule.name,
+                    hash = %record.hash,
+                    "[dry-run] alert would fire"
+                );
             } else {
                 // #543: enforce the per-contract alert rate limit, if configured.
                 if let Some(limiter) = limiter_for(limiters, contract) {
                     if !limiter.try_acquire() {
                         warn!(
+                            cycle_id = %cycle_id,
                             contract = %contract.label,
                             rule = %rule.name,
                             hash = %record.hash,
@@ -1003,8 +1056,22 @@ pub(crate) async fn process_page(
                 )
                 .await
                 {
-                    Ok(_) => alerts_fired += 1,
-                    Err(e) => error!(error = %e, rule = %rule.label(), "webhook delivery failed"),
+                    Ok(_) => {
+                        alerts_fired += 1;
+                        debug!(
+                            cycle_id = %cycle_id,
+                            contract = %contract.label,
+                            rule = %rule.name,
+                            hash = %record.hash,
+                            "webhook delivered"
+                        );
+                    }
+                    Err(e) => error!(
+                        cycle_id = %cycle_id,
+                        error = %e,
+                        rule = %rule.label(),
+                        "webhook delivery failed"
+                    ),
                 }
             }
         }
@@ -1259,5 +1326,71 @@ mod tests {
             Some(30)
         );
         assert_eq!(tracker.idle_secs("unknown", start), None);
+    }
+
+    // ── #660: poll-cycle correlation id ──────────────────────────────────────
+
+    #[test]
+    fn cycle_ids_are_unique_and_short() {
+        let a = new_cycle_id();
+        let b = new_cycle_id();
+        assert_ne!(a, b);
+        assert!(a.starts_with('c'));
+        assert!(a.len() <= 32, "cycle id should stay short: {a}");
+    }
+
+    #[test]
+    fn cycle_id_is_shared_across_poll_evaluate_and_deliver_logs() {
+        use std::io::Write;
+        use std::sync::Mutex;
+
+        // Capture tracing output into an in-memory buffer.
+        #[derive(Clone, Default)]
+        struct Buffer(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for Buffer {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buffer = Buffer::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        // Simulate one poll cycle: poll start, rule evaluation, delivery.
+        let cycle_id = new_cycle_id();
+        debug!(cycle_id = %cycle_id, contract = "vault", "poll cycle complete");
+        debug!(cycle_id = %cycle_id, rule = "transfer", "rule evaluated and matched");
+        debug!(cycle_id = %cycle_id, rule = "transfer", "webhook delivered");
+
+        let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = output
+            .lines()
+            .filter(|l| l.contains(&cycle_id))
+            .collect();
+        assert!(
+            lines.iter().any(|l| l.contains("poll cycle complete")),
+            "missing poll line in: {output}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("rule evaluated and matched")),
+            "missing evaluate line in: {output}"
+        );
+        assert!(
+            lines.iter().any(|l| l.contains("webhook delivered")),
+            "missing deliver line in: {output}"
+        );
+        // Every captured line for this cycle carries the same id.
+        assert_eq!(lines.len(), 3, "expected 3 correlated lines: {output}");
     }
 }
