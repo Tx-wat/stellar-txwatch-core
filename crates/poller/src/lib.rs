@@ -98,6 +98,8 @@ pub use cursor::{ContractState, CursorMap};
 
 // ── Optional Prometheus metrics ───────────────────────────────────────────────
 
+pub mod cursor;
+
 #[cfg(feature = "metrics")]
 pub mod metrics;
 
@@ -1263,23 +1265,31 @@ async fn poll_contract_with_cooldowns(
 
             // Issue #23: if Horizon returned inline operations, use them directly.
             // Otherwise fall back to a separate /operations fetch.
-            let (function_names, amount_stroops) = if !record.operations.is_empty() {
+            //
+            // Issue #684: when inline operations are present, also capture a
+            // per-type histogram (e.g. {"payment": 2, "invoke_host_function": 1})
+            // before `extract_soroban_details` consumes the list, so it can be
+            // attached to the enriched transaction for downstream analytics.
+            let (function_names, amount_stroops, op_type_histogram) = if !record.operations.is_empty() {
                 debug!(contract = %contract.label, tx = %tx_hash, "using inline operations (join=operations)");
-                extract_soroban_details(record.operations)
+                let histogram = build_op_type_histogram(&record.operations);
+                let (fns, amt) = extract_soroban_details(record.operations);
+                (fns, amt, histogram)
             } else {
                 match fetch_soroban_details(client, poll_base, &tx_hash).await {
-                    Ok(details) => details,
+                    Ok((fns, amt)) => (fns, amt, HashMap::new()),
                     Err(e) => {
                         warn!(
                             contract = %contract.label, tx = %tx_hash, error = %e,
                             "could not fetch operation details — evaluating rules without them"
                         );
-                        (Vec::new(), None)
+                        (Vec::new(), None, HashMap::new())
                     }
                 }
             };
 
             let enriched = match enrich_transaction(contract, record.tx, function_names, amount_stroops)
+                .map(|t| t.with_op_type_histogram(op_type_histogram))
             {
                 Ok(t) => t,
                 Err(_) => {
@@ -1458,6 +1468,16 @@ fn parse_xlm_to_stroops(amount: &str) -> Option<u64> {
     };
 
     whole_stroops.checked_add(fraction_stroops)
+}
+
+/// Build a histogram of operation-type counts for a transaction's operations
+/// (Issue #684), e.g. `{"payment": 2, "invoke_host_function": 1}`.
+fn build_op_type_histogram(ops: &[HorizonOperation]) -> HashMap<String, u32> {
+    let mut histogram: HashMap<String, u32> = HashMap::new();
+    for op in ops {
+        *histogram.entry(op.op_type.clone()).or_insert(0) += 1;
+    }
+    histogram
 }
 
 /// Extract Soroban details from a slice of already-fetched operations.

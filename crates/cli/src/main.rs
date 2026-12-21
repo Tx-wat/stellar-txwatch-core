@@ -936,6 +936,36 @@ async fn main() -> Result<()> {
                             warn!(contract = %c.label, network = %c.network, error = %e, "contract existence check failed");
                         }
                     }
+
+                    // Issue #682: also verify that any rule parameters referencing
+                    // Soroban function names correspond to functions actually
+                    // observed being invoked on this contract on-chain. This is a
+                    // best-effort check (Horizon only reports functions that have
+                    // been called at least once in its retention window), so it
+                    // only warns rather than failing validation outright.
+                    let configured_names = rule_function_names(&c.rules);
+                    if !configured_names.is_empty() {
+                        match fetch_observed_function_names(&client, horizon, &c.contract_id).await
+                        {
+                            Ok(observed) if !observed.is_empty() => {
+                                for name in &configured_names {
+                                    if !observed.contains(name) {
+                                        warn!(
+                                            contract = %c.label,
+                                            function_name = %name,
+                                            "rule references a function name never observed being invoked on this contract; check for typos"
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(_) => {
+                                tracing::debug!(contract = %c.label, "no invoke_host_function operations observed yet; skipping function-name check");
+                            }
+                            Err(e) => {
+                                warn!(contract = %c.label, error = %e, "could not verify rule function parameters against contract invocation history");
+                            }
+                        }
+                    }
                 }
             }
             Ok(())
@@ -1233,6 +1263,68 @@ async fn check_contract_exists(client: &Client, horizon: &str, contract_id: &str
     Ok(true)
 }
 
+/// Collects every Soroban function name referenced by a contract's configured
+/// rules (`FunctionCalled`, `FunctionCallCount`, `AdminFunctionCalled`), for
+/// use by `validate --check-contracts` (Issue #682).
+fn rule_function_names(rules: &[AlertRule]) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    for rule in rules {
+        match rule {
+            AlertRule::FunctionCalled { function_name } => {
+                names.insert(function_name.clone());
+            }
+            AlertRule::FunctionCallCount { function_name, .. } => {
+                names.insert(function_name.clone());
+            }
+            AlertRule::AdminFunctionCalled { function_names } => {
+                names.extend(function_names.iter().cloned());
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// Fetches recent `invoke_host_function` operations for `contract_id` from
+/// Horizon and returns the distinct Soroban function names observed.
+///
+/// This is a best-effort heuristic: Horizon's operations endpoint only
+/// returns transactions within its retention window, and the `function`
+/// field is only present on `invoke_host_function` operations. A function
+/// that exists on the contract but hasn't been called recently will not show
+/// up here, which is why callers only warn rather than hard-fail on a
+/// mismatch.
+async fn fetch_observed_function_names(
+    client: &Client,
+    horizon: &str,
+    contract_id: &str,
+) -> Result<std::collections::HashSet<String>> {
+    let url = format!(
+        "{}/accounts/{}/operations?order=desc&limit=200",
+        horizon.trim_end_matches('/'),
+        contract_id
+    );
+    let resp = client.get(&url).send().await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("Horizon returned HTTP {} for {}", resp.status(), url);
+    }
+    let body: serde_json::Value = resp.json().await?;
+    let mut names = std::collections::HashSet::new();
+    if let Some(records) = body
+        .pointer("/_embedded/records")
+        .and_then(|v| v.as_array())
+    {
+        for record in records {
+            if record.get("type").and_then(|t| t.as_str()) == Some("invoke_host_function") {
+                if let Some(fname) = record.get("function").and_then(|f| f.as_str()) {
+                    names.insert(fname.to_string());
+                }
+            }
+        }
+    }
+    Ok(names)
+}
+
 /// Runs the continuous watch loop (default behavior).
 async fn run_watch(
     config_path: PathBuf,
@@ -1244,6 +1336,20 @@ async fn run_watch(
     stream_token: Option<String>,
     stream_replay_buffer: usize,
 ) -> Result<()> {
+    // Issue #681: the cursor store is not safe for concurrent writers. Take an
+    // exclusive process-level lock on the configured cursor_file (if any) so a
+    // second poller instance pointed at the same cursor_file fails fast at
+    // startup instead of silently racing writes with this one. The guard is
+    // held for the lifetime of `run_watch` (i.e. the whole watch loop) and
+    // released automatically on return/panic/process exit.
+    let _cursor_lock = match &cfg.cursor_file {
+        Some(path) => Some(
+            txwatch_poller::cursor::CursorFileLock::acquire(path)
+                .context("failed to acquire single-writer lock on cursor_file")?,
+        ),
+        None => None,
+    };
+
     // The hot-reload watcher keeps its own copy (AppConfig is not Clone).
     let shared = Arc::new(RwLock::new(load_config(&config_path)?));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);

@@ -349,6 +349,13 @@ pub struct EnrichedTransaction {
 }
 
 impl EnrichedTransaction {
+    /// Attach an operation-type histogram computed from the transaction's raw
+    /// operations (Issue #684). Call sites that only have reduced
+    /// `function_names`/`amount_stroops` (not raw ops) leave this empty.
+    pub fn with_op_type_histogram(mut self, histogram: HashMap<String, u32>) -> Self {
+        self.op_type_histogram = histogram;
+        self
+    }
     /// Build from a raw Horizon record plus optional Soroban operation details.
     ///
     /// # Fee precedence
@@ -950,6 +957,10 @@ pub struct AlertPayloadBuilder {
 
 #[cfg(test)]
 impl AlertPayloadBuilder {
+    pub fn op_type_histogram(mut self, histogram: HashMap<String, u32>) -> Self {
+        self.op_type_histogram = histogram;
+        self
+    }
     pub fn function_name(mut self, name: impl Into<String>) -> Self {
         let n = name.into();
         self.function_name = Some(n.clone());
@@ -1295,6 +1306,7 @@ mod tests {
             "explorer_link",
             "ledger_sequence",
             "source_account",
+            "op_type_histogram",
         ];
         for field in documented {
             assert!(object.contains_key(field), "missing documented field: {}", field);
@@ -1449,6 +1461,7 @@ mod tests {
             "explorer_link",
             "ledger_sequence",
             "source_account",
+            "op_type_histogram",
         ];
         for field in documented {
             assert!(object.contains_key(field), "missing documented field: {}", field);
