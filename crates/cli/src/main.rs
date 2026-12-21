@@ -1,11 +1,11 @@
-use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
+use std::{fmt, path::{Path, PathBuf}, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use reqwest::Client;
 use tokio::sync::{watch, RwLock};
 use tracing::{info, warn};
-use txwatch_config::AppConfig;
+use txwatch_config::{AppConfig, TomlSourceSpan};
 use serde::Deserialize;
 use txwatch_notifier::{build_client, send_webhook_once, test_payload_with_network};
 
@@ -71,8 +71,14 @@ fn spawn_config_watcher(
                     tokio::time::sleep(CONFIG_WATCH_DEBOUNCE).await;
                     while event_rx.try_recv().is_ok() {}
 
-                    match AppConfig::from_file(&path) {
+                    match load_config(&path) {
                         Ok(new_cfg) => {
+                            if let Err(e) = validate_webhook_dns(&new_cfg).await {
+                                #[cfg(feature = "metrics")]
+                                txwatch_poller::metrics::inc_config_reload_errors();
+                                warn!(error = %e, path = %path.display(), "config reload failed; keeping previous config");
+                                continue;
+                            }
                             let mut guard = shared.write().await;
                             *guard = new_cfg;
                             info!(path = %path.display(), "config reloaded");
@@ -194,8 +200,16 @@ enum Command {
         output: OutputFormat,
     },
 
-    /// Check that the container's PID 1 process is alive
-    Healthcheck,
+    /// Check PID 1 and optionally verify enabled local HTTP endpoints
+    Healthcheck {
+        /// Local address of the expected Prometheus /metrics endpoint
+        #[arg(long, env = "TXWATCH_HEALTHCHECK_METRICS_ADDR")]
+        metrics_addr: Option<std::net::SocketAddr>,
+
+        /// Local address of the expected SSE /stream endpoint
+        #[arg(long, env = "TXWATCH_HEALTHCHECK_STREAM_ADDR")]
+        stream_addr: Option<std::net::SocketAddr>,
+    },
 
     /// Send a test webhook payload to a URL and exit
     ///
@@ -687,6 +701,138 @@ fn check_container_process() -> Result<()> {
     Ok(())
 }
 
+const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn read_local_http_status(addr: std::net::SocketAddr, path: &str) -> Result<u16> {
+    if !addr.ip().is_loopback() {
+        anyhow::bail!(
+            "healthcheck endpoint {} must use a loopback address, got {}",
+            path,
+            addr
+        );
+    }
+
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut socket = tokio::time::timeout(HEALTHCHECK_TIMEOUT, tokio::net::TcpStream::connect(addr))
+        .await
+        .with_context(|| format!("timed out connecting to {} at {}", path, addr))?
+        .with_context(|| format!("could not connect to {} at {}", path, addr))?;
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        path
+    );
+    tokio::time::timeout(HEALTHCHECK_TIMEOUT, socket.write_all(request.as_bytes()))
+        .await
+        .with_context(|| format!("timed out sending healthcheck request to {}", path))?
+        .with_context(|| format!("failed to send healthcheck request to {}", path))?;
+
+    let mut reader = BufReader::new(socket);
+    let mut status_line = String::new();
+    let bytes_read = tokio::time::timeout(HEALTHCHECK_TIMEOUT, reader.read_line(&mut status_line))
+        .await
+        .with_context(|| format!("timed out waiting for {} response", path))?
+        .with_context(|| format!("failed to read {} response", path))?;
+    if bytes_read == 0 {
+        anyhow::bail!("{} endpoint at {} closed without an HTTP response", path, addr);
+    }
+
+    status_line
+        .split_whitespace()
+        .nth(1)
+        .with_context(|| format!("{} endpoint returned a malformed HTTP status line", path))?
+        .parse()
+        .with_context(|| format!("{} endpoint returned a malformed HTTP status", path))
+}
+
+async fn check_health_endpoints(
+    metrics_addr: Option<std::net::SocketAddr>,
+    stream_addr: Option<std::net::SocketAddr>,
+) -> Result<()> {
+    if let Some(addr) = metrics_addr {
+        let status = read_local_http_status(addr, "/metrics").await?;
+        if status != 200 {
+            anyhow::bail!(
+                "healthcheck failed: /metrics at {} returned HTTP {}",
+                addr,
+                status
+            );
+        }
+    }
+
+    if let Some(addr) = stream_addr {
+        let status = read_local_http_status(addr, "/stream").await?;
+        if status != 200 && !matches!(status, 401 | 403) {
+            anyhow::bail!(
+                "healthcheck failed: /stream at {} returned HTTP {}",
+                addr,
+                status
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn load_config(path: &Path) -> Result<AppConfig> {
+    let config_error = match AppConfig::from_file(path) {
+        Ok(config) => return Ok(config),
+        Err(error) => error,
+    };
+
+    let span = config_error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<TomlSourceSpan>())
+        .map(|span| span.range.clone());
+    let Some(span) = span else {
+        return Err(config_error);
+    };
+
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read config file '{}' to render its error", path.display()))?;
+    let source = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    if span.start > span.end
+        || span.end > source.len()
+        || !source.is_char_boundary(span.start)
+        || !source.is_char_boundary(span.end)
+    {
+        return Err(config_error);
+    }
+
+    let message = config_error
+        .chain()
+        .filter(|cause| cause.downcast_ref::<TomlSourceSpan>().is_none())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ");
+    let line_start = source[..span.start]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let line_end = source[span.start..]
+        .find('\n')
+        .map_or(source.len(), |offset| span.start + offset);
+    let line_number = source[..line_start].bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let column = source[line_start..span.start].chars().count() + 1;
+    let excerpt = &source[line_start..line_end];
+    let diagnostic = format!(
+        "{}\n{}:{}:{}\n{}\n{}^",
+        message,
+        path.display(),
+        line_number,
+        column,
+        excerpt,
+        " ".repeat(column.saturating_sub(1))
+    );
+    Err(anyhow::anyhow!(diagnostic))
+}
+
+async fn validate_webhook_dns(config: &AppConfig) -> Result<()> {
+    let contracts = config.contracts.clone();
+    tokio::task::spawn_blocking(move || txwatch_config::resolve_webhook_hosts(&contracts))
+        .await
+        .context("webhook DNS validation task failed")?
+        .map(|_| ())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
@@ -716,7 +862,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Validate { check_webhooks, check_contracts, output } => {
-            let cfg = AppConfig::from_file(&cli.config)
+            let cfg = load_config(&cli.config)
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
             match output {
                 OutputFormat::Text => print!("{}", ValidateSummary { config: &cfg }),
@@ -778,8 +924,16 @@ async fn main() -> Result<()> {
             Ok(())
         }
 
+        Command::Healthcheck {
+            metrics_addr,
+            stream_addr,
+        } => {
+            check_container_process()?;
+            check_health_endpoints(metrics_addr, stream_addr).await
+        }
+
         Command::TestWebhook { url, label, secret, timeout } => {
-            let cfg = AppConfig::from_file(&cli.config)
+            let cfg = load_config(&cli.config)
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
             let first_contract = cfg.contracts.first().ok_or_else(|| {
                 anyhow::anyhow!("config has no contracts; cannot derive network for test-webhook")
@@ -894,7 +1048,7 @@ async fn main() -> Result<()> {
             contracts,
             report,
         } => {
-            let mut cfg = AppConfig::from_file(&cli.config)
+            let mut cfg = load_config(&cli.config)
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
 
             if let Some(labels) = &contracts {
@@ -967,7 +1121,7 @@ async fn run_watch(
     stream_token: Option<String>,
 ) -> Result<()> {
     // The hot-reload watcher keeps its own copy (AppConfig is not Clone).
-    let shared = Arc::new(RwLock::new(AppConfig::from_file(&config_path)?));
+    let shared = Arc::new(RwLock::new(load_config(&config_path)?));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     spawn_config_watcher(config_path, Arc::clone(&shared), shutdown_rx.clone());
