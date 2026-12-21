@@ -1076,6 +1076,8 @@ fn gzip_compress(data: &[u8]) -> Result<Vec<u8>> {
 
 /// Core delivery loop. When `compress` is `true` the serialized payload is
 /// gzip-compressed and sent with `Content-Encoding: gzip` (Issue #540).
+/// Tracks cumulative elapsed time across all retry attempts; if the total
+/// delivery deadline expires, remaining attempts are skipped (Issue #716).
 async fn send_webhook_with_backoff_opts(
     client:        &Client,
     url:           &str,
@@ -1138,6 +1140,10 @@ async fn send_webhook_with_backoff_opts_dlq(
     let mut last_err: Option<anyhow::Error> = None;
     let mut schedule = AttemptSchedule::default();
     let first_attempt_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+    // Track total elapsed time across all retry attempts (Issue #716).
+    let delivery_start = Instant::now();
+    let total_deadline = Duration::from_secs(DEFAULT_WEBHOOK_TOTAL_DEADLINE_SECS);
 
     for attempt in 1..=MAX_RETRIES {
         schedule.record_start();

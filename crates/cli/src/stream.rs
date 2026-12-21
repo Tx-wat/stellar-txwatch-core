@@ -1248,4 +1248,35 @@ mod tests {
         assert!(resp.contains("\"delivery_status\":\"failed\""));
         assert!(resp.contains("\"cycle_id\":\"cyc-42\""));
     }
+
+    #[tokio::test]
+    async fn stream_info_endpoint_returns_metadata() {
+        let (tx, rx) = broadcast::channel(16);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        run_sse_server(addr, None, rx).await.unwrap();
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET /stream/info HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
+
+        let mut buf = [0u8; 1024];
+        let n = client.read(&mut buf).await.unwrap();
+        let resp = String::from_utf8_lossy(&buf[..n]);
+
+        assert!(resp.contains("200 OK"));
+        assert!(resp.contains("application/json"));
+        assert!(resp.contains("\"version\""));
+        assert!(resp.contains("\"events\""));
+        assert!(resp.contains("\"alert\""));
+        assert!(resp.contains("\"delivery:success\""));
+        assert!(resp.contains("\"delivery:failed\""));
+        assert!(resp.contains("\"replay\""));
+        assert!(resp.contains("false"));
+        assert!(resp.contains("\"keepalive_secs\""));
+    }
 }

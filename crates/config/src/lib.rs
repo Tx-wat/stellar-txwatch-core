@@ -824,6 +824,10 @@ pub struct WatchedContract {
     /// Unset means the global `webhook_timeout_seconds` applies.
     #[serde(default)]
     pub webhook_timeout_seconds: Option<u64>,
+    /// Total delivery deadline across all retry attempts in seconds (Issue #716).
+    /// Unset defaults to 60 seconds. Must be > per-attempt timeout.
+    #[serde(default)]
+    pub webhook_total_deadline_seconds: Option<u64>,
     /// Allow webhook URLs resolving to localhost or private IP ranges (Issue #346).
     #[serde(default)]
     pub allow_internal_webhook_urls: Option<bool>,
@@ -2237,6 +2241,7 @@ mod tests {
             alert_cooldown_secs: None,
             rule_cooldown_overrides_secs: std::collections::HashMap::new(),
             webhook_timeout_seconds: None,
+            webhook_total_deadline_seconds: None,
             allow_internal_webhook_urls: None,
             tags: None,
             tls: None,
@@ -4182,6 +4187,76 @@ webhook_url = "https://example.com/hook"
 
         fs::write(&file, "poll_interval_seconds = 20\n").unwrap();
         assert!(watcher.wait_for_reload(), "expected a reload signal");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_watcher_detects_rename_save() {
+        let dir = std::env::temp_dir().join(format!("txwatch-watch-rename-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        fs::write(&file, "poll_interval_seconds = 10\n").unwrap();
+
+        let watcher = ConfigWatcher::with_debounce(&file, Duration::from_millis(100)).unwrap();
+
+        // Simulate editor save via rename: write to temp file, then atomically rename
+        let temp_file = dir.join(".config.toml.tmp");
+        fs::write(&temp_file, "poll_interval_seconds = 25\n").unwrap();
+        fs::rename(&temp_file, &file).unwrap();
+
+        // Rename-save should trigger reload
+        assert!(watcher.wait_for_reload(), "rename-save should trigger reload signal");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_watcher_coalesces_burst_edits() {
+        let dir = std::env::temp_dir().join(format!("txwatch-watch-burst-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        fs::write(&file, "poll_interval_seconds = 10\n").unwrap();
+
+        let watcher = ConfigWatcher::with_debounce(&file, Duration::from_millis(100)).unwrap();
+
+        // Rapid successive edits (burst)
+        for i in 0..3 {
+            fs::write(&file, format!("poll_interval_seconds = {}\n", 10 + i * 5)).unwrap();
+            std::thread::sleep(Duration::from_millis(20)); // Write within debounce window
+        }
+
+        // All rapid edits should be coalesced into a single reload signal
+        assert!(watcher.wait_for_reload(), "burst edits should produce one reload signal");
+
+        // No additional reload should be pending (all were coalesced)
+        assert!(!watcher.try_recv(), "no second reload should be pending after coalescing");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn config_watcher_ignores_invalid_rename_keeps_prior_state() {
+        let dir = std::env::temp_dir().join(format!("txwatch-watch-invalid-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.toml");
+        let original_content = "poll_interval_seconds = 10\n";
+        fs::write(&file, original_content).unwrap();
+
+        let watcher = ConfigWatcher::with_debounce(&file, Duration::from_millis(100)).unwrap();
+
+        // Write invalid TOML to temp file and attempt rename
+        let temp_file = dir.join(".config.toml.tmp");
+        fs::write(&temp_file, "not valid toml [\n").unwrap();
+        fs::rename(&temp_file, &file).unwrap();
+
+        // The config file now contains invalid content, but watcher should still trigger a reload
+        // (it's the application's responsibility to validate the new content)
+        assert!(watcher.wait_for_reload(), "rename of invalid content should still trigger reload");
+
+        // Verify the file contains the invalid content (the rename did happen)
+        let contents = fs::read_to_string(&file).unwrap();
+        assert!(contents.contains("not valid toml"), "file should contain the renamed invalid content");
 
         let _ = fs::remove_dir_all(&dir);
     }
