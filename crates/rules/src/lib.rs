@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use txwatch_config::{AlertRule, ContractType, Network};
 
+pub mod clock;
+pub use clock::{Clock, FixedClock, IncrementingClock, RealClock};
+
 // ── Constants ──────────────────────────────────────────────────────────────────
 
 /// Maximum XLM supply in stroops: 50 billion XLM × 10^7 stroops/XLM.
@@ -570,8 +573,34 @@ pub fn evaluate(
     tags: Option<&HashMap<String, String>>,
     tx: &EnrichedTransaction,
 ) -> Vec<AlertPayload> {
+    evaluate_with_clock(
+        label,
+        contract_id,
+        network,
+        horizon_base,
+        explorer_base,
+        rules,
+        tags,
+        tx,
+        clock::production_clock(),
+    )
+}
+
+/// Like [`evaluate`], but uses a caller-supplied [`Clock`] for deterministic time
+/// handling in tests (e.g., TimeWindow rules, cooldown checks).
+pub fn evaluate_with_clock(
+    label: &str,
+    contract_id: &str,
+    network: &Network,
+    horizon_base: &str,
+    explorer_base: &str,
+    rules: &[AlertRule],
+    tags: Option<&HashMap<String, String>>,
+    tx: &EnrichedTransaction,
+    clock: std::sync::Arc<dyn Clock>,
+) -> Vec<AlertPayload> {
     let mut tracker = SuccessRateTracker::new();
-    evaluate_with_tracker(
+    evaluate_with_tracker_and_clock(
         label,
         contract_id,
         network,
@@ -581,6 +610,7 @@ pub fn evaluate(
         tags,
         tx,
         &mut tracker,
+        clock,
     )
 }
 
@@ -611,7 +641,7 @@ pub fn evaluate_with_tracker(
 
     rules
         .iter()
-        .filter_map(|rule| match eval_rule(rule, tx, contract_id, tracker) {
+        .filter_map(|rule| match eval_rule_with_clock(rule, tx, contract_id, tracker, &clock) {
             Ok(true) => Some(AlertPayload {
                 label: label.to_string(),
                 contract_id: contract_id.to_string(),
@@ -662,6 +692,17 @@ fn eval_rule(
     tx: &EnrichedTransaction,
     contract_id: &str,
     tracker: &mut SuccessRateTracker,
+) -> Result<bool> {
+    eval_rule_with_clock(rule, tx, contract_id, tracker, &clock::production_clock())
+}
+
+/// Internal rule evaluation with clock injection for testing.
+fn eval_rule_with_clock(
+    rule: &AlertRule,
+    tx: &EnrichedTransaction,
+    contract_id: &str,
+    tracker: &mut SuccessRateTracker,
+    clock: &std::sync::Arc<dyn Clock>,
 ) -> Result<bool> {
     Ok(match rule {
         AlertRule::AnyTransaction => true,
@@ -737,7 +778,7 @@ fn eval_rule(
             .unwrap_or(false),
 
         AlertRule::TimeWindow { hours_utc, weekdays, wrap_rule } => {
-            eval_time_window(hours_utc, weekdays, wrap_rule.as_deref(), tx, chrono::Utc::now())?
+            eval_time_window(hours_utc, weekdays, wrap_rule.as_deref(), tx, clock.now())?
         }
 
         AlertRule::LedgerSequenceRange { from, to } => {

@@ -289,6 +289,35 @@ enum Command {
         #[arg(long, value_name = "MARKDOWN", default_value = "docs/alert-rules.md")]
         docs: PathBuf,
     },
+
+    /// Inspect and manage persisted contract cursors without editing JSON
+    ///
+    /// Exit codes: 0 = success, 1 = error (file not found, invalid contract, etc.)
+    Cursor {
+        #[command(subcommand)]
+        subcommand: CursorCommand,
+    },
+}
+
+#[derive(Subcommand)]
+enum CursorCommand {
+    /// List all persisted cursors from the cursor file, showing contract labels/IDs and tokens
+    List,
+
+    /// Reset one or all contract cursors to a specific value
+    Reset {
+        /// Contract to reset, specified by label or contract_id
+        #[arg(long)]
+        contract: Option<String>,
+
+        /// Reset to this value: 'now' (latest transaction), '0' (earliest), or a specific Horizon paging token
+        #[arg(long, default_value = "now")]
+        to: String,
+
+        /// Also show the cursors after reset
+        #[arg(long)]
+        show_after: bool,
+    },
 }
 
 /// Output format for the `validate` subcommand.
@@ -1213,6 +1242,155 @@ async fn main() -> Result<()> {
                 output.display()
             );
             Ok(())
+        }
+
+        Command::Cursor { subcommand } => {
+            let cfg = AppConfig::from_file(&cli.config)
+                .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
+
+            let cursor_file = cfg.cursor_file.as_ref()
+                .context("cursor_file is not configured in config")?;
+
+            match subcommand {
+                CursorCommand::List => {
+                    // Load cursor map from file (or create empty if doesn't exist)
+                    let cursors = if std::path::Path::new(cursor_file).exists() {
+                        let raw = std::fs::read_to_string(cursor_file)
+                            .with_context(|| format!("failed to read cursor file '{}'", cursor_file))?;
+                        serde_json::from_str(&raw)
+                            .with_context(|| format!("failed to parse cursor file '{}'", cursor_file))?
+                    } else {
+                        serde_json::json!({})
+                    };
+
+                    // Build a map of contract_id -> label for quick lookup
+                    let id_to_label: std::collections::HashMap<_, _> = cfg.contracts
+                        .iter()
+                        .map(|c| (c.contract_id.clone(), c.label.clone()))
+                        .collect();
+
+                    // Print header
+                    println!("{:<20} {:<56} {:<15} {}", "Label", "Contract ID", "Status", "Token");
+                    println!("{}", "-".repeat(100));
+
+                    // Print configured contracts with their cursors
+                    for contract in &cfg.contracts {
+                        let token = cursors.get(&contract.contract_id)
+                            .and_then(|v| v.get("token"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("(not yet set)");
+                        println!("{:<20} {:<56} {:<15} {}", 
+                            contract.label, contract.contract_id, "configured", token);
+                    }
+
+                    // Print orphaned cursors (in file but not in config)
+                    let configured_ids: std::collections::HashSet<_> = cfg.contracts
+                        .iter()
+                        .map(|c| c.contract_id.clone())
+                        .collect();
+
+                    if let Some(cursor_obj) = cursors.as_object() {
+                        for (id, _) in cursor_obj.iter() {
+                            if !configured_ids.contains(id) {
+                                println!("{:<20} {:<56} {:<15} (orphaned)",
+                                    "(unknown)", id);
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+
+                CursorCommand::Reset { contract, to, show_after } => {
+                    // Load cursor map from file (or create empty if doesn't exist)
+                    let mut cursors: serde_json::Value = if std::path::Path::new(cursor_file).exists() {
+                        let raw = std::fs::read_to_string(cursor_file)
+                            .with_context(|| format!("failed to read cursor file '{}'", cursor_file))?;
+                        serde_json::from_str(&raw)
+                            .with_context(|| format!("failed to parse cursor file '{}'", cursor_file))?
+                    } else {
+                        serde_json::json!({})
+                    };
+
+                    // Determine which contract(s) to reset
+                    let ids_to_reset: Vec<String> = if let Some(selector) = contract {
+                        // Find by label or exact ID match
+                        let found = cfg.contracts.iter()
+                            .find(|c| c.label == selector || c.contract_id == selector)
+                            .map(|c| c.contract_id.clone());
+                        
+                        match found {
+                            Some(id) => vec![id],
+                            None => {
+                                return Err(anyhow::anyhow!(
+                                    "contract '{}' not found in config (not a label or contract_id)",
+                                    selector
+                                ));
+                            }
+                        }
+                    } else {
+                        // Reset all configured contracts
+                        cfg.contracts.iter().map(|c| c.contract_id.clone()).collect()
+                    };
+
+                    // Reset cursors
+                    let count = ids_to_reset.len();
+                    for id in &ids_to_reset {
+                        let cursor_obj = cursors.get_mut(id)
+                            .or_else(|| {
+                                cursors[id] = serde_json::json!({});
+                                cursors.get_mut(id)
+                            })
+                            .and_then(|v| v.as_object_mut())
+                            .context("cursor entry is not an object")?;
+                        
+                        cursor_obj["token"] = serde_json::json!(to);
+                    }
+
+                    // Write atomically using temp file
+                    let temp_file = format!("{}.tmp", cursor_file);
+                    let json_str = serde_json::to_string_pretty(&cursors)?;
+                    std::fs::write(&temp_file, &json_str)
+                        .with_context(|| format!("failed to write temp cursor file '{}'", temp_file))?;
+                    
+                    std::fs::rename(&temp_file, cursor_file)
+                        .with_context(|| format!("failed to rename temp cursor file to '{}'", cursor_file))?;
+
+                    println!("Reset {} cursor(s) to '{}'", count, to);
+
+                    if show_after {
+                        println!("\nCursors after reset:");
+                        for id in &ids_to_reset {
+                            if let Some(label) = cfg.contracts.iter().find(|c| c.contract_id == *id).map(|c| &c.label) {
+                                let token = cursors.get(id)
+                                    .and_then(|v| v.get("token"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("(error)");
+                                println!("  {}: {}", label, token);
+                            }
+                        }
+                    }
+                    Ok(())
+                }
+            }
+        }
+
+        Command::Healthcheck => {
+            // Simple health check: verify PID 1 is alive (running in container)
+            // If this process is PID 1, it means we're running in a container and are alive
+            #[cfg(unix)]
+            {
+                let pid = std::process::id();
+                if pid == 1 {
+                    Ok(())
+                } else {
+                    Err(anyhow::anyhow!("not running as PID 1"))
+                }
+            }
+            #[cfg(not(unix))]
+            {
+                // On non-Unix systems, just return OK (not in a container)
+                Ok(())
+            }
         }
 
         Command::Watch {
