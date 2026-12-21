@@ -1148,6 +1148,98 @@ async fn cursor_alias_restart_round_trip_preserves_cursor_on_disk() {
     let _ = std::fs::remove_file(&cursor_path);
 }
 
+/// Issue #643: `webhook_rule_filter` suppresses rules outside the allow-list
+/// end to end. A contract with both `AnyTransaction` and `HighFee` rules and a
+/// filter admitting only `HighFee` must deliver exactly one webhook (for the
+/// HighFee rule) while the AnyTransaction alert is suppressed and counted.
+#[tokio::test]
+async fn webhook_rule_filter_delivers_only_allowed_rule_and_counts_suppression() {
+    let horizon  = MockServer::start().await;
+    let receiver = MockServer::start().await;
+
+    // A single transaction that matches both AnyTransaction and HighFee.
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "_embedded": {
+                "records": [{
+                    "hash":         "filter_tx",
+                    "created_at":   "2024-06-01T10:00:00Z",
+                    "successful":   true,
+                    "paging_token": "1",
+                    "fee_charged":  "50000",
+                    "envelope_xdr": null,
+                    "result_xdr":   null
+                }]
+            }
+        })))
+        .up_to_n_times(1)
+        .mount(&horizon)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
+        .mount(&horizon)
+        .await;
+
+    Mock::given(method("GET"))
+        .and(path("/transactions/filter_tx/operations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
+        .mount(&horizon)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(200))
+        .mount(&receiver)
+        .await;
+
+    let mut contract = helpers::contract(
+        &format!("{}/hook", receiver.uri()),
+        vec![
+            AlertRule::AnyTransaction,
+            AlertRule::HighFee { threshold_stroops: 10_000, threshold_xlm: None },
+        ],
+    );
+    contract.webhook_rule_filter = vec!["HighFee".to_string()];
+    contract.test_horizon_base_url = Some(horizon.uri());
+
+    let cfg = AppConfig {
+        poll_interval_seconds: 1,
+        contracts: vec![contract],
+        cursor_file: None,
+        max_alerts_per_cycle: None,
+        alert_cooldown_secs: None,
+        http_pool_max_idle_per_host: None,
+        http_tcp_keepalive_secs: None,
+        http_connection_verbose: None,
+    };
+
+    let _ = tokio::time::timeout(Duration::from_millis(1500), txwatch_poller::run(cfg)).await;
+
+    // Exactly one webhook POST: the HighFee alert. AnyTransaction is filtered out.
+    let requests = receiver.received_requests().await.unwrap();
+    assert_eq!(
+        requests.len(),
+        1,
+        "expected exactly one webhook POST (HighFee only), got {}",
+        requests.len()
+    );
+    let body: serde_json::Value =
+        serde_json::from_slice(&requests[0].body).expect("webhook body is JSON");
+    assert_eq!(body["rule_type"].as_str(), Some("HighFee"));
+
+    // The suppressed AnyTransaction alert must be observable via the shared
+    // `txwatch_alerts_suppressed_total` counter (reason="filter").
+    let suppressed = txwatch_poller::alerts_suppressed_total("filter");
+    assert!(
+        suppressed >= 1,
+        "expected at least one filter-suppressed alert recorded, got {}",
+        suppressed
+    );
+}
+
 /// Issue #448: cursors must be keyed by `contract_id`, not `label`.
 =======
 ///

@@ -354,31 +354,54 @@ in fixtures and docs, except documented placeholders.
 
 ### SSE stream format
 
-With `--stream-addr`, `GET /stream` emits one Server-Sent Event per alert. Each event has
-the type `alert` and a single `data:` line holding a JSON object. `data` contains the
-alert payload (the same JSON as the webhook body) as a string, `idempotency_key`
-(`{contract_id}:{transaction_hash}:{rule_type}`) lets clients deduplicate, and `cycle_id`
-identifies the poll cycle that produced the alert (the same value sent in the
-`X-TxWatch-Cycle-Id` webhook header).
+With `--stream-addr`, `GET /stream` emits Server-Sent Events. Every event carries a
+monotonically increasing sequence id (`id: <seq>`) so reconnecting clients can resume
+from where they left off by sending the standard `Last-Event-ID` request header. The
+server keeps a bounded in-memory replay buffer of recent events (default 1,024, see
+[docs/configuration.md](docs/configuration.md)) and replays buffered events with ids
+greater than the client's before switching to live delivery. An unknown or stale id
+simply yields live events from "now" without error.
+
+#### Event taxonomy
+
+| Event name | `data:` payload | Meaning |
+|---|---|---|
+| `alert` | `{"idempotency_key":"{contract_id}:{transaction_hash}:{rule_type}","data":"<alert payload JSON>"}` | A rule matched a transaction. `data` is the same JSON as the webhook body, as a string; `idempotency_key` lets clients deduplicate. |
+| `delivery:success` | JSON object describing a successful webhook delivery (including the idempotency key and any receiver ack id). | A webhook was accepted by the receiver. |
+| `delivery:failed` | JSON object describing a permanently failed webhook delivery (after all retries). | A webhook could not be delivered. |
+| `dry_run:suppressed` | JSON object describing an alert that matched but was not sent because the run is in `--dry-run` mode. | Dry-run suppression notice. |
+| `lagged` | `{"dropped":n}` | The client fell behind the broadcast channel and `n` events were dropped. Clients should resync (e.g. refetch alert history) and rely on `idempotency_key` to deduplicate. |
+
+Example alert frame:
 
 ```
+id: 42
 event: alert
 data: {"idempotency_key":"CAAA...:abc123:LargeTransfer","cycle_id":"c7f3a1b2","data":"{\"label\":\"My Escrow Contract\", ...}"}
 
 ```
 
-### Cycle correlation id
+Example lagged frame:
 
-Every poll cycle is assigned a short, opaque `cycle_id`. It is recorded on the poller,
-rule-evaluation, and notifier tracing spans, included in the cycle summary/poll logs, sent
-to webhook receivers as the `X-TxWatch-Cycle-Id` header, and included as `cycle_id` in each
-SSE alert event envelope.
+```
+id: 43
+event: lagged
+data: {"dropped":12}
 
-**Stability guarantee:** the id is **per cycle, not per delivery**. All alerts produced by
-the same poll cycle share one `cycle_id`, including retried deliveries and batched webhook
-payloads. It is not a deduplication key — use `X-TxWatch-Idempotency-Key` for that — and
-its format (length, character set) is not part of the API contract; treat it as an opaque
-string. Use it to join receiver-side logs with TxWatch logs and traces for the same cycle.
+```
+
+#### Keepalive comments
+
+While a connection is idle, the server emits an SSE comment frame every ~15 seconds so
+reverse proxies and load balancers do not close the connection as idle:
+
+```
+: keepalive
+
+```
+
+Comments are ignored by `EventSource` clients and carry no `id`, so they do not affect
+`Last-Event-ID` resumption.
 
 ---
 
@@ -506,9 +529,8 @@ See [docs/alert-rules.md](docs/alert-rules.md) for full details.
 - `Content-Length: <length of JSON body in bytes>`
 - `X-TxWatch-Version: <package version>`
 - `X-TxWatch-Idempotency-Key: {contract_id}:{transaction_hash}:{rule_type}` (unique key per contract, transaction, and rule)
-- `X-TxWatch-Cycle-Id: <cycle_id>` (short id of the poll cycle that produced this alert; shared by every delivery from that cycle — see [Cycle correlation id](#cycle-correlation-id))
-- `X-TxWatch-Signature: sha256=<hmac>` (optional, only when `webhook_secret` is configured — HMAC-SHA256 of the request body)
-- `Content-Encoding: gzip` (optional, only when `webhook_compress = true` — the body is gzip-compressed before signing)
+- `X-TxWatch-Signature: sha256=<hmac>` (optional, only when `webhook_secret` is configured — HMAC-SHA256 of the **uncompressed** UTF-8 JSON body)
+- `Content-Encoding: gzip` (optional, only when `webhook_compress = true` — the body is gzip-compressed on the wire, but the signature still covers the uncompressed JSON bytes)
 
 > **Security Note:** Webhook receivers must use constant-time comparison (e.g. `hmac.compare_digest` in Python or `crypto.timingSafeEqual` in Node.js) when validating `X-TxWatch-Signature` to protect against timing attacks. Naive equality (`==`) leaks timing information.
 
@@ -564,18 +586,23 @@ When `webhook_secret` is configured, TxWatch sends an `X-TxWatch-Signature` head
 `sha256=<hmac>`. The signature is computed as:
 
 ```
-hex(HMAC-SHA256(body_bytes, secret))
+hex(HMAC-SHA256(uncompressed_body_bytes, secret))
 ```
 
-where `body_bytes` is the **raw JSON request body exactly as sent on the wire** — the signature
-covers the raw bytes, **not** a canonicalized or re-serialized form. Do not parse and re-encode the
-JSON before verifying, as that will change the bytes and invalidate the signature. Compare the
-computed hex digest against the value after `sha256=` using a **constant-time comparison**.
+where `uncompressed_body_bytes` is the **raw UTF-8 JSON request body** — the signature covers the
+raw bytes, **not** a canonicalized or re-serialized form. Do not parse and re-encode the JSON before
+verifying, as that will change the bytes and invalidate the signature. Compare the computed hex
+digest against the value after `sha256=` using a **constant-time comparison**.
 
-When `webhook_compress = true`, the body is gzip-compressed before signing, so the signature
-covers the **compressed** bytes. Decompress the body first, then verify the signature against the
-decompressed bytes (or verify against the compressed bytes before decompressing — either way, the
-bytes you verify must be the exact bytes that were signed).
+**Signing contract (gzip):** the signature is always computed over the **uncompressed** JSON body,
+even when `webhook_compress = true` sends the body gzip-compressed with `Content-Encoding: gzip`.
+Receivers **must** check for `Content-Encoding: gzip`, decompress the request body first, and then
+verify the HMAC-SHA256 signature against the decompressed bytes. Verifying the signature over the
+compressed bytes you received on the wire will always fail when compression is enabled.
+
+> **Example receivers:** `examples/webhook-receiver-node/server.js` and
+> `examples/webhook-receiver-python/main.py` implement this decompress-then-verify order and can be
+> used as reference implementations.
 
 > **Local rehearsal:** The `--profile signed` Compose stack wires a verifying, gzip-aware receiver
 > for this contract — see
@@ -585,12 +612,13 @@ bytes you verify must be the exact bytes that were signed).
 
 ```js
 const crypto = require("crypto");
+const zlib = require("zlib");
 
-function verifyTxWatchSignature(rawBody, secret, signatureHeader) {
-  // rawBody must be the raw request body as a Buffer or string, not parsed JSON.
+function verifyTxWatchSignature(uncompressedBody, secret, signatureHeader) {
+  // uncompressedBody must be the raw JSON body bytes (Buffer), not parsed JSON.
   const expected =
     "sha256=" +
-    crypto.createHmac("sha256", secret).update(rawBody).digest("hex");
+    crypto.createHmac("sha256", secret).update(uncompressedBody).digest("hex");
 
   const a = Buffer.from(expected);
   const b = Buffer.from(signatureHeader || "");
@@ -600,9 +628,12 @@ function verifyTxWatchSignature(rawBody, secret, signatureHeader) {
 
 // Express example (must use a raw body parser for this route):
 // app.post("/webhook", express.raw({ type: "application/json" }), (req, res) => {
-//   const ok = verifyTxWatchSignature(req.body, process.env.TXWATCH_SECRET, req.get("X-TxWatch-Signature"));
+//   // Decompress first when Content-Encoding: gzip is present.
+//   const body =
+//     req.get("Content-Encoding") === "gzip" ? zlib.gunzipSync(req.body) : req.body;
+//   const ok = verifyTxWatchSignature(body, process.env.TXWATCH_SECRET, req.get("X-TxWatch-Signature"));
 //   if (!ok) return res.status(401).send("invalid signature");
-//   const payload = JSON.parse(req.body.toString("utf8"));
+//   const payload = JSON.parse(body.toString("utf8"));
 //   res.sendStatus(200);
 // });
 ```
@@ -610,20 +641,24 @@ function verifyTxWatchSignature(rawBody, secret, signatureHeader) {
 ### Python
 
 ```python
+import gzip
 import hashlib
 import hmac
 
-def verify_txwatch_signature(raw_body: bytes, secret: str, signature_header: str) -> bool:
-    # raw_body must be the raw request body bytes, not parsed JSON.
+def verify_txwatch_signature(uncompressed_body: bytes, secret: str, signature_header: str) -> bool:
+    # uncompressed_body must be the raw JSON body bytes, not parsed JSON.
     expected = "sha256=" + hmac.new(
-        secret.encode("utf-8"), raw_body, hashlib.sha256
+        secret.encode("utf-8"), uncompressed_body, hashlib.sha256
     ).hexdigest()
     return hmac.compare_digest(expected, signature_header or "")
 
 # Flask example:
 # @app.post("/webhook")
 # def webhook():
-#     raw_body = request.get_data()  # raw bytes
+#     raw_body = request.get_data()  # raw bytes as received on the wire
+#     # Decompress first when Content-Encoding: gzip is present.
+#     if request.headers.get("Content-Encoding") == "gzip":
+#         raw_body = gzip.decompress(raw_body)
 #     if not verify_txwatch_signature(raw_body, os.environ["TXWATCH_SECRET"],
 #                                     request.headers.get("X-TxWatch-Signature")):
 #         return "invalid signature", 401
@@ -637,16 +672,18 @@ def verify_txwatch_signature(raw_body: bytes, secret: str, signature_header: str
 package main
 
 import (
+	"compress/gzip"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
 	"strings"
 )
 
-func verifyTxWatchSignature(rawBody []byte, secret, signatureHeader string) bool {
-	// rawBody must be the raw request body bytes, not a decoded struct.
+func verifyTxWatchSignature(uncompressedBody []byte, secret, signatureHeader string) bool {
+	// uncompressedBody must be the raw JSON body bytes, not a decoded struct.
 	mac := hmac.New(sha256.New, []byte(secret))
-	mac.Write(rawBody)
+	mac.Write(uncompressedBody)
 	expected := "sha256=" + hex.EncodeToString(mac.Sum(nil))
 	return hmac.Equal([]byte(expected), []byte(signatureHeader))
 }
@@ -654,6 +691,16 @@ func verifyTxWatchSignature(rawBody []byte, secret, signatureHeader string) bool
 // net/http example:
 // func webhook(w http.ResponseWriter, r *http.Request) {
 //     rawBody, _ := io.ReadAll(r.Body)
+//     // Decompress first when Content-Encoding: gzip is present.
+//     if r.Header.Get("Content-Encoding") == "gzip" {
+//         gz, err := gzip.NewReader(bytes.NewReader(rawBody))
+//         if err != nil {
+//             http.Error(w, "invalid gzip body", http.StatusBadRequest)
+//             return
+//         }
+//         defer gz.Close()
+//         rawBody, _ = io.ReadAll(gz)
+//     }
 //     if !verifyTxWatchSignature(rawBody, os.Getenv("TXWATCH_SECRET"),
 //         r.Header.Get("X-TxWatch-Signature")) {
 //         http.Error(w, "invalid signature", http.StatusUnauthorized)
