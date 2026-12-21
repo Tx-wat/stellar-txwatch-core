@@ -383,6 +383,12 @@ data: {"idempotency_key":"CAAA...:abc123:LargeTransfer","cycle_id":"c7f3a1b2","d
 
 Example lagged frame:
 
+event: delivery:success
+data: {"idempotency_key":"CAAA...:abc123:LargeTransfer","status":200,...}
+
+event: delivery:failed
+data: {"idempotency_key":"CAAA...:abc123:LargeTransfer","error":"...",...}
+
 ```
 id: 43
 event: lagged

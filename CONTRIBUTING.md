@@ -212,6 +212,26 @@ RUST_LOG=debug cargo run -p txwatch -- --config config/my-config.toml watch
 cargo test --workspace
 ```
 
+### Makefile targets
+
+The `Makefile` wraps the same commands CI runs so you can reproduce checks
+locally with one command. Run `make help` to list every target with a one-line
+description.
+
+| Target | What it does |
+|--------|--------------|
+| `make help` | Print all targets with one-line descriptions |
+| `make schema` | Regenerate `config/schema.json` from the config types |
+| `make docs` | Regenerate the alert-rule tables and payload field lists |
+| `make docs-check` | Verify committed docs snippets match regenerated output (CI parity) |
+| `make fixtures-check` | Verify payload golden fixtures match the current payload shape |
+| `make lint-all` | `cargo fmt --check` plus `cargo clippy` with all features and no features |
+| `make test-all` | `cargo test` mirroring the CI feature flags |
+
+Each target is a thin wrapper around the underlying tool and exits with that
+tool's status, so a non-zero exit means the same failure CI would report.
+=======
+
 This runs all tests across all crates. For testing a specific crate:
 
 ```bash
@@ -286,6 +306,59 @@ make docs-check
 If `make docs-check` fails, run `make docs` and commit the updated files
 together with your change. CI fails on drift between the committed snippets and
 the regenerated output.
+
+## Fuzzing
+
+Fuzz targets live under `fuzz/` and are driven by
+[`.github/workflows/fuzz.yml`](.github/workflows/fuzz.yml). The workflow runs in
+two modes:
+
+- **Pull requests:** a short smoke run of every committed target (small
+  `-runs` budget) so regressions are caught before merge.
+- **Scheduled (weekly):** a longer run of every committed target, with crash
+  inputs uploaded as artifacts.
+
+### Running fuzz targets locally
+
+Install [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) once:
+
+```bash
+cargo install cargo-fuzz --locked
+```
+
+Then run a target from the repository root (for example `from_horizon`):
+
+```bash
+cargo +nightly fuzz run from_horizon -- -runs=10000
+```
+
+Use a small `-runs` budget for a quick smoke check and a larger one for a
+soak run. Any crash input is written to `fuzz/artifacts/<target>/`; reproduce
+it with:
+
+```bash
+cargo +nightly fuzz run from_horizon fuzz/artifacts/from_horizon/<crash-file>
+```
+
+### Artifacts and retention
+
+When a fuzz job fails, the workflow uploads the corpus and crash inputs from
+`fuzz/artifacts/` (and the generated corpus under `fuzz/corpus/`) as a workflow
+artifact named `fuzz-artifacts-<target>`. Artifacts are retained for **30
+days**; download them from the failed run's *Summary → Artifacts* section. The
+job summary also prints the exact reproducing command for each crash so you can
+copy it straight into a terminal.
+
+### Adding a new fuzz target
+
+1. Add the target under `fuzz/fuzz_targets/<name>.rs` and register it in
+   `fuzz/Cargo.toml` (`[[bin]]` with `name = "<name>"` and
+   `path = "fuzz_targets/<name>.rs"`).
+2. Commit the target. The workflow enumerates every target in `fuzz/Cargo.toml`
+   automatically, so scheduled and PR runs pick it up with no workflow edits.
+3. The job summary lists each target with its executed iteration count; confirm
+   your new target appears there on the next run.
+4. Run the target locally with a small `-runs` budget before opening the PR.
 
 ## Dependency checks
 
