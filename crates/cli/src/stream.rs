@@ -253,6 +253,8 @@ pub enum SseEvent {
         webhook_id: Option<String>,
         /// Optional human-readable detail (e.g. error message).
         detail: Option<String>,
+        /// Optional poll-cycle correlation id (Issue #660).
+        cycle_id: Option<String>,
     },
 }
 
@@ -263,6 +265,21 @@ impl SseEvent {
             delivery_status: DeliveryStatus::Success,
             webhook_id,
             detail,
+            cycle_id: None,
+        }
+    }
+
+    /// Creates a successful delivery event carrying a poll-cycle correlation id.
+    pub fn delivery_success_with_cycle(
+        webhook_id: Option<String>,
+        detail: Option<String>,
+        cycle_id: Option<String>,
+    ) -> Self {
+        SseEvent::Delivery {
+            delivery_status: DeliveryStatus::Success,
+            webhook_id,
+            detail,
+            cycle_id,
         }
     }
 
@@ -272,6 +289,21 @@ impl SseEvent {
             delivery_status: DeliveryStatus::Failed,
             webhook_id,
             detail,
+            cycle_id: None,
+        }
+    }
+
+    /// Creates a failed delivery event carrying a poll-cycle correlation id.
+    pub fn delivery_failed_with_cycle(
+        webhook_id: Option<String>,
+        detail: Option<String>,
+        cycle_id: Option<String>,
+    ) -> Self {
+        SseEvent::Delivery {
+            delivery_status: DeliveryStatus::Failed,
+            webhook_id,
+            detail,
+            cycle_id,
         }
     }
 
@@ -293,6 +325,7 @@ impl SseEvent {
                 delivery_status,
                 webhook_id,
                 detail,
+                cycle_id,
             } => {
                 let status = match delivery_status {
                     DeliveryStatus::Success => "success",
@@ -304,6 +337,9 @@ impl SseEvent {
                 }
                 if let Some(detail) = detail {
                     data.push_str(&format!(",\"detail\":{}", json_string(detail)));
+                }
+                if let Some(cycle_id) = cycle_id {
+                    data.push_str(&format!(",\"cycle_id\":{}", json_string(cycle_id)));
                 }
                 data.push('}');
                 format!("event: {}\ndata: {}\n\n", delivery_status.event_name(), data)
@@ -339,13 +375,29 @@ fn json_string(value: &str) -> String {
 /// JSON object containing those fields they are used directly; otherwise the
 /// key falls back to a hash of the raw message so every event still carries a
 /// stable, deduplicable identifier.
+///
+/// The poll-cycle correlation id (Issue #660) is also embedded as `cycle_id`
+/// when the alert message carries one, so SSE consumers can correlate an
+/// event with the poll cycle that produced it.
 fn build_sse_event(msg: &str) -> String {
     let idempotency_key = extract_idempotency_key(msg);
+    let cycle_id = extract_cycle_id(msg);
     let payload = serde_json::json!({
         "idempotency_key": idempotency_key,
+        "cycle_id": cycle_id,
         "data": msg,
     });
     format!("event: alert\ndata: {}\n\n", payload)
+}
+
+/// Extracts the poll-cycle correlation id from an alert message, if present.
+fn extract_cycle_id(msg: &str) -> Option<String> {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(msg) {
+        if let Some(cycle_id) = value.get("cycle_id").and_then(|v| v.as_str()) {
+            return Some(cycle_id.to_string());
+        }
+    }
+    None
 }
 
 /// Derives the idempotency key from an alert message.
@@ -637,10 +689,12 @@ pub async fn run_sse_server_with_dry_run(
 /// because the server is running in dry-run mode (Issue #731).
 fn build_dry_run_suppressed_event(msg: &str) -> String {
     let idempotency_key = extract_idempotency_key(msg);
+    let cycle_id = extract_cycle_id(msg);
     let payload = serde_json::json!({
         "dry_run": true,
         "suppressed": true,
         "idempotency_key": idempotency_key,
+        "cycle_id": cycle_id,
     });
     format!("event: dry_run:suppressed\ndata: {}\n\n", payload)
 }
@@ -923,6 +977,43 @@ mod tests {
     }
 
     #[test]
+    fn sse_event_includes_cycle_id() {
+        let msg = r#"{"contract_id":"C123","transaction_hash":"abc","rule_type":"large_transfer","cycle_id":"cyc-42"}"#;
+        let event = build_sse_event(msg);
+        assert!(event.contains("\"cycle_id\":\"cyc-42\""));
+        assert!(event.contains("\"idempotency_key\":\"C123:abc:large_transfer\""));
+    }
+
+    #[test]
+    fn delivery_event_includes_cycle_id() {
+        let event = SseEvent::delivery_success_with_cycle(
+            Some("wh-1".to_string()),
+            None,
+            Some("cyc-42".to_string()),
+        );
+        let frame = event.to_sse_frame();
+        assert!(frame.contains("\"cycle_id\":\"cyc-42\""));
+        assert!(frame.contains("\"delivery_status\":\"success\""));
+
+        let failed = SseEvent::delivery_failed_with_cycle(
+            None,
+            Some("timeout".to_string()),
+            Some("cyc-42".to_string()),
+        );
+        let frame = failed.to_sse_frame();
+        assert!(frame.contains("\"cycle_id\":\"cyc-42\""));
+        assert!(frame.contains("\"delivery_status\":\"failed\""));
+    }
+
+    #[test]
+    fn dry_run_suppressed_event_includes_cycle_id() {
+        let frame = build_dry_run_suppressed_event(
+            r#"{"contract_id":"C1","transaction_hash":"h","rule_type":"r","cycle_id":"cyc-42"}"#,
+        );
+        assert!(frame.contains("\"cycle_id\":\"cyc-42\""));
+    }
+
+    #[test]
     fn sse_event_has_alert_type_and_single_data_line() {
         let event = build_sse_event(r#"{"contract_id":"C1"}"#);
         assert!(event.starts_with("event: alert\ndata: "));
@@ -1097,8 +1188,12 @@ mod tests {
 
         tx.send(SseEvent::Alert("{\"alert\":\"test\"}".to_string()))
             .unwrap();
-        tx.send(SseEvent::delivery_success(Some("wh-1".to_string()), None))
-            .unwrap();
+        tx.send(SseEvent::delivery_success_with_cycle(
+            Some("wh-1".to_string()),
+            None,
+            Some("cyc-42".to_string()),
+        ))
+        .unwrap();
         tx.send(SseEvent::delivery_failed(None, Some("timeout".to_string())))
             .unwrap();
 
@@ -1123,5 +1218,6 @@ mod tests {
         assert!(resp.contains("\"delivery_status\":\"success\""));
         assert!(resp.contains("event: delivery:failed"));
         assert!(resp.contains("\"delivery_status\":\"failed\""));
+        assert!(resp.contains("\"cycle_id\":\"cyc-42\""));
     }
 }

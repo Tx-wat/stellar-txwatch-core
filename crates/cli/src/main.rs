@@ -7,7 +7,9 @@ use tokio::sync::{watch, RwLock};
 use tracing::{info, warn};
 use txwatch_config::{AppConfig, TomlSourceSpan};
 use serde::Deserialize;
-use txwatch_notifier::{build_client, send_webhook_once, test_payload_with_network};
+use txwatch_notifier::{
+    build_client, send_webhook_once_with_cycle_id, test_payload_with_network,
+};
 
 mod stream;
 
@@ -234,6 +236,11 @@ enum Command {
         /// HTTP request timeout in seconds
         #[arg(long, default_value_t = 15)]
         timeout: u64,
+
+        /// Poll-cycle correlation id to send as X-TxWatch-Cycle-Id.
+        /// Defaults to a freshly generated id when omitted.
+        #[arg(long)]
+        cycle_id: Option<String>,
     },
 
     /// Import a contract watchlist from a JSON file and write a TOML config
@@ -1001,15 +1008,25 @@ async fn main() -> Result<()> {
                     .map(|s| s.expose_secret().to_owned())
             });
 
+            // A test webhook is not part of a real poll cycle, so generate a
+            // fresh correlation id unless the caller supplied one explicitly.
+            let cycle_id = cycle_id.unwrap_or_else(txwatch_poller::new_cycle_id);
+
             let client = Client::builder()
                 .timeout(Duration::from_secs(timeout))
                 .build()
                 .context("failed to build HTTP client")?;
 
-            info!(url = %url, timeout_secs = timeout, "sending test webhook");
-            send_webhook_once(&client, &url, &payload, secret.as_deref())
-                .await
-                .with_context(|| format!("test webhook to '{}' failed", url))?;
+            info!(url = %url, timeout_secs = timeout, cycle_id = %cycle_id, "sending test webhook");
+            send_webhook_once_with_cycle_id(
+                &client,
+                &url,
+                &payload,
+                secret.as_deref(),
+                Some(&cycle_id),
+            )
+            .await
+            .with_context(|| format!("test webhook to '{}' failed", url))?;
 
             match secret.as_deref() {
                 Some(s) => {
@@ -1213,7 +1230,8 @@ async fn main() -> Result<()> {
 
             if poll_once {
                 let failed = txwatch_poller::run_once(cfg, dry_run).await?;
-                info!(failed, "poll-once: single cycle complete");
+                let cycle_id = txwatch_poller::last_cycle_id();
+                info!(failed, cycle_id = %cycle_id, "poll-once: single cycle complete");
                 if dry_run {
                     let report = txwatch_poller::last_dry_run_report();
                     match report {
@@ -1356,8 +1374,10 @@ async fn run_watch(
 
     spawn_config_watcher(config_path, Arc::clone(&shared), shutdown_rx.clone());
 
-    // Keep the sender alive for the lifetime of the watch loop.
-    let (_alert_tx, alert_rx) = tokio::sync::broadcast::channel::<String>(256);
+    // Keep the sender alive for the lifetime of the watch loop. Each alert
+    // event carries the poll-cycle correlation id alongside the payload so
+    // SSE receivers can join deliveries back to the originating cycle.
+    let (_alert_tx, alert_rx) = tokio::sync::broadcast::channel::<stream::AlertEvent>(256);
 
     // Single-listener operational endpoints: /metrics (feature-gated) and /stream.
     let ops_task = if let Some(addr) = ops_addr {
@@ -1407,6 +1427,11 @@ async fn run_watch(
         shutdown_rx,
     ));
 
+    // The poller records the correlation id of the most recent cycle; expose it
+    // so the shutdown summary log can be joined with the cycle's other lines.
+    let last_cycle_id = txwatch_poller::last_cycle_id();
+    info!(cycle_id = %last_cycle_id, "watch loop started");
+
     tokio::signal::ctrl_c().await.ok();
     info!("shutdown signal received");
     let _ = shutdown_tx.send(true);
@@ -1420,5 +1445,8 @@ async fn run_watch(
         task.await.context("sse server task panicked")??;
     }
 
-    poller.await.context("poller task panicked")?
+    let failed = poller.await.context("poller task panicked")??;
+    let cycle_id = txwatch_poller::last_cycle_id();
+    info!(failed, cycle_id = %cycle_id, "watch loop stopped");
+    Ok(())
 }

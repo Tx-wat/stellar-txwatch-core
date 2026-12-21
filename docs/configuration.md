@@ -265,8 +265,10 @@ evaluates them in this fixed order:
 2. **Per-cycle cap** — if the global `max_alerts_per_cycle` budget for the
    current polling cycle is exhausted, the alert is suppressed and counted under
    the cap reason.
-3. **Rule filter** — the alert is matched against the contract's rules; alerts
-   that match no rule are not delivered.
+3. **Rule filter** — the alert is matched against the contract's rules and its
+   `webhook_rule_filter` allow-list; alerts that match no rule, or whose rule
+   type is not in the allow-list, are not delivered and are counted under the
+   rule filter suppression reason.
 
 Because the cooldown check runs first, an alert suppressed by cooldown never
 consumes a per-cycle cap slot. Conversely, an alert suppressed by the per-cycle
@@ -357,6 +359,99 @@ persisted under the new key. A subsequent restart (with or without
 `cursor_alias`) resumes from that persisted position rather than re-adopting
 the old cursor, so no transactions are replayed and none are skipped.
 
+### Webhook compression
+
+`webhook_compress` enables gzip compression of webhook request bodies for a
+contract. It is a per-contract boolean and defaults to `false`.
+
+| Key | Type | Default | Validation |
+| --- | --- | --- | --- |
+| `webhook_compress` | boolean | `false` | Must be a boolean; any other TOML type is rejected at parse time. No cross-field constraints. |
+
+```toml
+[[contracts]]
+label            = "Mainnet Vault"
+contract_id      = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+network          = "mainnet"
+webhook_url      = "https://hooks.example.com/vault"
+webhook_secret   = "replace-with-a-long-random-secret"
+webhook_compress = true
+```
+
+Receiver-side implications:
+
+- **`Content-Encoding` handling.** When compression is enabled, every webhook
+  POST carries `Content-Encoding: gzip`. Receivers must decompress the body
+  before parsing the JSON payload. Most HTTP frameworks do this automatically
+  only when the header is present and the framework's decompression middleware
+  is enabled; verify this for your stack.
+- **Signature over the uncompressed body.** `X-TxWatch-Signature` is computed
+  over the **uncompressed** JSON payload, not over the gzip bytes. Decompress
+  first, then verify the signature against the decompressed body. See
+  [Webhook Signature Verification Security Notice](#webhook-signature-verification-security-notice)
+  for constant-time verification examples.
+- **No negotiation.** TxWatch does not inspect `Accept-Encoding`; compression is
+  controlled solely by `webhook_compress`. A receiver that cannot decompress
+  gzip will fail to parse the payload, so only enable this for endpoints you
+  control.
+
+### Webhook rule filter
+
+`webhook_rule_filter` restricts which rule types are delivered to a contract's
+webhook. It is an optional array of rule type names; when omitted, every rule
+type fires normally.
+
+| Key | Type | Default | Validation |
+| --- | --- | --- | --- |
+| `webhook_rule_filter` | array of strings | unset (all rule types delivered) | Each entry must be a known rule type (`TransactionFailed`, `LargeTransfer`, `FunctionCalled`, `SourceAccountMatch`). Unknown names are rejected by `txwatch validate`. An empty array suppresses all deliveries for the contract. |
+
+```toml
+[[contracts]]
+label               = "Mainnet Vault"
+contract_id         = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+network             = "mainnet"
+webhook_url         = "https://hooks.example.com/vault"
+webhook_rule_filter = ["LargeTransfer", "TransactionFailed"]
+
+[[contracts.rules]]
+type          = "LargeTransfer"
+threshold_xlm = 10000
+
+[[contracts.rules]]
+type = "FunctionCalled"
+function_names = ["withdraw"]
+```
+
+In the example above, `LargeTransfer` alerts are delivered, while
+`FunctionCalled` alerts are **silently suppressed**: they are not sent to the
+webhook and are not logged as errors. Suppression is counted under the rule
+filter reason in the suppression metrics (see
+[Suppression evaluation order](#suppression-evaluation-order)), so you can
+confirm that alerts are being filtered rather than lost. Filtered alerts do not
+consume per-cycle cap slots or start cooldown windows, because the filter is
+evaluated after cooldown and the per-cycle cap.
+
+### Webhook correlation headers
+
+Every webhook POST includes correlation headers so receivers can join
+deliveries back to the poll cycle that produced them:
+
+| Header | Description |
+| --- | --- |
+| `X-TxWatch-Cycle-Id` | Short identifier for the poll cycle that produced the alert. |
+| `X-TxWatch-Idempotency-Key` | Identifier for the individual delivery, used for deduplication. |
+
+The same cycle id is also included as the `cycle_id` field in SSE alert event
+envelopes.
+
+**Stability guarantees:** the cycle id is stable **per poll cycle, not per
+delivery**. All alerts produced by one poll cycle — across contracts, rules, and
+retries — share the same `X-TxWatch-Cycle-Id`. A retried delivery of the same
+alert keeps the original cycle id, so receivers must not treat the cycle id as a
+deduplication key; use `X-TxWatch-Idempotency-Key` for that. Cycle ids are
+opaque strings and should be treated as such (no parsing or ordering
+assumptions).
+
 ### Webhook Signature Verification Security Notice
 
 #### Signing byte range and gzip-compressed bodies
@@ -379,6 +474,9 @@ Verifying the signature over the compressed bytes will always fail and must not
 be interpreted as tampering.
 
 When verifying the `X-TxWatch-Signature` header, receivers **must** use constant-time comparison (e.g. `hmac.compare_digest` in Python or `crypto.timingSafeEqual` in Node.js) rather than naive string comparison (`==`). Standard equality operators leak timing information through byte-by-byte short-circuiting, exposing endpoints to timing attacks.
+
+When `webhook_compress` is enabled, compute and verify the signature over the
+**decompressed** body (see [Webhook compression](#webhook-compression)).
 
 **Python example:**
 ```python

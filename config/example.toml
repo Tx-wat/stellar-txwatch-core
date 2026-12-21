@@ -48,6 +48,7 @@ webhook_url = "https://hooks.example.com/my-webhook"
 # webhook_secret = "${TXWATCH_WEBHOOK_SECRET}"   # optional: HMAC-SHA256 signature sent as X-TxWatch-Signature header (load secrets via ${VAR} interpolation, never inline literals)
 # horizon_url = "https://horizon-testnet.stellar.org"   # optional: per-contract Horizon URL override (defaults to the network's public Horizon)
 # webhook_rule_filter = ["LargeTransfer", "TransactionFailed"]   # optional: only deliver alerts whose rule_type is in this list; empty list (default) delivers all rule types
+# webhook_compress = true   # optional: gzip-compress webhook request bodies and send Content-Encoding: gzip (default: false); the HMAC signature is computed over the uncompressed body
 # alert_cooldown_secs = 300   # optional: suppress repeated alerts of the same rule type for 5 minutes
 
   # Mixed template reference + inline rule: "baseline" expands to the
@@ -59,6 +60,21 @@ webhook_url = "https://hooks.example.com/my-webhook"
   type            = "SuccessRateThreshold"
   min_success_rate = 0.95   # alert when success rate drops below 95%
   window_size      = 100    # over the last 100 transactions
+
+  # Example: LedgerSequenceRange rule (from <= to required).
+  # Fires for transactions whose ledger_sequence falls within [from, to].
+  # Does not fire when Horizon omits ledger_sequence.
+  #  [[contracts.rules]]
+  #  type = "LedgerSequenceRange"
+  #  from = 50000000
+  #  to   = 50100000
+
+  # Example: FunctionCallCount rule (min_count must be >= 1).
+  # Counts invocations of `function_name` per transaction (not per cycle).
+  #  [[contracts.rules]]
+  #  type          = "FunctionCallCount"
+  #  function_name = "mint"
+  #  min_count     = 3
 
 [[contracts]]
 label       = "Mainnet Vault"
@@ -146,7 +162,8 @@ webhook_url = "https://hooks.example.com/bridge-webhook"
 #    Wrong:  webhook_rule_filter = ["LargeTransfer", "NotARule"]
 #    Error:  unknown rule type "NotARule" in webhook_rule_filter
 #    Fix:    use only valid rule types, e.g. LargeTransfer, AdminFunctionCalled,
-#            TransactionFailed, AnyTransaction, FunctionCalled, HighFee
+#            TransactionFailed, AnyTransaction, FunctionCalled, HighFee,
+#            LedgerSequenceRange, FunctionCallCount
 #            (an empty list delivers all rule types)
 #
 # 6) Unknown rule template reference
