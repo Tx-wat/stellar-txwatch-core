@@ -613,7 +613,6 @@ async fn run_internal(
         );
     }
 
-    let counters_for_summary = Arc::clone(&counters);
     let labels_for_summary: Vec<String> = cfg.contracts.iter().map(|c| c.label.clone()).collect();
     let _summary_guard = tokio::spawn(async move {
         loop {
@@ -975,43 +974,52 @@ mod poll_cycle_outcome_tests {
     }
 }
 
-/// Spawn the periodic summary logger. It holds only a `Weak<Counters>`, so once
-/// the polling loop drops its last `Arc<Counters>` the task exits cleanly
-/// instead of keeping the counters alive. A panic inside the logger is logged
-/// and the logger is restarted.
+/// Spawn the periodic summary logger as a single supervised task. It holds only
+/// a `Weak<Counters>`, so once the polling loop drops its last `Arc<Counters>`
+/// the task exits promptly instead of keeping the counters alive.
 fn spawn_summary_logger(
     counters:    &Arc<Counters>,
     n_contracts: usize,
     every:       Duration,
+    labels:      Vec<String>,
 ) -> tokio::task::JoinHandle<()> {
     let weak = Arc::downgrade(counters);
     tokio::spawn(async move {
         loop {
-            let weak = weak.clone();
-            let handle = tokio::spawn(async move {
-                loop {
-                    tokio::time::sleep(every).await;
-                    let Some(c) = weak.upgrade() else { break };
-                    let interval_txs    = c.interval_transactions.swap(0, Ordering::Relaxed);
-                    let interval_alerts = c.interval_alerts.swap(0, Ordering::Relaxed);
-                    let interval_rule_stats = c.take_interval_rule_stats_all();
-                    info!(
-                        contracts             = n_contracts,
-                        transactions_total    = c.transactions.load(Ordering::Relaxed),
-                        alerts_total          = c.alerts.load(Ordering::Relaxed),
-                        transactions_interval = interval_txs,
-                        alerts_interval       = interval_alerts,
-                        rule_evaluated        = interval_rule_stats.total_evaluated(),
-                        rule_matched          = interval_rule_stats.total_matched(),
-                        rule_misses           = interval_rule_stats.total_misses(),
-                        rule_match_ratio      = %interval_rule_stats.format_ratio(),
-                        "60-second summary"
-                    );
-                }
-            });
-            match handle.await {
-                Ok(()) => break,
-                Err(e) => error!(error = ?e, "summary logger panicked — restarting"),
+            tokio::time::sleep(every).await;
+            let Some(c) = weak.upgrade() else { break };
+            let interval_txs        = c.interval_transactions.swap(0, Ordering::Relaxed);
+            let interval_alerts     = c.interval_alerts.swap(0, Ordering::Relaxed);
+            let interval_suppressed = c.interval_suppressed.swap(0, Ordering::Relaxed);
+            let interval_rule_stats = c.take_interval_rule_stats_all();
+            info!(
+                contracts                  = n_contracts,
+                transactions_total         = c.transactions.load(Ordering::Relaxed),
+                alerts_total               = c.alerts.load(Ordering::Relaxed),
+                transactions_interval      = interval_txs,
+                alerts_interval            = interval_alerts,
+                alerts_suppressed_interval = interval_suppressed,
+                rule_evaluated             = interval_rule_stats.total_evaluated(),
+                rule_matched               = interval_rule_stats.total_matched(),
+                rule_misses                = interval_rule_stats.total_misses(),
+                rule_match_ratio           = %interval_rule_stats.format_ratio(),
+                "60-second summary"
+            );
+            // One structured line per contract, so operators can tell which
+            // contract is generating traffic.
+            for (contract, txs, alerts) in c.take_interval_per_contract(&labels) {
+                let rule_stats = c.take_interval_rule_stats(&contract);
+                info!(
+                    contract              = %contract,
+                    transactions_interval = txs,
+                    alerts_interval       = alerts,
+                    rule_evaluated        = rule_stats.total_evaluated(),
+                    rule_matched          = rule_stats.total_matched(),
+                    rule_misses           = rule_stats.total_misses(),
+                    rule_match_ratio      = %rule_stats.format_ratio(),
+                    rule_counts           = %rule_stats.format_counts(),
+                    "60-second summary (per contract)"
+                );
             }
         }
     })
@@ -2753,6 +2761,68 @@ mod tests {
                 ("Contract B".to_string(), 0, 0),
             ]
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn summary_logger_emits_per_contract_interval_lines() {
+        #[derive(Clone, Default)]
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        }
+
+        let logs = Capture::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_writer(move || writer.clone())
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let counters = Arc::new(Counters::default());
+        counters.record_contract("Contract A", 3, 1);
+        counters.record_contract("Contract B", 2, 0);
+
+        let labels = vec!["Contract A".to_string(), "Contract B".to_string()];
+        let handle = spawn_summary_logger(
+            &counters,
+            labels.len(),
+            Duration::from_secs(60),
+            labels,
+        );
+
+        tokio::time::sleep(Duration::from_secs(61)).await;
+        drop(counters);
+        handle.await.expect("summary logger task should finish cleanly");
+
+        let message = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(message.contains("60-second summary (per contract)"), "{message}");
+        assert!(message.contains("contract=Contract A"), "{message}");
+        assert!(message.contains("contract=Contract B"), "{message}");
+        assert!(message.contains("transactions_interval=3"), "{message}");
+        assert!(message.contains("transactions_interval=2"), "{message}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn summary_logger_exits_when_counters_are_dropped() {
+        let counters = Arc::new(Counters::default());
+        let handle = spawn_summary_logger(
+            &counters,
+            usize::from(false),
+            Duration::from_secs(60),
+            Vec::new(),
+        );
+        drop(counters);
+
+        tokio::time::timeout(Duration::from_secs(120), handle)
+            .await
+            .expect("summary logger must exit promptly once counters are dropped")
+            .expect("summary logger task should not panic");
     }
 
     #[test]
