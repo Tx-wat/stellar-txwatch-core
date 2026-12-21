@@ -9,9 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Batched alert envelopes now echo `contract_id`, `network`, optional `tags`, and ordered `rule_names` for receiver-side routing (#707)
-- Environment variable reference documents every interpolable field, missing-variable behaviour, and secret redaction guarantees (#708)
-- Scripted replay test covers `--from-beginning` across cooldowns, per-cycle caps, TimeWindow decisions, and cursor-file preservation (#706)
+- Optional loopback HTTP checks for metrics and SSE endpoints in `txwatch healthcheck` (#697)
+- DNS-pinned webhook clients and strict control-character validation for custom headers (#700)
+- Source excerpts and caret locations for span-bearing TOML configuration errors (#701)
 - JSON Schema export with `txwatch schema` and a CI check for configuration schema drift (#522)
 - Four additional alert rule types: `InsufficientFunds`, `SorobanInvocation`, `SourceAccountMatch`, `TimeWindow`
 - mTLS support for webhook delivery, including pinned-certificate verification
@@ -26,6 +26,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Extracted poll-cycle task dispatch and cursor/state merging behind testable helpers (#698)
 - Webhook delivery now applies the SSRF guard and mTLS/pinned-cert settings to all outbound requests
 - Cursor state is persisted so polling resumes from the last processed ledger on restart
 
