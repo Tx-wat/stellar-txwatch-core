@@ -8,9 +8,7 @@ use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughpu
 use txwatch_config::{AlertRule, Network};
 use txwatch_rules::{evaluate, evaluate_with_tracker, EnrichedTransaction, SuccessRateTracker};
 
-const CONTRACT_ID: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
-const HORIZON_BASE: &str = "https://horizon-testnet.stellar.org";
-const EXPLORER_BASE: &str = "https://stellar.expert/explorer/testnet";
+const CONTRACT_ID: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
 
 fn make_transactions(count: usize) -> Vec<EnrichedTransaction> {
     (0..count)

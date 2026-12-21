@@ -196,7 +196,7 @@ threshold_xlm = 100.0
 horizon_url = "https://private-horizon.example.com"
 
 [[contracts]]
-contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+contract_id = "CAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQMCJB"
 threshold_xlm = 50.0
 "#;
     let cfg = AppConfig::from_str(toml).expect("config should parse");
@@ -449,5 +449,347 @@ rules = ["admin-watch"]
         msg.to_lowercase().contains("duplicate") || msg.contains("admin-watch"),
         "error should be labelled for duplicate template names, got: {}",
         msg
+    );
+}
+
+// ---------------------------------------------------------------------------
+// #656: config include directories
+// ---------------------------------------------------------------------------
+
+fn write_fragment(dir: &TempDir, name: &str, contents: &str) -> PathBuf {
+    let path = dir.path().join(name);
+    std::fs::write(&path, contents).expect("failed to write fragment file");
+    path
+}
+
+#[test]
+fn contracts_dir_merges_fragments_after_inline_contracts() {
+    let dir = TempDir::new().expect("failed to create temp dir");
+    let conf_d = dir.path().join("conf.d");
+    std::fs::create_dir(&conf_d).expect("failed to create conf.d");
+
+    write_fragment(
+        &dir,
+        "conf.d/10-alpha.toml",
+        &format!(
+            "[[contracts]]\nid = \"{}\"\nlabel = \"alpha\"\nthreshold_xlm = 100\n",
+            contract_id(1)
+        ),
+    );
+    write_fragment(
+        &dir,
+        "conf.d/20-beta.toml",
+        &format!(
+            "[[contracts]]\nid = \"{}\"\nlabel = \"beta\"\nthreshold_xlm = 200\n",
+            contract_id(2)
+        ),
+    );
+
+    let main = format!(
+        "poll_interval_seconds = 10\ncontracts_dir = \"conf.d\"\n\n[[contracts]]\nid = \"{}\"\nlabel = \"inline\"\nthreshold_xlm = 50\n",
+        contract_id(0)
+    );
+    let path = write_config(&dir, &main);
+
+    let cfg = AppConfig::from_file(&path).expect("merged config should validate");
+    let labels: Vec<&str> = cfg
+        .contracts
+        .iter()
+        .map(|c| c.label.as_deref().unwrap_or(""))
+        .collect();
+    assert_eq!(
+        labels,
+        vec!["inline", "alpha", "beta"],
+        "inline contracts must come first, then fragments in sorted order"
+    );
+}
+
+#[test]
+fn contracts_dir_rejects_duplicate_labels_naming_fragment() {
+    let dir = TempDir::new().expect("failed to create temp dir");
+    let conf_d = dir.path().join("conf.d");
+    std::fs::create_dir(&conf_d).expect("failed to create conf.d");
+
+    write_fragment(
+        &dir,
+        "conf.d/10-first.toml",
+        &format!(
+            "[[contracts]]\nid = \"{}\"\nlabel = \"shared\"\nthreshold_xlm = 100\n",
+            contract_id(1)
+        ),
+    );
+    write_fragment(
+        &dir,
+        "conf.d/20-second.toml",
+        &format!(
+            "[[contracts]]\nid = \"{}\"\nlabel = \"shared\"\nthreshold_xlm = 100\n",
+            contract_id(2)
+        ),
+    );
+
+    let main = "poll_interval_seconds = 10\ncontracts_dir = \"conf.d\"\n";
+    let path = write_config(&dir, main);
+
+    let err = AppConfig::from_file(&path).expect_err("duplicate labels should be rejected");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("20-second.toml"),
+        "error should name the offending fragment, got: {}",
+        msg
+    );
+    assert!(
+        msg.to_lowercase().contains("duplicate") || msg.contains("shared"),
+        "error should describe the duplicate label, got: {}",
+        msg
+    );
+}
+
+#[test]
+fn contracts_dir_rejects_duplicate_ids_naming_fragment() {
+    let dir = TempDir::new().expect("failed to create temp dir");
+    let conf_d = dir.path().join("conf.d");
+    std::fs::create_dir(&conf_d).expect("failed to create conf.d");
+
+    let dup_id = contract_id(7);
+    write_fragment(
+        &dir,
+        "conf.d/10-first.toml",
+        &format!(
+            "[[contracts]]\nid = \"{}\"\nlabel = \"first\"\nthreshold_xlm = 100\n",
+            dup_id
+        ),
+    );
+    write_fragment(
+        &dir,
+        "conf.d/20-second.toml",
+        &format!(
+            "[[contracts]]\nid = \"{}\"\nlabel = \"second\"\nthreshold_xlm = 100\n",
+            dup_id
+        ),
+    );
+
+    let main = "poll_interval_seconds = 10\ncontracts_dir = \"conf.d\"\n";
+    let path = write_config(&dir, main);
+
+    let err = AppConfig::from_file(&path).expect_err("duplicate ids should be rejected");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("20-second.toml"),
+        "error should name the offending fragment, got: {}",
+        msg
+    );
+    assert!(
+        msg.contains(&dup_id),
+        "error should name the duplicate contract id, got: {}",
+        msg
+    );
+}
+
+#[test]
+fn watcher_reloads_when_fragment_is_edited() {
+    let dir = TempDir::new().expect("failed to create temp dir");
+    let conf_d = dir.path().join("conf.d");
+    std::fs::create_dir(&conf_d).expect("failed to create conf.d");
+
+    let fragment = write_fragment(
+        &dir,
+        "conf.d/10-alpha.toml",
+        &format!(
+            "[[contracts]]\nid = \"{}\"\nlabel = \"alpha\"\nthreshold_xlm = 100\n",
+            contract_id(1)
+        ),
+    );
+
+    let main = "poll_interval_seconds = 10\ncontracts_dir = \"conf.d\"\n";
+    let path = write_config(&dir, main);
+
+    let (tx, rx) = mpsc::channel();
+    let _watcher = txwatch_config::watch_config(&path, move |result| {
+        let _ = tx.send(result);
+    })
+    .expect("failed to start config watcher");
+
+    std::thread::sleep(Duration::from_millis(200));
+
+    std::fs::write(
+        &fragment,
+        format!(
+            "[[contracts]]\nid = \"{}\"\nlabel = \"alpha\"\nthreshold_xlm = 999\n",
+            contract_id(1)
+        ),
+    )
+    .expect("failed to rewrite fragment");
+
+    let result = rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("timed out waiting for fragment-triggered reload");
+    let cfg = result.expect("reload event should carry a valid config");
+    assert_eq!(cfg.contracts.len(), 1);
+    assert_eq!(cfg.contracts[0].threshold_xlm, 999.0);
+}
+
+// ---------------------------------------------------------------------------
+// #657: require_https_webhooks
+// ---------------------------------------------------------------------------
+
+const HTTP_WEBHOOK_CONTRACT: &str = r#"
+[[contracts]]
+id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+label = "treasury"
+threshold_xlm = 100
+webhook_url = "http://hooks.example.com/alert"
+"#;
+
+#[test]
+fn http_webhook_rejected_when_global_require_https_enabled() {
+    let toml = format!(
+        "poll_interval_seconds = 10\nrequire_https_webhooks = true\n{}",
+        HTTP_WEBHOOK_CONTRACT
+    );
+    let err = AppConfig::from_str(&toml)
+        .expect_err("http webhook should fail when require_https_webhooks is on");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("http://"),
+        "error should name the offending scheme, got: {}",
+        msg
+    );
+    assert!(
+        msg.contains("treasury"),
+        "error should name the offending contract, got: {}",
+        msg
+    );
+}
+
+#[test]
+fn http_webhook_accepted_by_default() {
+    let toml = format!("poll_interval_seconds = 10\n{}", HTTP_WEBHOOK_CONTRACT);
+    let cfg = AppConfig::from_str(&toml).expect("http webhook should be accepted by default");
+    assert_eq!(cfg.contracts.len(), 1);
+}
+
+#[test]
+fn per_contract_override_enables_https_requirement() {
+    let toml = r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+label = "treasury"
+threshold_xlm = 100
+webhook_url = "http://hooks.example.com/alert"
+webhook_require_https = true
+"#;
+    let err = AppConfig::from_str(toml)
+        .expect_err("per-contract override should reject http webhook");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("http://") && msg.contains("treasury"),
+        "error should name scheme and contract, got: {}",
+        msg
+    );
+}
+
+#[test]
+fn per_contract_override_disables_global_https_requirement() {
+    let toml = r#"
+poll_interval_seconds = 10
+require_https_webhooks = true
+
+[[contracts]]
+id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM"
+label = "treasury"
+threshold_xlm = 100
+webhook_url = "http://hooks.example.com/alert"
+webhook_require_https = false
+"#;
+    let cfg = AppConfig::from_str(toml)
+        .expect("per-contract override should allow http webhook despite global flag");
+    assert_eq!(cfg.contracts.len(), 1);
+}
+
+// ---------------------------------------------------------------------------
+// #658: TLS material handling
+// ---------------------------------------------------------------------------
+
+#[cfg(unix)]
+#[test]
+fn world_readable_client_key_fails_validation_with_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new().expect("failed to create temp dir");
+    let key_path = dir.path().join("client.key");
+    std::fs::write(&key_path, "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n")
+        .expect("failed to write key file");
+    std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o644))
+        .expect("failed to set key permissions");
+
+    let toml = format!(
+        "poll_interval_seconds = 10\n\n[tls]\nclient_key_path = \"{}\"\n",
+        key_path.display()
+    );
+    let err = AppConfig::from_str(&toml)
+        .expect_err("world-readable client key should fail validation");
+    let msg = err.to_string();
+    assert!(
+        msg.contains("644"),
+        "error should include the observed octal mode, got: {}",
+        msg
+    );
+}
+
+#[test]
+fn symlinked_tls_paths_are_resolved() {
+    let dir = TempDir::new().expect("failed to create temp dir");
+    let real_dir = dir.path().join("real");
+    std::fs::create_dir(&real_dir).expect("failed to create real dir");
+    let real_cert = real_dir.join("client.crt");
+    std::fs::write(&real_cert, "-----BEGIN CERTIFICATE-----\nAAAA\n-----END CERTIFICATE-----\n")
+        .expect("failed to write cert");
+
+    let link = dir.path().join("link.crt");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_cert, &link).expect("failed to create symlink");
+    #[cfg(not(unix))]
+    std::fs::copy(&real_cert, &link).expect("failed to copy cert");
+
+    let toml = format!(
+        "poll_interval_seconds = 10\n\n[tls]\nclient_cert_path = \"{}\"\n",
+        link.display()
+    );
+    let cfg = AppConfig::from_str(&toml).expect("symlinked cert path should validate");
+    let resolved = cfg
+        .tls
+        .as_ref()
+        .and_then(|t| t.client_cert_path.as_ref())
+        .expect("resolved cert path should be stored");
+    assert_eq!(
+        resolved.canonicalize().expect("canonicalize resolved path"),
+        real_cert.canonicalize().expect("canonicalize real path"),
+        "resolved path should point at the symlink target"
+    );
+}
+
+#[test]
+fn debug_output_does_not_leak_key_material() {
+    let dir = TempDir::new().expect("failed to create temp dir");
+    let canary = "CANARY-KEY-MATERIAL-DO-NOT-LEAK";
+    let key_path = dir.path().join("client.key");
+    std::fs::write(
+        &key_path,
+        format!("-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----\n", canary),
+    )
+    .expect("failed to write key file");
+
+    let toml = format!(
+        "poll_interval_seconds = 10\n\n[tls]\nclient_key_path = \"{}\"\n",
+        key_path.display()
+    );
+    let cfg = AppConfig::from_str(&toml).expect("config should parse");
+    let debug = format!("{:?}", cfg);
+    assert!(
+        !debug.contains(canary),
+        "debug output must not contain key material, got: {}",
+        debug
     );
 }
