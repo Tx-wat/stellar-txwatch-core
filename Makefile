@@ -1,4 +1,4 @@
-.PHONY: test clippy fmt build docker docs docs-check
+.PHONY: test clippy fmt build docker docs docs-check schema
 
 test:
 	cargo test --all
@@ -40,3 +40,16 @@ docs-check:
 		fi; \
 	done; \
 	exit $$status
+
+SCHEMA_FILE := config/schema.json
+
+schema:
+	@set -e; \
+	tmp="$$(mktemp)"; \
+	trap 'rm -f "$$tmp"' EXIT; \
+	cargo run --locked --quiet -p txwatch-config --example export_schema > "$$tmp"; \
+	printf '\n' >> "$$tmp"; \
+	awk 'BEGIN { blank = 0 } /^[[:space:]]*$$/ { blank++; next } { while (blank > 0) { print ""; blank-- } print } END { while (blank > 0) { print ""; blank-- } }' "$$tmp" > "$(SCHEMA_FILE)"
+</｜｜DSML｜｜ parameter>
+</｜｜DSML｜｜ invoke>
+</｜｜DSML｜｜ calls>

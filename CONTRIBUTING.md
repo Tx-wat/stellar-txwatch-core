@@ -230,6 +230,13 @@ If you change configuration fields, Serde attributes, or schema descriptions,
 regenerate this file from the repository root:
 
 ```bash
+make schema
+```
+
+`make schema` runs the export example below and formats the output, producing
+byte-stable JSON across repeated runs:
+
+```bash
 cargo run --locked --quiet -p txwatch-config --example export_schema > config/schema.json
 ```
 
@@ -243,8 +250,11 @@ cargo test --locked -p txwatch-config --test schema
 ```
 
 CI runs these tests in the `config-schema` job. The snapshot test fails if the
-generated schema differs from `config/schema.json`. Review the schema changes and
-include the regenerated file in your pull request.
+generated schema differs from `config/schema.json`. The same job also builds the
+CLI, runs `txwatch schema`, and diffs the output against the committed
+`config/schema.json`; any drift fails CI with the diff and a hint to run
+`make schema`. Review the schema changes and include the regenerated file in
+your pull request.
 
 Run the command tests when the CLI builds:
 
@@ -288,6 +298,30 @@ when you add or update dependencies:
 cargo install cargo-deny --locked   # once
 cargo deny check
 ```
+
+## Public API compatibility (cargo-semver-checks)
+
+CI runs [cargo-semver-checks](https://github.com/obi1kenobi/cargo-semver-checks)
+on `main` and on tags. The job compares the public API surface of the workspace
+crates against the latest tagged release and publishes a report artifact.
+
+Breaking changes to public items (for example `AlertPayload`, `dispatch_alerts`,
+or `CursorMap`) fail the job. If a breaking change is intentional, add the
+`breaking-approved` label to the pull request; the job is then allowed to pass
+and the change is documented in the release notes.
+
+To dry-run the check locally before opening a PR:
+
+```bash
+cargo install cargo-semver-checks --locked   # once
+git fetch --tags
+cargo semver-checks check-release --baseline-rev "$(git describe --tags --abbrev=0)"
+```
+
+If the command reports a breaking change you did not intend, adjust the public
+API (or add a new item instead of changing an existing one). If the break is
+intended, label the PR `breaking-approved` and explain the migration path in the
+PR description.
 
 ## Adding Tests
 

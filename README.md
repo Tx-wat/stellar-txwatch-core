@@ -524,6 +524,12 @@ See [docs/alert-rules.md](docs/alert-rules.md) for full details.
 > is a JSON object mapping string keys to string values, copied from the contract's
 > `tags` config and useful for routing and filtering in downstream systems.
 
+> **Batching and payload versioning:** When `batch_alerts_per_tx` is set above `1`, alerts
+> for the same transaction are delivered together in a `BatchedAlertPayload` whose
+> `rules_triggered[]` entries preserve the single-payload fields verbatim. The rationale,
+> compatibility rules, header semantics per batch, and the payload version bump policy are
+> documented in [docs/adr/003-alert-batching-and-versioning.md](docs/adr/003-alert-batching-and-versioning.md).
+
 **Webhook headers:**
 - `Content-Type: application/json`
 - `Content-Length: <length of JSON body in bytes>`
