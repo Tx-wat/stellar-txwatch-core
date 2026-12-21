@@ -33,6 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Cursor-save failures are now escalated rather than silently ignored, preventing unnoticed polling gaps
+- Observed Horizon request rates are tracked and warned on, with fan-out-adjusted startup estimates and per-interval summary counts (#705)
+- TimeWindow rules evaluate against the transaction timestamp instead of the wall clock (#706)
+- Missing environment variables for webhook headers now produce an error that names the variable (#708)
 
 ## [0.1.0] - 2025-01-01
 
