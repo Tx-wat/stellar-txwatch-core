@@ -60,6 +60,8 @@ async fn main() -> anyhow::Result<()> {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: None,
         }],
     };

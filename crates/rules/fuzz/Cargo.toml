@@ -19,3 +19,15 @@ name = "from_horizon"
 path = "fuzz_targets/from_horizon.rs"
 test = false
 doc  = false
+
+[[bin]]
+name = "signer_count"
+path = "fuzz_targets/signer_count.rs"
+test = false
+doc  = false
+
+[[bin]]
+name = "result_code"
+path = "fuzz_targets/result_code.rs"
+test = false
+doc  = false

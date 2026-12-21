@@ -17,16 +17,27 @@
 //! - `txwatch_cursor_save_failures_total` — total failed cursor-file persistence attempts
 //! - `txwatch_circuit_breaker_open_total` — total times a contract entered circuit-breaker state
 //! - `txwatch_horizon_errors_total`     — total Horizon HTTP errors (labelled by `status_code`)
+//! - `txwatch_sse_clients_connected`    — gauge of currently connected SSE clients
+//! - `txwatch_sse_events_sent_total`    — total SSE events pushed, labelled by `event`
+//! - `txwatch_sse_replayed_events_total` — total SSE events replayed from the replay buffer
 //!
 //! And histograms:
 //! - `txwatch_horizon_latency_seconds`  — Horizon API request duration, labelled by `endpoint`
 //! - `txwatch_webhook_latency_ms`       — webhook HTTP attempt latency in milliseconds
 //!
+//! And gauges:
+//! - `txwatch_contracts_active`         — number of configured contracts, labelled by `state` (`enabled`/`disabled`) (issue #748)
+//! - `txwatch_contracts_watched`        — number of watched contracts per network, labelled by `network` (issue #748)
+//! - `txwatch_cursor_persist_lag_txs`   — paging tokens/transactions since the last cursor flush, labelled by `contract` (issue #751)
+//!
 //! An optional HTTP `/metrics` endpoint can be started by calling [`serve_metrics`].
 //! It serves the Prometheus text exposition format on the configured bind address.
 
 use anyhow::{Context, Result};
-use prometheus::{register_int_counter, register_int_counter_vec, IntCounter, IntCounterVec};
+use prometheus::{
+    register_int_counter, register_int_counter_vec, register_int_gauge, IntCounter, IntCounterVec,
+    IntGauge,
+};
 use std::{net::SocketAddr, sync::OnceLock};
 
 use http_body_util::Full;
@@ -63,10 +74,44 @@ fn alerts_suppressed_total() -> &'static IntCounterVec {
     C.get_or_init(|| {
         register_int_counter_vec!(
             "txwatch_alerts_suppressed_total",
-            "Total alerts suppressed because max_alerts_per_cycle was reached (see issue #570)",
-            &["contract"]
+            "Total alerts suppressed, labelled by reason (cooldown|cap|filter)",
+            &["reason"]
         )
         .expect("register txwatch_alerts_suppressed_total")
+    })
+}
+
+fn sse_clients_connected() -> &'static IntGauge {
+    static G: OnceLock<IntGauge> = OnceLock::new();
+    G.get_or_init(|| {
+        register_int_gauge!(
+            "txwatch_sse_clients_connected",
+            "Number of currently connected SSE clients"
+        )
+        .expect("register txwatch_sse_clients_connected")
+    })
+}
+
+fn sse_events_sent_total() -> &'static IntCounterVec {
+    static C: OnceLock<IntCounterVec> = OnceLock::new();
+    C.get_or_init(|| {
+        register_int_counter_vec!(
+            "txwatch_sse_events_sent_total",
+            "Total SSE events pushed to clients, labelled by event name",
+            &["event"]
+        )
+        .expect("register txwatch_sse_events_sent_total")
+    })
+}
+
+fn sse_replayed_events_total() -> &'static IntCounter {
+    static C: OnceLock<IntCounter> = OnceLock::new();
+    C.get_or_init(|| {
+        register_int_counter!(
+            "txwatch_sse_replayed_events_total",
+            "Total SSE events replayed from the replay buffer (Last-Event-ID)"
+        )
+        .expect("register txwatch_sse_replayed_events_total")
     })
 }
 
@@ -174,6 +219,44 @@ fn horizon_errors_total() -> &'static IntCounterVec {
     })
 }
 
+// ── Gauges ────────────────────────────────────────────────────────────────────
+
+fn contracts_active() -> &'static IntGaugeVec {
+    static G: OnceLock<IntGaugeVec> = OnceLock::new();
+    G.get_or_init(|| {
+        register_int_gauge_vec!(
+            "txwatch_contracts_active",
+            "Number of configured contracts by state (enabled/disabled) (see issue #748)",
+            &["state"]
+        )
+        .expect("register txwatch_contracts_active")
+    })
+}
+
+fn contracts_watched() -> &'static IntGaugeVec {
+    static G: OnceLock<IntGaugeVec> = OnceLock::new();
+    G.get_or_init(|| {
+        register_int_gauge_vec!(
+            "txwatch_contracts_watched",
+            "Number of watched contracts per network (see issue #748)",
+            &["network"]
+        )
+        .expect("register txwatch_contracts_watched")
+    })
+}
+
+fn cursor_persist_lag_txs() -> &'static IntGaugeVec {
+    static G: OnceLock<IntGaugeVec> = OnceLock::new();
+    G.get_or_init(|| {
+        register_int_gauge_vec!(
+            "txwatch_cursor_persist_lag_txs",
+            "Paging tokens/transactions since the last cursor flush, per contract (see issue #751)",
+            &["contract"]
+        )
+        .expect("register txwatch_cursor_persist_lag_txs")
+    })
+}
+
 /// Increment the `txwatch_transactions_total` counter by `n`.
 pub fn inc_transactions(n: u64) {
     transactions_total().inc_by(n);
@@ -184,13 +267,12 @@ pub fn inc_alerts(n: u64) {
     alerts_total().inc_by(n);
 }
 
-/// Increment the `txwatch_alerts_suppressed_total` counter for `contract` by `n`.
+/// Increment the `txwatch_alerts_suppressed_total` counter for `reason` by `n`.
 ///
-/// Call this whenever one or more alerts are dropped because the per-cycle
-/// `max_alerts_per_cycle` cap was reached (issue #570).
-pub fn inc_alerts_suppressed(contract: &str, n: u64) {
+/// `reason` must be one of `"cooldown"`, `"cap"` or `"filter"`.
+pub fn inc_alerts_suppressed(reason: &str, n: u64) {
     alerts_suppressed_total()
-        .with_label_values(&[contract])
+        .with_label_values(&[reason])
         .inc_by(n);
 }
 
@@ -266,6 +348,40 @@ pub fn inc_poll_cycle(contract: &str) {
 pub fn inc_horizon_error(status_code: u16) {
     let label = status_code.to_string();
     horizon_errors_total().with_label_values(&[label.as_str()]).inc();
+}
+
+/// Increment the `txwatch_horizon_errors_total` counter for a non-numeric
+/// `status_code` label, e.g. `"transport"` for a request that never received
+/// an HTTP response at all (DNS/TCP/TLS/timeout failures) (see issue #679).
+pub fn inc_horizon_error_label(label: &str) {
+    horizon_errors_total().with_label_values(&[label]).inc();
+}
+
+/// Set the `txwatch_contracts_active` gauge for `state` (`enabled` or `disabled`).
+///
+/// Call this at startup and after each config reload so dashboards can track
+/// capacity against `MAX_CONTRACTS` (issue #748).
+pub fn set_contracts_active(state: &str, count: i64) {
+    contracts_active().with_label_values(&[state]).set(count);
+}
+
+/// Set the `txwatch_contracts_watched` gauge for `network`.
+///
+/// Call this at startup and after each config reload so network mix drift is
+/// visible (issue #748).
+pub fn set_contracts_watched(network: &str, count: i64) {
+    contracts_watched().with_label_values(&[network]).set(count);
+}
+
+/// Set the `txwatch_cursor_persist_lag_txs` gauge for `contract`.
+///
+/// Call this at flush cadence with the distance (in paging tokens or
+/// transactions) between the newest in-memory cursor and the last flushed
+/// cursor; it resets to 0 after a successful flush (issue #751).
+pub fn set_cursor_persist_lag(contract: &str, lag: i64) {
+    cursor_persist_lag_txs()
+        .with_label_values(&[contract])
+        .set(lag);
 }
 
 // ── /metrics HTTP endpoint ────────────────────────────────────────────────────

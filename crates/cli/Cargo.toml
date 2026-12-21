@@ -13,6 +13,10 @@ path = "src/main.rs"
 name = "minimal"
 path = "../../examples/minimal.rs"
 
+[[example]]
+name = "webhook_receiver_e2e"
+path = "../../examples/webhook_receiver_e2e.rs"
+
 [features]
 # Forwards to the poller's Prometheus metrics (also counts failed config reloads).
 metrics = ["txwatch-poller/metrics"]
@@ -36,3 +40,4 @@ hmac               = { workspace = true }
 sha2               = { workspace = true }
 hex                = { workspace = true }
 assert_cmd         = "2"
+flate2             = "1"

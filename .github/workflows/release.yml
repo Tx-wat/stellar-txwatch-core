@@ -79,6 +79,94 @@ jobs:
         if: ${{ !matrix.use_cross }}
         run: cargo build --release -p txwatch --target ${{ matrix.target }}
 
+      # ── Smoke test built binary ───────────────────────────────────────────
+      - name: Smoke test binary (Linux / macOS)
+        if: matrix.archive_ext == 'tar.gz'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TARGET="${{ matrix.target }}"
+          BIN="target/${TARGET}/release/${{ env.BINARY_NAME }}"
+          if [ ! -x "$BIN" ]; then
+            echo "::error title=Smoke test failed (${TARGET})::Binary not found or not executable at ${BIN}"
+            exit 1
+          fi
+
+          echo "Running version check for ${TARGET}"
+          VERSION_OUTPUT="$("$BIN" --version 2>&1)" || {
+            echo "::error title=Smoke test failed (${TARGET})::'${BIN} --version' exited non-zero"
+            echo "$VERSION_OUTPUT"
+            exit 1
+          }
+          echo "$VERSION_OUTPUT"
+
+          # Assert the output contains a non-empty git SHA line
+          SHA_LINE="$(printf '%s\n' "$VERSION_OUTPUT" | grep -iE '^[[:space:]]*(git[[:space:]]+)?sha[[:space:]]*[:=]?[[:space:]]*[0-9a-f]{7,40}[[:space:]]*$' | head -n 1 || true)"
+          if [ -z "$SHA_LINE" ]; then
+            echo "::error title=Smoke test failed (${TARGET})::Version output missing a non-empty git SHA line"
+            echo "$VERSION_OUTPUT"
+            exit 1
+          fi
+
+          echo "Running validate against config/example.toml for ${TARGET}"
+          if ! "$BIN" --config config/example.toml validate; then
+            echo "::error title=Smoke test failed (${TARGET})::'${BIN} --config config/example.toml validate' exited non-zero"
+            exit 1
+          fi
+
+          VERSION_LINE="$(printf '%s\n' "$VERSION_OUTPUT" | head -n 1)"
+          {
+            echo "### Smoke test: ${TARGET}"
+            echo ""
+            echo "- Version: \`${VERSION_LINE}\`"
+            echo "- Git SHA: \`${SHA_LINE}\`"
+            echo "- \`validate\` on config/example.toml: passed"
+            echo ""
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Smoke test binary (Windows)
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $Target = "${{ matrix.target }}"
+          $Bin = "target\$Target\release\${{ env.BINARY_NAME }}.exe"
+          if (-not (Test-Path $Bin)) {
+            Write-Error "::error title=Smoke test failed ($Target)::Binary not found at $Bin"
+            exit 1
+          }
+
+          Write-Host "Running version check for $Target"
+          $VersionOutput = & $Bin --version 2>&1 | Out-String
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "::error title=Smoke test failed ($Target)::'$Bin --version' exited with $LASTEXITCODE`n$VersionOutput"
+            exit 1
+          }
+          Write-Host $VersionOutput
+
+          $ShaLine = ($VersionOutput -split "`r?`n" | Where-Object { $_ -match '^\s*(git\s+)?sha\s*[:=]?\s*[0-9a-f]{7,40}\s*$' } | Select-Object -First 1)
+          if (-not $ShaLine) {
+            Write-Error "::error title=Smoke test failed ($Target)::Version output missing a non-empty git SHA line`n$VersionOutput"
+            exit 1
+          }
+
+          Write-Host "Running validate against config/example.toml for $Target"
+          & $Bin --config config/example.toml validate
+          if ($LASTEXITCODE -ne 0) {
+            Write-Error "::error title=Smoke test failed ($Target)::'$Bin --config config/example.toml validate' exited with $LASTEXITCODE"
+            exit 1
+          }
+
+          $VersionLine = ($VersionOutput -split "`r?`n" | Where-Object { $_.Trim() -ne '' } | Select-Object -First 1)
+          @(
+            "### Smoke test: $Target"
+            ""
+            "- Version: ``$VersionLine``"
+            "- Git SHA: ``$($ShaLine.Trim())``"
+            "- ``validate`` on config/example.toml: passed"
+            ""
+          ) | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Append -Encoding utf8
+
       # ── Package binary ────────────────────────────────────────────────────
       - name: Package binary (Linux / macOS)
         if: matrix.archive_ext == 'tar.gz'
