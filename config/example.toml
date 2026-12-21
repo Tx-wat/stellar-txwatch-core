@@ -42,7 +42,7 @@ baseline = [
 [[contracts]]
 label       = "My Escrow Contract"
 # Replace with your actual Soroban contract address (56 characters, starts with 'C')
-contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
 network     = "testnet"
 webhook_url = "https://hooks.example.com/my-webhook"
 # webhook_secret = "${TXWATCH_WEBHOOK_SECRET}"   # optional: HMAC-SHA256 signature sent as X-TxWatch-Signature header (load secrets via ${VAR} interpolation, never inline literals)
@@ -79,7 +79,7 @@ webhook_url = "https://hooks.example.com/my-webhook"
 [[contracts]]
 label       = "Mainnet Vault"
 # Replace with your actual Soroban contract address (56 characters, starts with 'C')
-contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+contract_id = "CAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQMCJ"
 network     = "mainnet"
 webhook_url = "https://hooks.example.com/vault-webhook"
 # horizon_url = "https://my-private-horizon.example.com"   # optional: per-contract Horizon URL override
@@ -106,7 +106,7 @@ webhook_url = "https://hooks.example.com/vault-webhook"
 [[contracts]]
 label       = "Mainnet Bridge Gateway"
 # Replace with your actual Soroban contract address (56 characters, starts with 'C')
-contract_id = "CDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
+contract_id = "CAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBRQDC"
 # network must be one of: mainnet / testnet / futurenet
 network     = "mainnet"
 # webhook_url can differ per contract — this allows routing alerts to different endpoints

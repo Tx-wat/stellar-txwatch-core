@@ -1104,6 +1104,20 @@ impl WatchedContract {
             ));
         }
 
+        // Issue #678: the shape check above (prefix/length/charset) accepts
+        // strings that are not actually valid StrKey-encoded addresses — a
+        // single mistyped character still passes it, but fails the CRC16
+        // checksum embedded by the StrKey encoding (SEP-23). Decode and verify
+        // the checksum so copy/paste typos in a contract id are caught at
+        // config-load time instead of surfacing later as silent poll failures.
+        if let Err(e) = verify_strkey_checksum(&self.contract_id, STRKEY_VERSION_CONTRACT) {
+            bail!(contract_validation_message(
+                &self.label,
+                "contract_id",
+                format!("'{}' failed StrKey checksum validation: {}", self.contract_id, e)
+            ));
+        }
+
         validate_webhook_headers_for(Some(&self.label), &self.webhook_headers)?;
 
         let parsed_url = Url::parse(&self.webhook_url).map_err(|e| {
@@ -1558,6 +1572,83 @@ fn check_dir_writable(dir: &Path) -> Result<()> {
     }
 }
 
+// ── StrKey checksum validation (SEP-23, issue #678) ────────────────────────────
+
+/// Version byte for a Stellar contract address ('C...').
+const STRKEY_VERSION_CONTRACT: u8 = 0x10;
+/// Version byte for a Stellar ed25519 account address ('G...').
+#[allow(dead_code)]
+const STRKEY_VERSION_ACCOUNT: u8 = 0x30;
+
+const BASE32_ALPHABET: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+
+/// Decodes an RFC 4648 base32 string (uppercase, no padding) into raw bytes.
+fn base32_decode(input: &str) -> Result<Vec<u8>> {
+    let mut bits: u64 = 0;
+    let mut bit_count: u32 = 0;
+    let mut out = Vec::with_capacity(input.len() * 5 / 8);
+    for c in input.bytes() {
+        let val = BASE32_ALPHABET
+            .iter()
+            .position(|&b| b == c)
+            .ok_or_else(|| anyhow::anyhow!("invalid base32 character '{}'", c as char))?;
+        bits = (bits << 5) | val as u64;
+        bit_count += 5;
+        if bit_count >= 8 {
+            bit_count -= 8;
+            out.push(((bits >> bit_count) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+/// CRC16-XModem (poly 0x1021, init 0x0000, no reflect, no final xor) — the
+/// checksum algorithm StrKey (SEP-23) uses.
+fn crc16_xmodem(data: &[u8]) -> u16 {
+    let mut crc: u16 = 0;
+    for &byte in data {
+        crc ^= (byte as u16) << 8;
+        for _ in 0..8 {
+            if crc & 0x8000 != 0 {
+                crc = (crc << 1) ^ 0x1021;
+            } else {
+                crc <<= 1;
+            }
+        }
+    }
+    crc
+}
+
+/// Decodes a StrKey-encoded address and verifies its version byte and
+/// trailing CRC16 checksum (SEP-23). `expected_version` is e.g.
+/// [`STRKEY_VERSION_CONTRACT`] for 'C...' addresses or
+/// [`STRKEY_VERSION_ACCOUNT`] for 'G...' addresses.
+fn verify_strkey_checksum(value: &str, expected_version: u8) -> Result<()> {
+    let decoded = base32_decode(value)?;
+    if decoded.len() < 3 {
+        bail!("decoded StrKey payload too short ({} bytes)", decoded.len());
+    }
+    let (payload, checksum_bytes) = decoded.split_at(decoded.len() - 2);
+    let version = payload[0];
+    if version != expected_version {
+        bail!(
+            "unexpected StrKey version byte 0x{:02x} (expected 0x{:02x})",
+            version,
+            expected_version
+        );
+    }
+    let expected_checksum = u16::from_le_bytes([checksum_bytes[0], checksum_bytes[1]]);
+    let actual_checksum = crc16_xmodem(payload);
+    if expected_checksum != actual_checksum {
+        bail!(
+            "checksum mismatch (expected 0x{:04x}, computed 0x{:04x})",
+            expected_checksum,
+            actual_checksum
+        );
+    }
+    Ok(())
+}
+
 // ── Env-var interpolation ─────────────────────────────────────────────────────
 
 /// Resolves a `${VAR_NAME}` reference to the corresponding environment variable.
@@ -1619,6 +1710,25 @@ impl AppConfig {
                 })?;
             }
             contract.webhook_url = resolve_env_interpolation(&contract.webhook_url)?;
+
+            // Issue #677: TLS file paths may reference an env var (e.g. when the
+            // client cert/key/CA bundle path is injected at deploy time rather than
+            // baked into the config file). Resolved before `TlsConfig::validate`
+            // checks file existence, so `${VAR}` paths are validated the same way
+            // as literal paths.
+            if let Some(tls) = &mut contract.tls {
+                tls.client_cert = resolve_env_interpolation(&tls.client_cert).map_err(|e| {
+                    anyhow::anyhow!("contract '{}': could not resolve tls.client_cert: {}", contract.label, e)
+                })?;
+                tls.client_key = resolve_env_interpolation(&tls.client_key).map_err(|e| {
+                    anyhow::anyhow!("contract '{}': could not resolve tls.client_key: {}", contract.label, e)
+                })?;
+                if let Some(ca) = &tls.ca_cert {
+                    tls.ca_cert = Some(resolve_env_interpolation(ca).map_err(|e| {
+                        anyhow::anyhow!("contract '{}': could not resolve tls.ca_cert: {}", contract.label, e)
+                    })?);
+                }
+            }
         }
         Ok(())
     }
@@ -1995,7 +2105,7 @@ mod tests {
     fn valid_contract() -> WatchedContract {
         WatchedContract {
             label: "Test".into(),
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
             network: Network::Testnet,
             rules: vec![RuleEntry::Inline(AlertRule::AnyTransaction)],
             webhook_url: "https://example.com/hook".into(),
@@ -2022,7 +2132,7 @@ mod tests {
     fn enabled_defaults_to_true_and_can_be_disabled() {
         let base = r#"
 label = "A"
-contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
 network = "testnet"
 rules = []
 webhook_url = "https://example.com/hook"
@@ -2092,21 +2202,21 @@ webhook_url = "https://example.com/hook"
     fn global_allow_internal_webhook_urls_propagates_to_contracts() {
         let mut unset = valid_contract();
         unset.label = "Unset".into();
-        unset.contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
+        unset.contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into();
         unset.webhook_url = "http://127.0.0.1/hook".into();
         unset.allow_internal_webhook_urls = None;
 
         let mut explicit_false = valid_contract();
         explicit_false.label = "ExplicitFalse".into();
         explicit_false.contract_id =
-            "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
+            "CAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQMCJ".into();
         explicit_false.webhook_url = "https://example.com/hook".into();
         explicit_false.allow_internal_webhook_urls = Some(false);
 
         let mut explicit_true = valid_contract();
         explicit_true.label = "ExplicitTrue".into();
         explicit_true.contract_id =
-            "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC".into();
+            "CAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAODX".into();
         explicit_true.webhook_url = "https://example.com/hook".into();
         explicit_true.allow_internal_webhook_urls = Some(true);
 
@@ -2230,7 +2340,7 @@ webhook_url = "https://example.com/hook"
     fn alert_cooldown_secs_defaults_to_none_and_parses_from_toml() {
         let raw = r#"
             label = "x"
-            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
             network = "testnet"
             webhook_url = "https://example.com/hook"
             [[rules]]
@@ -2265,7 +2375,7 @@ webhook_url = "https://example.com/hook"
             max_alerts_per_cycle = 50
             [[contracts]]
             label = "x"
-            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
             network = "testnet"
             webhook_url = "https://example.com/hook"
             max_alerts_per_cycle = 5
@@ -2314,7 +2424,7 @@ webhook_url = "https://example.com/hook"
             poll_interval_seconds = 10
             [[contracts]]
             label = "x"
-            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
             network = "testnet"
             webhook_url = "https://example.com/hook"
             [[contracts.rules]]
@@ -2332,7 +2442,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds = 30
             [[contracts]]
             label = "x"
-            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
             network = "testnet"
             webhook_url = "https://example.com/hook"
             webhook_timeout_seconds = 45
@@ -2386,7 +2496,7 @@ webhook_url = "https://example.com/hook"
     fn max_alerts_per_minute_is_parsed_from_toml() {
         let raw = r#"
             label = "x"
-            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
             network = "testnet"
             webhook_url = "https://example.com/hook"
             max_alerts_per_minute = 30
@@ -2422,7 +2532,7 @@ webhook_url = "https://example.com/hook"
     fn cursor_alias_is_parsed_from_toml() {
         let raw = r#"
             label = "NewName"
-            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
             network = "testnet"
             webhook_url = "https://example.com/hook"
             cursor_alias = "OldName"
@@ -2552,7 +2662,7 @@ webhook_url = "https://example.com/hook"
             poll_interval_seconds = 10
             [[contracts]]
             label = "x"
-            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
             network = "testnet"
             webhook_url = "https://example.com/hook"
             horizon_url = "https://my-private-horizon.example.com"
@@ -2572,7 +2682,7 @@ webhook_url = "https://example.com/hook"
     fn webhook_rule_filter_defaults_to_empty() {
         let raw = r#"
             label = "x"
-            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
             network = "testnet"
             webhook_url = "https://example.com/hook"
             [[rules]]
@@ -2587,7 +2697,7 @@ webhook_url = "https://example.com/hook"
     fn webhook_rule_filter_parses_from_toml() {
         let raw = r#"
             label = "x"
-            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
             network = "testnet"
             webhook_url = "https://example.com/hook"
             webhook_rule_filter = ["LargeTransfer", "HighFee"]
@@ -2822,6 +2932,26 @@ webhook_url = "https://example.com/hook"
     }
 
     #[test]
+    fn rejects_contract_id_with_bad_checksum() {
+        // Right shape (prefix/length/charset) but the trailing checksum bytes
+        // don't match a CRC16-XModem over the rest — a single mistyped
+        // character, which the old shape-only check let through (issue #678).
+        let mut c = valid_contract();
+        c.contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("StrKey checksum"), "{err}");
+    }
+
+    #[test]
+    fn strkey_checksum_accepts_valid_address() {
+        assert!(verify_strkey_checksum(
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
+            STRKEY_VERSION_CONTRACT
+        )
+        .is_ok());
+    }
+
+    #[test]
     fn rejects_bad_webhook_url() {
         let mut c = valid_contract();
         c.webhook_url = "ftp://bad".into();
@@ -2885,7 +3015,7 @@ webhook_url = "https://example.com/hook"
         let raw = format!(
             r#"
             label = "x"
-            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
             network = "testnet"
             webhook_url = "https://example.com/hook"
             [[rules]]
@@ -3244,7 +3374,7 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn contract_type_derives_from_contract_id_prefix() {
         assert_eq!(
-            ContractType::from_contract_id("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            ContractType::from_contract_id("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"),
             Some(ContractType::Soroban)
         );
         assert_eq!(
@@ -3361,7 +3491,7 @@ webhook_url = "https://example.com/hook"
     fn rejects_same_label_with_different_contract_ids() {
         let first = valid_contract();
         let mut second = valid_contract();
-        second.contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
+        second.contract_id = "CAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQMCJ".into();
         let err = config_with(vec![first, second]).validate().unwrap_err();
         assert!(
             err.to_string().contains("duplicate contract label 'Test'"),
@@ -3387,7 +3517,7 @@ webhook_url = "https://example.com/hook"
         let err = config_with(vec![first, second]).validate().unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("duplicate contract_id"), "got: {}", msg);
-        assert!(msg.contains("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), "got: {}", msg);
+        assert!(msg.contains("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"), "got: {}", msg);
         assert!(msg.contains("testnet"), "got: {}", msg);
     }
 
@@ -3533,7 +3663,7 @@ webhook_url = "https://example.com/hook"
     fn tags_deserialise_from_toml() {
         let raw = r#"
             label = "My Contract"
-            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
             network = "testnet"
             webhook_url = "https://example.com/hook"
             tags = { team = "defi", env = "prod", severity = "high" }
@@ -3591,7 +3721,7 @@ webhook_url = "https://example.com/hook"
             poll_interval_seconds = 9999
             [[contracts]]
             label = "x"
-            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
             network = "testnet"
             webhook_url = "https://example.com/hook"
             [[contracts.rules]]
@@ -3687,7 +3817,7 @@ webhook_url = "https://example.com/hook"
             poll_interval_seconds = 10
             [[contracts]]
             label = "x"
-            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
             network = "testnet"
             webhook_url = "https://example.com/hook"
             [[contracts.rules]]
@@ -3711,7 +3841,7 @@ webhook_url = "https://example.com/hook"
             poll_interval_seconds = "ten"
             [[contracts]]
             label = "x"
-            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
             network = "testnet"
             webhook_url = "https://example.com/hook"
             [[contracts.rules]]
@@ -4007,14 +4137,14 @@ mod issue_regressions {
 
             [[contracts]]
             label = "Templated"
-            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
             network = "testnet"
             webhook_url = "https://example.com/hook"
             rules = ["admin-watch", { type = "AnyTransaction" }]
 
             [[contracts]]
             label = "Inline"
-            contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+            contract_id = "CAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQMCJ"
             network = "testnet"
             webhook_url = "https://example.com/hook"
             rules = [
@@ -4048,7 +4178,7 @@ mod issue_regressions {
 
             [[contracts]]
             label = "MyContract"
-            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
             network = "testnet"
             webhook_url = "https://example.com/hook"
             rules = ["does-not-exist"]
@@ -4070,7 +4200,7 @@ mod issue_regressions {
 
             [[contracts]]
             label = "MyContract"
-            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
             network = "testnet"
             webhook_url = "https://example.com/hook"
             rules = ["admin-watch"]

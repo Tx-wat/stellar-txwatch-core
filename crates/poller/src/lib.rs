@@ -133,6 +133,66 @@ pub mod metrics;
 #[cfg(feature = "metrics")]
 pub use metrics::serve_metrics;
 
+// ── Typed Horizon fetch errors (issue #679) ────────────────────────────────────
+
+/// Classifies a Horizon fetch failure on the live polling path so operators
+/// can distinguish transient/rate-limit conditions from genuine HTTP errors
+/// and raw transport failures, and so each class can be counted separately
+/// (`txwatch_horizon_errors_total{status_code=...}`).
+#[derive(Debug)]
+enum HorizonFetchError {
+    /// The request never got an HTTP response (DNS, TCP, TLS, timeout, etc).
+    Transport(String),
+    /// Horizon answered 429 Too Many Requests.
+    RateLimited { retry_after: u64 },
+    /// Horizon answered 410 Gone (paging cursor expired).
+    CursorExpired,
+    /// Any other non-success HTTP status.
+    HttpStatus(u16),
+}
+
+impl std::fmt::Display for HorizonFetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HorizonFetchError::Transport(e) => write!(f, "Horizon request failed before a response was received: {e}"),
+            HorizonFetchError::RateLimited { retry_after } => {
+                write!(f, "Horizon returned 429 Too Many Requests (retry after {retry_after}s)")
+            }
+            HorizonFetchError::CursorExpired => write!(f, "Horizon returned 410 Gone (cursor expired)"),
+            HorizonFetchError::HttpStatus(code) => write!(f, "Horizon returned HTTP {code}"),
+        }
+    }
+}
+
+impl std::error::Error for HorizonFetchError {}
+
+impl HorizonFetchError {
+    /// Label used for the `status_code` metric dimension. Transport failures
+    /// (no HTTP response at all) get the synthetic label `"transport"` rather
+    /// than being silently dropped from the metric.
+    fn metric_label(&self) -> String {
+        match self {
+            HorizonFetchError::Transport(_) => "transport".to_string(),
+            HorizonFetchError::RateLimited { .. } => "429".to_string(),
+            HorizonFetchError::CursorExpired => "410".to_string(),
+            HorizonFetchError::HttpStatus(code) => code.to_string(),
+        }
+    }
+}
+
+#[cfg(feature = "metrics")]
+fn record_horizon_fetch_error(err: &HorizonFetchError) {
+    let label = err.metric_label();
+    if let Ok(code) = label.parse::<u16>() {
+        metrics::inc_horizon_error(code);
+    } else {
+        metrics::inc_horizon_error_label(&label);
+    }
+    if matches!(err, HorizonFetchError::RateLimited { .. }) {
+        metrics::inc_horizon_rate_limits();
+    }
+}
+
 // ── Horizon response shapes ───────────────────────────────────────────────────
 
 /// A Horizon transaction record that may include inline operations via `join=operations`.
@@ -503,6 +563,28 @@ async fn run_internal(
         interval_secs  = cfg.poll_interval_seconds,
         "TxWatch polling engine started"
     );
+
+    // Issue #680: optional one-shot Horizon connectivity preflight, run once
+    // per distinct configured network at startup (not per contract — many
+    // contracts typically share the same network/Horizon base URL). Warn-only:
+    // a failed probe is logged but never aborts startup, since Horizon may be
+    // transiently unreachable while the regular poll loop's own retry/backoff
+    // and circuit breaker handle sustained failures.
+    if cfg.horizon_startup_check {
+        for (network, base_url) in &horizon_urls {
+            match client.get(*base_url).send().await {
+                Ok(resp) if resp.status().is_success() => {
+                    info!(network = %network, horizon_url = %base_url, status = %resp.status(), "Horizon startup preflight succeeded");
+                }
+                Ok(resp) => {
+                    warn!(network = %network, horizon_url = %base_url, status = %resp.status(), "Horizon startup preflight returned a non-success status");
+                }
+                Err(e) => {
+                    warn!(network = %network, horizon_url = %base_url, error = %e, "Horizon startup preflight failed");
+                }
+            }
+        }
+    }
 
     #[cfg(feature = "metrics")]
     metrics::inc_config_reload();
@@ -1279,11 +1361,15 @@ async fn poll_contract_with_cooldowns(
         // one HTTP request per transaction.
         let url = transactions_url(poll_base, &contract.contract_id, &page_cursor, page_size);
 
-        let response = client
-            .get(&url)
-            .send()
-            .await
-            .with_context(|| format!("GET {} failed", url))?;
+        let response = match client.get(&url).send().await {
+            Ok(r) => r,
+            Err(e) => {
+                let fetch_err = HorizonFetchError::Transport(e.to_string());
+                #[cfg(feature = "metrics")]
+                record_horizon_fetch_error(&fetch_err);
+                return Err(anyhow::Error::new(fetch_err)).with_context(|| format!("GET {} failed", url));
+            }
+        };
 
         if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
             let retry_after = response
@@ -1306,7 +1392,10 @@ async fn poll_contract_with_cooldowns(
         }
 
         if !response.status().is_success() {
-            anyhow::bail!("Horizon returned HTTP {} for {}", response.status(), url);
+            let fetch_err = HorizonFetchError::HttpStatus(response.status().as_u16());
+            #[cfg(feature = "metrics")]
+            record_horizon_fetch_error(&fetch_err);
+            return Err(anyhow::Error::new(fetch_err)).with_context(|| format!("for {}", url));
         }
 
         let page: HorizonPage<HorizonTransactionWithOps> = response
@@ -1773,7 +1862,7 @@ mod tests {
         }
     }
 
-    const CONTRACT_ID: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    const CONTRACT_ID: &str = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
 
     /// Issue #23: when Horizon returns inline operations via join=operations,
     /// the poller must parse them correctly without making a separate /operations request.
@@ -1820,7 +1909,7 @@ mod tests {
         let client = Client::new();
         let contract = WatchedContract {
             label:       "test".into(),
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
             network:     Network::Testnet,
             rules:       vec![AlertRule::FunctionCalled { function_name: "withdraw".into() }],
             webhook_url: format!("{}/hook", receiver.uri()),
@@ -1895,7 +1984,7 @@ mod tests {
         let client = Client::new();
         let contract = WatchedContract {
             label:       "capped".into(),
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
             network:     Network::Testnet,
             rules:       vec![AlertRule::AnyTransaction],
             webhook_url: format!("{}/hook", receiver.uri()),
@@ -2228,7 +2317,7 @@ mod tests {
             .await;
 
         let client = Client::new();
-        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
         let mut cursors: HashMap<String, String> = HashMap::new();
         cursors.insert(contract_id.to_string(), "now".to_string());
 
@@ -2274,7 +2363,7 @@ mod tests {
             .await;
 
         let client = Client::new();
-        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
         let mut cursors: HashMap<String, String> = HashMap::new();
         cursors.insert(contract_id.to_string(), "12345".to_string());
 
@@ -2323,7 +2412,7 @@ mod tests {
             .await;
 
         let client = Client::new();
-        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
         let mut cursors: HashMap<String, String> = HashMap::new();
         cursors.insert(contract_id.to_string(), "now".to_string());
 
@@ -2385,7 +2474,7 @@ mod tests {
             .await;
 
         let client = Client::new();
-        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
         let mut cursors: HashMap<String, String> = HashMap::new();
         cursors.insert(contract_id.to_string(), "now".to_string());
 
@@ -2552,7 +2641,7 @@ mod tests {
             .await;
 
         let client      = Client::new();
-        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
         let mut cursors: HashMap<String, String> = HashMap::new();
         cursors.insert(contract_id.to_string(), "now".to_string());
 
@@ -2645,7 +2734,7 @@ mod tests {
             contracts: vec![
                 WatchedContract {
                     label:       "Contract A".into(),
-                    contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+                    contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
                     network:     txwatch_config::Network::Testnet,
                     rules:       vec![txwatch_config::AlertRule::AnyTransaction],
                     webhook_url: "https://hooks.example.com/a".into(),
@@ -2668,7 +2757,7 @@ mod tests {
                 },
                 WatchedContract {
                     label:       "Contract B".into(),
-                    contract_id: "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into(),
+                    contract_id: "CAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQMCJ".into(),
                     network:     txwatch_config::Network::Mainnet,
                     rules:       vec![txwatch_config::AlertRule::AnyTransaction],
                     webhook_url: "https://hooks.example.com/b".into(),
@@ -2802,7 +2891,7 @@ mod tests {
         let client   = Client::new();
         let contract = WatchedContract {
             label:       "Contract".into(),
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
             network:     Network::Testnet,
             rules:       vec![AlertRule::AnyTransaction],
             webhook_url: format!("{}/hooks", receiver.uri()),
@@ -2948,7 +3037,7 @@ mod tests {
         let client = Client::new();
         let contract = WatchedContract {
             label:       "Contract".into(),
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
             network:     Network::Testnet,
             rules:       vec![AlertRule::AnyTransaction],
             webhook_url: format!("{}/hooks", receiver.uri()),

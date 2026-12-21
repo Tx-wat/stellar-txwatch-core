@@ -437,7 +437,7 @@ fn cursor_advances_after_each_transaction() {
     use txwatch_poller::CursorMap;
     use txwatch_config::{AlertRule, Network, WatchedContract};
 
-    let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
     let contract = WatchedContract {
         label: "test".into(),
         contract_id: contract_id.into(),
@@ -806,9 +806,9 @@ async fn contracts_polled_concurrently() {
         );
         c.label = label.to_string();
         c.contract_id = if label == "A" {
-            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string()
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".to_string()
         } else {
-            "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".to_string()
+            "CAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQMCJ".to_string()
         };
         c.test_horizon_base_url = Some(horizon_uri.to_string());
         c

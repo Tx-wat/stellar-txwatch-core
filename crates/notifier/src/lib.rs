@@ -1954,7 +1954,7 @@ mod tests {
     }
 
     fn sample_payload() -> AlertPayload {
-        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
         AlertPayload {
             label:               "Test Contract".into(),
             contract_id:         contract_id.into(),
