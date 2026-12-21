@@ -125,6 +125,17 @@ jobs:
         # config schema (missing/unknown fields).
         run: cargo run -- --config config/example.toml validate
 
+      - name: Golden payload fixture diff test
+        # Serialises a constructed AlertPayload per AlertRule variant and diffs
+        # it field-by-field against the committed fixtures in
+        # crates/rules/tests/fixtures/, enforcing exact key sets.
+        run: cargo test --locked -p txwatch-rules --test golden_payload
+
+      - name: Cross-check payload fixtures against docs tables
+        # Fails if the README webhook payload table / docs/alert-rules.md fields
+        # table and the serde keys in the golden fixtures diverge.
+        run: ./scripts/check-payload-docs.sh
+
   # ── Config schema ───────────────────────────────────────────────────────────
   config-schema:
     name: Config schema and drift check

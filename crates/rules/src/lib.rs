@@ -520,8 +520,8 @@ pub struct AlertPayload {
 /// Per-contract rolling window of transaction outcomes (success/failure).
 ///
 /// Used by `AlertRule::SuccessRateThreshold` to compute the success ratio over the
-/// last `window_size` transactions. The window is bounded by the largest
-/// `window_size` seen for that contract, so memory stays proportional to the
+/// last `window_txs` transactions. The window is bounded by the largest
+/// `window_txs` seen for that contract, so memory stays proportional to the
 /// configured window rather than the number of transactions observed.
 #[derive(Debug, Default)]
 pub struct SuccessRateTracker {
@@ -556,6 +556,24 @@ impl SuccessRateTracker {
     pub fn forget(&mut self, contract_id: &str) {
         self.windows.remove(contract_id);
     }
+}
+
+/// Validate the parameters of a `SuccessRateThreshold` rule.
+///
+/// `window_txs` must be non-zero and `min_success_ratio` must satisfy
+/// `0.0 < r <= 1.0` (and be finite). Returns an error describing the first
+/// violated bound.
+pub fn validate_success_rate_threshold(window_txs: u32, min_success_ratio: f64) -> Result<()> {
+    if window_txs == 0 {
+        bail!("SuccessRateThreshold requires window_txs > 0");
+    }
+    if !min_success_ratio.is_finite() || min_success_ratio <= 0.0 || min_success_ratio > 1.0 {
+        bail!(
+            "SuccessRateThreshold requires 0 < min_success_ratio <= 1, got {}",
+            min_success_ratio
+        );
+    }
+    Ok(())
 }
 
 // ── Rule evaluation ───────────────────────────────────────────────────────────
@@ -1668,6 +1686,193 @@ mod tests {
         assert_eq!(transaction_result_code("%%% not base64 %%%"), None);
         assert_eq!(transaction_result_code("AAAAAAAAAGQ="), None); // 8 bytes only
         assert_eq!(transaction_result_code(""), None);
+    }
+
+    // ── Issue #647: boundary-length inputs for the result-code decoder ────────
+
+    /// Encode `len` zero bytes as standard base64.
+    fn zero_bytes_b64(len: usize) -> String {
+        use base64::Engine;
+        base64::engine::general_purpose::STANDARD.encode(vec![0u8; len])
+    }
+
+    #[test]
+    fn transaction_result_code_boundary_lengths_around_12_bytes() {
+        // 11 bytes: one byte short of the 12-byte minimum → None.
+        assert_eq!(transaction_result_code(&zero_bytes_b64(11)), None);
+        // 12 bytes: exactly the minimum → Some(0) (all-zero discriminant).
+        assert_eq!(transaction_result_code(&zero_bytes_b64(12)), Some(0));
+        // 13 bytes: one byte above the minimum → still Some(0).
+        assert_eq!(transaction_result_code(&zero_bytes_b64(13)), Some(0));
+        // 8 bytes (feeCharged only) → None.
+        assert_eq!(transaction_result_code(&zero_bytes_b64(8)), None);
+        // 0 bytes → None.
+        assert_eq!(transaction_result_code(&zero_bytes_b64(0)), None);
+    }
+
+    #[test]
+    fn transaction_result_code_reads_discriminant_from_bytes_8_to_12() {
+        use base64::Engine;
+        let mut bytes = vec![0u8; 12];
+        bytes[8..12].copy_from_slice(&(-7_i32).to_be_bytes());
+        let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+        assert_eq!(transaction_result_code(&encoded), Some(-7));
+    }
+
+    // ── Issue #640: SuccessRateThreshold rule ────────────────────────────────
+
+    fn success_rate_rule(window_txs: u32, min_success_ratio: f64) -> AlertRule {
+        AlertRule::SuccessRateThreshold { window_txs, min_success_ratio }
+    }
+
+    #[test]
+    fn success_rate_threshold_validation_accepts_valid_bounds() {
+        assert!(validate_success_rate_threshold(1, 1.0).is_ok());
+        assert!(validate_success_rate_threshold(10, 0.5).is_ok());
+        assert!(validate_success_rate_threshold(100, 0.0001).is_ok());
+    }
+
+    #[test]
+    fn success_rate_threshold_validation_rejects_invalid_bounds() {
+        assert!(validate_success_rate_threshold(0, 0.5).is_err());
+        assert!(validate_success_rate_threshold(10, 0.0).is_err());
+        assert!(validate_success_rate_threshold(10, -0.1).is_err());
+        assert!(validate_success_rate_threshold(10, 1.0001).is_err());
+        assert!(validate_success_rate_threshold(10, f64::NAN).is_err());
+        assert!(validate_success_rate_threshold(10, f64::INFINITY).is_err());
+    }
+
+    #[test]
+    fn success_rate_threshold_does_not_fire_on_incomplete_window() {
+        let mut tracker = SuccessRateTracker::new();
+        let rule = success_rate_rule(3, 0.9);
+        let contract = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+        // Two failures recorded, window is 3 → incomplete, must not fire.
+        let failed = make_tx(false, &[], None);
+        for _ in 0..2 {
+            assert!(!eval_rule(&rule, &failed, contract, &mut tracker).unwrap());
+        }
+        // Third failure completes the window: ratio 0.0 < 0.9 → fires.
+        assert!(eval_rule(&rule, &failed, contract, &mut tracker).unwrap());
+    }
+
+    #[test]
+    fn success_rate_threshold_fires_when_ratio_below_minimum() {
+        let mut tracker = SuccessRateTracker::new();
+        let rule = success_rate_rule(4, 0.75);
+        let contract = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+        let ok = make_tx(true, &[], None);
+        let bad = make_tx(false, &[], None);
+
+        // 3 successes, 1 failure → ratio 0.75, not strictly below 0.75 → no fire.
+        for tx in [&ok, &ok, &ok, &bad] {
+            assert!(!eval_rule(&rule, tx, contract, &mut tracker).unwrap());
+        }
+        // Another failure rolls the window to 2/4 = 0.5 < 0.75 → fires.
+        assert!(eval_rule(&rule, &bad, contract, &mut tracker).unwrap());
+    }
+
+    #[test]
+    fn success_rate_threshold_does_not_fire_when_ratio_at_or_above_minimum() {
+        let mut tracker = SuccessRateTracker::new();
+        let rule = success_rate_rule(2, 0.5);
+        let contract = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+        let ok = make_tx(true, &[], None);
+        let bad = make_tx(false, &[], None);
+
+        // 1 success + 1 failure → ratio 0.5, not below 0.5 → no fire.
+        assert!(!eval_rule(&rule, &ok, contract, &mut tracker).unwrap());
+        assert!(!eval_rule(&rule, &bad, contract, &mut tracker).unwrap());
+        // 1 success + 1 failure again → ratio 0.5 → still no fire.
+        assert!(!eval_rule(&rule, &ok, contract, &mut tracker).unwrap());
+        assert!(!eval_rule(&rule, &bad, contract, &mut tracker).unwrap());
+    }
+
+    #[test]
+    fn success_rate_threshold_invalid_params_are_eval_time_errors() {
+        let mut tracker = SuccessRateTracker::new();
+        let tx = make_tx(true, &[], None);
+        let contract = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+
+        for rule in [
+            success_rate_rule(0, 0.5),
+            success_rate_rule(5, 0.0),
+            success_rate_rule(5, 1.5),
+        ] {
+            assert!(
+                eval_rule(&rule, &tx, contract, &mut tracker).is_err(),
+                "invalid SuccessRateThreshold params must be an eval-time error"
+            );
+        }
+    }
+
+    #[test]
+    fn success_rate_threshold_windows_are_isolated_per_contract() {
+        let mut tracker = SuccessRateTracker::new();
+        let rule = success_rate_rule(2, 0.9);
+        let contract_a = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let contract_b = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
+
+        let bad = make_tx(false, &[], None);
+        // One failure on A, one on B — neither window is complete.
+        assert!(!eval_rule(&rule, &bad, contract_a, &mut tracker).unwrap());
+        assert!(!eval_rule(&rule, &bad, contract_b, &mut tracker).unwrap());
+        // Second failure on A completes A's window → fires for A only.
+        assert!(eval_rule(&rule, &bad, contract_a, &mut tracker).unwrap());
+        assert!(!eval_rule(&rule, &bad, contract_b, &mut tracker).unwrap());
+    }
+
+    #[test]
+    fn success_rate_threshold_forget_resets_window() {
+        let mut tracker = SuccessRateTracker::new();
+        let rule = success_rate_rule(2, 0.9);
+        let contract = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let bad = make_tx(false, &[], None);
+
+        assert!(!eval_rule(&rule, &bad, contract, &mut tracker).unwrap());
+        tracker.forget(contract);
+        // Window was dropped, so this is again the first sample → no fire.
+        assert!(!eval_rule(&rule, &bad, contract, &mut tracker).unwrap());
+        // Second sample completes the window → fires.
+        assert!(eval_rule(&rule, &bad, contract, &mut tracker).unwrap());
+    }
+
+    #[test]
+    fn success_rate_threshold_fires_through_evaluate_with_tracker() {
+        let contract = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let rule = success_rate_rule(2, 0.9);
+        let bad = make_tx(false, &[], None);
+        let mut tracker = SuccessRateTracker::new();
+
+        let first = evaluate_with_tracker(
+            "Label",
+            contract,
+            &Network::Testnet,
+            "https://horizon-testnet.stellar.org",
+            "https://stellar.expert/explorer/testnet",
+            std::slice::from_ref(&rule),
+            None,
+            &bad,
+            &mut tracker,
+        );
+        assert!(first.is_empty(), "incomplete window must not emit a payload");
+
+        let second = evaluate_with_tracker(
+            "Label",
+            contract,
+            &Network::Testnet,
+            "https://horizon-testnet.stellar.org",
+            "https://stellar.expert/explorer/testnet",
+            std::slice::from_ref(&rule),
+            None,
+            &bad,
+            &mut tracker,
+        );
+        assert_eq!(second.len(), 1);
+        assert_eq!(second[0].rule_type, "SuccessRateThreshold");
     }
 
     // ── Issue #281: SorobanInvocation ────────────────────────────────────────
@@ -2966,6 +3171,82 @@ mod extract_soroban_details_proptests {
             let ops: Vec<_> = ops.into_iter().filter(|o| o.op_type != "payment").collect();
             let (_, amount) = extract_soroban_details(ops);
             prop_assert!(amount.is_none());
+        }
+    }
+}
+
+/// Issue #647: property tests for the hand-rolled XDR decoders.
+///
+/// Both decoders are fed untrusted base64 from Horizon, so the invariants are:
+/// never panic, malformed/truncated input degrades to `None`, and any `Some`
+/// output is within the documented range.
+#[cfg(test)]
+mod xdr_decoder_proptests {
+    use super::*;
+    use base64::Engine;
+    use proptest::prelude::*;
+
+    /// Arbitrary base64-ish text: valid base64 of arbitrary bytes, or raw noise.
+    fn arb_base64ish() -> impl Strategy<Value = String> {
+        prop_oneof![
+            proptest::collection::vec(any::<u8>(), 0..64)
+                .prop_map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes)),
+            "[A-Za-z0-9+/=]{0,80}",
+            ".{0,80}",
+        ]
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(10_000))]
+
+        /// `transaction_result_code` never panics and only returns `Some` for
+        /// inputs that decode to at least 12 bytes.
+        #[test]
+        fn result_code_never_panics_and_respects_length_bound(input in arb_base64ish()) {
+            let decoded_len = base64::engine::general_purpose::STANDARD
+                .decode(input.trim())
+                .map(|b| b.len())
+                .unwrap_or(0);
+            let result = transaction_result_code(&input);
+            if decoded_len < 12 {
+                prop_assert_eq!(result, None);
+            } else {
+                prop_assert!(result.is_some());
+            }
+        }
+
+        /// `transaction_result_code` on arbitrary raw bytes encoded as base64
+        /// returns exactly the big-endian i32 at bytes 8..12 when long enough.
+        #[test]
+        fn result_code_matches_bytes_8_to_12(bytes in proptest::collection::vec(any::<u8>(), 0..32)) {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let result = transaction_result_code(&encoded);
+            if bytes.len() >= 12 {
+                let expected = i32::from_be_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]);
+                prop_assert_eq!(result, Some(expected));
+            } else {
+                prop_assert_eq!(result, None);
+            }
+        }
+
+        /// `transaction_signer_count` never panics on arbitrary base64-ish input
+        /// and any `Some` count is a valid u32 (trivially true by type, but the
+        /// call must not panic and must not return a count for garbage).
+        #[test]
+        fn signer_count_never_panics(input in arb_base64ish()) {
+            let result = transaction_signer_count(&input);
+            if let Some(count) = result {
+                // A valid envelope has at most a bounded number of signatures;
+                // the decoder must never report an absurd count for garbage.
+                prop_assert!(count < 1_000_000);
+            }
+        }
+
+        /// Arbitrary raw bytes encoded as base64 must not panic the signer decoder.
+        #[test]
+        fn signer_count_never_panics_on_raw_bytes(bytes in proptest::collection::vec(any::<u8>(), 0..128)) {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+            let _ = transaction_signer_count(&encoded);
         }
     }
 }

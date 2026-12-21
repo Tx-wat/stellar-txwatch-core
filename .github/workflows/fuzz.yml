@@ -17,6 +17,13 @@ jobs:
   fuzz-rules:
     name: Fuzz txwatch-rules
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - from_horizon
+          - signer_count
+          - result_code
     steps:
       - uses: actions/checkout@v4
 
