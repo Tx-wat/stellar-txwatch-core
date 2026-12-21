@@ -1,4 +1,4 @@
-.PHONY: help test test-all clippy lint-all fmt build docker docs docs-check schema fixtures-check
+.PHONY: test clippy fmt build docker docs docs-check schema
 
 help:
 	@echo "Available targets:"
@@ -54,14 +54,15 @@ docs-check: ## Verify generated docs match the current payloads/config
 	done; \
 	exit $$status
 
-schema: ## Regenerate config/schema.json from the config crate
-	cargo run --locked --quiet -p txwatch-config --example export_schema > config/schema.json
+SCHEMA_FILE := config/schema.json
 
-fixtures-check: ## Verify test fixtures match expected output
+schema:
 	@set -e; \
-	status=0; \
-	for f in $(shell find tests -type f -name '*.snap' 2>/dev/null); do \
-		:; \
-	done; \
-	cargo test --all --test fixtures -- --nocapture || status=$$?; \
-	exit $$status
+	tmp="$$(mktemp)"; \
+	trap 'rm -f "$$tmp"' EXIT; \
+	cargo run --locked --quiet -p txwatch-config --example export_schema > "$$tmp"; \
+	printf '\n' >> "$$tmp"; \
+	awk 'BEGIN { blank = 0 } /^[[:space:]]*$$/ { blank++; next } { while (blank > 0) { print ""; blank-- } print } END { while (blank > 0) { print ""; blank-- } }' "$$tmp" > "$(SCHEMA_FILE)"
+</｜｜DSML｜｜ parameter>
+</｜｜DSML｜｜ invoke>
+</｜｜DSML｜｜ calls>

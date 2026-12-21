@@ -19,243 +19,32 @@ three attempts with backoff for retryable failures. Failed webhook attempts do
 not rewind the Horizon cursor. Reconcile missed alerts separately, using the
 idempotency key to deduplicate any replay.
 
-### Receiver triage from the terminal failure log
+By default, TxWatch rejects webhook hostnames that resolve to loopback,
+private, link-local, or other non-public addresses and pins resolved addresses
+when building its HTTP client. DNS checks run at startup and when a reload
+candidate is validated. To intentionally deliver to an internal receiver, set
+`allow_internal_webhook_urls = true` globally or for that contract; this
+disables the private-address check and should be limited to trusted networks.
+Custom webhook header values reject all control characters to prevent
+CRLF/header injection.
 
-When all attempts fail, the final failure log line carries the realized timing
-evidence for the delivery:
+## Container healthcheck
 
-- `attempt_deltas_ms`: milliseconds between consecutive attempt start times,
-  in order. The array is capped at the last 16 deltas; if more attempts were
-  made, only the most recent 16 are logged.
-- `retry_after_ms`: any `Retry-After` values honoured during the delivery, in
-  the order they were applied (empty when none were honoured).
-- `classification`: the final failure reason label (for example a timeout,
-  connection error, or non-retryable status class), matching the reason used
-  in the attempt logs.
+The default `txwatch healthcheck` verifies PID 1. If this deployment enables
+the metrics or SSE listener, also supply its container-local loopback address:
 
-Use these fields to separate sender-side backoff from receiver-side stalls:
-
-- Deltas that match the configured backoff schedule (or the honoured
-  `Retry-After` values) indicate TxWatch was waiting on its own schedule; the
-  receiver was not slow to respond, it was failing or rate limiting.
-- Deltas much larger than the configured backoff, or a large gap before the
-  final attempt, indicate the receiver stalled: the request was in flight for
-  a long time before timing out. Check receiver latency, load and timeouts.
-- A `retry_after_ms` value far above the configured backoff means the receiver
-  asked TxWatch to slow down; treat it as receiver-side rate limiting rather
-  than a sender problem.
-
-## SSE operations
-
-The SSE endpoint is served on the operational listener (`--ops-addr`, default
-`127.0.0.1:9090`; the legacy `--stream-addr` flag starts a separate listener).
-It is unauthenticated, so keep the listener on a private interface or loopback.
-
-### Health check
-
-Tail the stream from a shell and confirm the connection stays open and that
-keepalive comments arrive on the configured interval:
-
-```sh
-curl -N -sS http://127.0.0.1:9090/stream
+```bash
+txwatch healthcheck \
+  --metrics-addr 127.0.0.1:9100 \
+  --stream-addr 127.0.0.1:8088
 ```
 
-Expected output: an initial `: connected` comment, then periodic keepalive
-comments (default every 15 seconds, controlled by `stream_keepalive_seconds`):
-
-```
-: connected
-: keepalive
-: keepalive
-```
-
-When an alert is emitted, an event block follows with an `id:` line (the
-idempotency key), an `event:` line and a `data:` line containing the same JSON
-payload a webhook would receive:
-
-```
-id: 0xabc...:42
-event: alert
-data: {"contract":"C...","tx_hash":"...","rule":"..."}
-```
-
-If no keepalive arrives within twice `stream_keepalive_seconds`, treat the
-connection as stalled: check the process is running, the listener is bound to
-the expected address, and no proxy is buffering the response (disable proxy
-buffering for `/stream`).
-
-### Reconnecting clients
-
-Clients should send `Last-Event-ID` when reconnecting so they can resume from
-the last event they processed:
-
-```sh
-curl -N -sS -H 'Last-Event-ID: 0xabc...:42' http://127.0.0.1:9090/stream
-```
-
-The stream is read-only and does not replay history; a client that reconnects
-without a `Last-Event-ID` only receives events emitted after it connected.
-Reconcile gaps against the delivery log using the idempotency key.
-
-### Local docker-compose check
-
-```sh
-docker compose up -d
-docker compose exec txwatch curl -N -sS http://127.0.0.1:9090/stream
-```
-
-Expected: the `: connected` comment and keepalive comments every
-`stream_keepalive_seconds`. Stop the tail with Ctrl-C; the server logs the
-client disconnect and continues serving.
-
-## Auth failures and stream token rotation
-
-### Symptoms
-
-- Clients receive `401 Unauthorized` or `403 Forbidden` from `/stream` or
-  `/metrics`.
-- Receiver logs show signature validation failures after a secret change.
-- A reverse proxy in front of `--ops-addr` rejects requests with a missing or
-  expired bearer token.
-
-### Diagnostics
-
-Confirm the listener and the token currently in use:
-
-```sh
-curl -i -sS http://127.0.0.1:9090/stream | head -n 5
-```
-
-Expected when the listener is reachable: `HTTP/1.1 200 OK` and
-`Content-Type: text/event-stream`. A `401` from a proxy means the proxy's token
-check failed, not TxWatch. Check the configured token without printing it:
-
-```sh
-grep -n 'stream_token' /etc/txwatch/config.toml | sed 's/=.*/= <redacted>/'
-```
-
-If the token is supplied through the environment (`TXWATCH_STREAM_TOKEN`),
-confirm it is set in the service unit and not only in your shell:
-
-```sh
-systemctl show txwatch -p Environment | grep -c TXWATCH_STREAM_TOKEN
-```
-
-Expected: `1`. A `0` means the service is running without the token.
-
-### Rotation procedure
-
-1. Generate a new token and store it in your secret manager; do not paste it
-   into tickets or logs.
-2. Add the new token alongside the old one where the proxy or client accepts a
-   list, so both are valid during the overlap.
-3. Update `stream_token` (or `TXWATCH_STREAM_TOKEN`) in a copy of the config and
-   validate it: `txwatch --config /path/to/copy.toml validate`.
-4. Replace the active config atomically and confirm the reload log line
-   (`config reloaded`). If the token is set through the environment, restart
-   the service instead.
-5. Reconnect clients with the new token and confirm `: connected` on `/stream`.
-6. Remove the old token from the proxy/client allow-list and from the secret
-   manager.
-
-If a token is suspected leaked, rotate immediately and restrict `--ops-addr`
-to loopback or a private network until the new token is deployed.
-
-## Dead-letter inspection and replay
-
-> Applies once the dead-letter file feature is implemented. Until then,
-> failed deliveries are only visible in the delivery log and the terminal
-> failure log line described above.
-
-### Locating the dead-letter file
-
-The dead-letter file path is configured with `dead_letter_path` (see
-`config/example.toml` and `docs/configuration.md`). Confirm the effective path:
-
-```sh
-grep -n 'dead_letter_path' /etc/txwatch/config.toml
-```
-
-Expected: a single `dead_letter_path = "/var/lib/txwatch/dead-letter.jsonl"` line.
-Check the file exists and is growing when deliveries fail:
-
-```sh
-ls -l /var/lib/txwatch/dead-letter.jsonl
-wc -l /var/lib/txwatch/dead-letter.jsonl
-```
-
-### Inspecting entries
-
-Each line is one JSON object with the contract, transaction hash, idempotency
-key, final HTTP status and classification:
-
-```sh
-tail -n 5 /var/lib/txwatch/dead-letter.jsonl | jq '{contract, tx_hash, idempotency_key, status, classification}'
-```
-
-Expected output (one object per line):
-
-```json
-{"contract":"C...","tx_hash":"...","idempotency_key":"...","status":503,"classification":"retryable_status"}
-```
-
-Filter to a single contract while triaging:
-
-```sh
-jq -c 'select(.contract == "C...")' /var/lib/txwatch/dead-letter.jsonl | tail -n 20
-```
-
-### Replay procedure
-
-1. Fix the receiver first (DNS, TLS, credentials, capacity) and confirm with a
-   manual `curl` to the webhook URL that it returns 2xx.
-2. Copy the dead-letter file to a scratch path so the replay can be repeated:
-   `cp /var/lib/txwatch/dead-letter.jsonl /tmp/dead-letter.replay.jsonl`.
-3. Replay against a test receiver before production, using the idempotency key
-   to deduplicate:
-   `txwatch replay --dead-letter /tmp/dead-letter.replay.jsonl --config /etc/txwatch/config.toml --dry-run`
-4. Review the dry-run output (expected: one line per entry with the target URL
-   and `would replay`), then run without `--dry-run`.
-5. Confirm the receiver accepted the entries and that the delivery log shows
-   2xx for the replayed idempotency keys. Do not delete the dead-letter file
-   until the replay is verified; archive it instead.
-
-## Compression-related receiver errors
-
-When `webhook_compress = true`, TxWatch sends request bodies compressed
-(`Content-Encoding: gzip`). Receivers that do not decompress will fail in one
-of two ways.
-
-### 415 Unsupported Media Type
-
-Symptom: the delivery log shows `415` and the receiver reports an unsupported
-`Content-Encoding`. Either enable gzip decompression in the receiver or set
-`webhook_compress = false` for that contract and reload the config. Confirm
-with:
-
-```sh
-curl -i -sS -X POST -H 'Content-Encoding: gzip' --data-binary @payload.gz https://receiver.example/hook
-```
-
-Expected after the fix: `HTTP/1.1 200 OK`.
-
-### Invalid signature
-
-Symptom: the receiver returns `401` with a signature mismatch, but the secret
-is correct. The signature is computed over the compressed bytes as sent; a
-receiver that decompresses before verifying, or verifies the decompressed body,
-will compute a different digest. Verify the signature over the raw request body
-before decompression, or disable compression for that contract. Check the
-configured secret name without printing its value:
-
-```sh
-grep -n 'webhook_secret' /etc/txwatch/config.toml | sed 's/=.*/= <redacted>/'
-```
-
-Expected: the secret reference matches what the receiver uses. If both sides
-agree on the secret and the receiver still rejects, confirm the receiver is
-hashing the raw body and not the decompressed payload.
-=======
+The equivalent `TXWATCH_HEALTHCHECK_METRICS_ADDR` and
+`TXWATCH_HEALTHCHECK_STREAM_ADDR` environment variables are supported by the
+Docker `HEALTHCHECK` invocation. The probe makes a short local TCP/HTTP request
+only; non-loopback addresses are rejected. `/metrics` must return HTTP 200.
+`/stream` may return 200 or an authorization response (401/403) when
+authentication is enabled.
 
 ## Horizon rate limiting (429)
 
@@ -343,6 +132,36 @@ share the same lifecycle and graceful shutdown as the poll loop.
   the port as sensitive: anyone who can reach it can observe alert contents.
 - No endpoint accepts credentials or mutates state. Webhook credentials and
   `webhook_headers` are never exposed through the operational listener.
+
+### SSE bearer token (`/stream`)
+
+`/stream` can be protected with an optional bearer token. When a token is
+configured, clients must send `Authorization: Bearer <token>`; requests without
+a matching token are rejected. The token is compared in constant time and is
+never written to logs or error messages.
+
+Set the token with the `TXWATCH_STREAM_TOKEN` environment variable or the
+`--stream-token` flag (the flag takes precedence when both are present). Prefer
+the environment variable so the value does not appear in process listings or
+shell history. Treat the token as a long-lived shared secret: anyone holding it
+can read the full alert firehose, including payload contents.
+
+To rotate the token:
+
+1. Generate a new high-entropy token and update the secret store or deployment
+   manifest that supplies `TXWATCH_STREAM_TOKEN` (or `--stream-token`).
+2. Restart the TxWatch process so it picks up the new value. Rotation requires
+   a restart today; there is no live reload.
+3. Update every `/stream` client to present the new token and confirm they
+   reconnect successfully. Clients still using the old token will be rejected.
+4. Revoke the old token in the secret store and confirm it is no longer
+   referenced anywhere.
+
+A SIGHUP-triggered reload of the stream token is a possible follow-up, but is
+not implemented yet; until then, plan rotations as a restart with a brief
+`/stream` reconnect window. Never paste token values into incident reports,
+tickets, chat, or logs; refer to them only by name or a short non-reversible
+identifier.
 
 ### Shutdown behaviour
 
