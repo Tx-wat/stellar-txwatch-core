@@ -1506,7 +1506,16 @@ async fn poll_contract_with_cooldowns(
                     continue;
                 }
                 let cooldown_now = Instant::now();
-                if contract.alert_cooldown_secs.is_some_and(|cooldown_secs| {
+                // Issue #694: a per-rule-type override in `rule_cooldown_overrides_secs`
+                // takes precedence over the contract-wide `alert_cooldown_secs` for that
+                // rule type only. A `0` override means "no cooldown for this rule type".
+                let effective_cooldown_secs: Option<u64> =
+                    match contract.rule_cooldown_overrides_secs.get(&payload.rule_type) {
+                        Some(0) => None,
+                        Some(&override_secs) => Some(override_secs),
+                        None => contract.alert_cooldown_secs,
+                    };
+                if effective_cooldown_secs.is_some_and(|cooldown_secs| {
                     cooldowns.is_active(&payload.rule_type, cooldown_secs, cooldown_now)
                 }) {
                     suppressed += 1;
@@ -1514,7 +1523,7 @@ async fn poll_contract_with_cooldowns(
                         contract = %contract.label,
                         cycle_id = %cycle_id,
                         rule_type = %payload.rule_type,
-                        cooldown_secs = ?contract.alert_cooldown_secs,
+                        cooldown_secs = ?effective_cooldown_secs,
                         "alert suppressed by per-rule cooldown"
                     );
                     continue;
@@ -1527,7 +1536,7 @@ async fn poll_contract_with_cooldowns(
                     info!(contract = %contract.label, cycle_id = %cycle_id, rule = %payload.rule_triggered,
                         tx = %payload.transaction_hash, "[dry-run] rule matched; not sending webhook");
                 } else {
-                    if contract.alert_cooldown_secs.is_some() {
+                    if effective_cooldown_secs.is_some() {
                         // Start cooldown on alert dispatch, even if delivery ultimately fails,
                         // so repeated matches do not amplify webhook outages.
                         cooldowns.record(&payload.rule_type, cooldown_now);
@@ -1891,6 +1900,7 @@ mod tests {
             horizon_url: None,
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
+            rule_cooldown_overrides_secs: std::collections::HashMap::new(),
             max_alerts_per_minute: None,
             cursor_alias: None,
             webhook_timeout_seconds: None,
@@ -1963,6 +1973,7 @@ mod tests {
             horizon_url: None,
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
+            rule_cooldown_overrides_secs: std::collections::HashMap::new(),
             max_alerts_per_minute: None,
             cursor_alias: None,
             webhook_timeout_seconds: None,
@@ -2053,6 +2064,7 @@ mod tests {
             test_horizon_base_url: Some(server.uri()),
             max_alerts_per_cycle: Some(2),
             alert_cooldown_secs: None,
+        rule_cooldown_overrides_secs: std::collections::HashMap::new(),
         };
         let mut cursors: HashMap<String, String> = HashMap::new();
         cursors.insert(contract.contract_id.clone(), "now".to_string());
@@ -2394,6 +2406,7 @@ mod tests {
             test_horizon_base_url: Some(server.uri()),
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
+        rule_cooldown_overrides_secs: std::collections::HashMap::new(),
         };
 
         // 429 is handled with a back-off and returns Ok((0,0,0)), not an error
@@ -2429,6 +2442,7 @@ mod tests {
             horizon_url: None,
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
+            rule_cooldown_overrides_secs: std::collections::HashMap::new(),
             max_alerts_per_minute: None,
             cursor_alias: None,
             webhook_timeout_seconds: None,
@@ -2493,6 +2507,7 @@ mod tests {
             test_horizon_base_url: Some(server.uri()),
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
+        rule_cooldown_overrides_secs: std::collections::HashMap::new(),
         };
 
         let started = tokio::time::Instant::now();
@@ -2557,6 +2572,7 @@ mod tests {
             test_horizon_base_url: Some(server.uri()),
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
+        rule_cooldown_overrides_secs: std::collections::HashMap::new(),
         };
 
         let err = poll_contract(&client, &client, &contract, &mut cursors, false, DEFAULT_HORIZON_PAGE_SIZE).await.unwrap_err();
@@ -2638,6 +2654,7 @@ mod tests {
             test_horizon_base_url: None,
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
+        rule_cooldown_overrides_secs: std::collections::HashMap::new(),
         }
     }
 
@@ -2728,6 +2745,7 @@ mod tests {
             test_horizon_base_url: Some(server.uri()),
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
+        rule_cooldown_overrides_secs: std::collections::HashMap::new(),
         };
 
         let (tx_count, _alerts, _suppressed, _stats) = poll_contract(&client, &client, &contract, &mut cursors, true, DEFAULT_HORIZON_PAGE_SIZE)
@@ -2879,6 +2897,7 @@ mod tests {
                     test_horizon_base_url: None,
                     max_alerts_per_cycle: None,
                     alert_cooldown_secs: None,
+                rule_cooldown_overrides_secs: std::collections::HashMap::new(),
                 },
                 WatchedContract {
                     label:       "Contract B".into(),
@@ -2904,6 +2923,7 @@ mod tests {
                     test_horizon_base_url: None,
                     max_alerts_per_cycle: None,
                     alert_cooldown_secs: None,
+                rule_cooldown_overrides_secs: std::collections::HashMap::new(),
                 },
                 WatchedContract {
                     label:       "Contract C".into(),
@@ -2929,6 +2949,7 @@ mod tests {
                     test_horizon_base_url: None,
                     max_alerts_per_cycle: None,
                     alert_cooldown_secs: None,
+                rule_cooldown_overrides_secs: std::collections::HashMap::new(),
                 },
             ],
         };
@@ -3042,6 +3063,7 @@ mod tests {
             test_horizon_base_url: Some(server.uri()),
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
+        rule_cooldown_overrides_secs: std::collections::HashMap::new(),
         };
         let mut cursors: HashMap<String, String> = HashMap::new();
         cursors.insert(contract.contract_id.clone(), "now".to_string());
@@ -3177,6 +3199,7 @@ mod tests {
             horizon_url: None,
             max_alerts_per_cycle: None,
             alert_cooldown_secs: None,
+            rule_cooldown_overrides_secs: std::collections::HashMap::new(),
             max_alerts_per_minute: None,
             cursor_alias: None,
             webhook_timeout_seconds: None,

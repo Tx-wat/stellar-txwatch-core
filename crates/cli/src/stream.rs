@@ -259,7 +259,7 @@ pub enum SseEvent {
 }
 
 impl SseEvent {
-    /// Creates a successful delivery event.
+    /// Creates a successful delivery event with no outcome details.
     pub fn delivery_success(webhook_id: Option<String>, detail: Option<String>) -> Self {
         SseEvent::Delivery {
             delivery_status: DeliveryStatus::Success,
@@ -283,7 +283,7 @@ impl SseEvent {
         }
     }
 
-    /// Creates a failed delivery event.
+    /// Creates a failed delivery event with no outcome details.
     pub fn delivery_failed(webhook_id: Option<String>, detail: Option<String>) -> Self {
         SseEvent::Delivery {
             delivery_status: DeliveryStatus::Failed,
@@ -1075,6 +1075,34 @@ mod tests {
         assert!(frame.contains("\"delivery_status\":\"success\""));
         assert!(frame.contains("\"webhook_id\":\"wh-1\""));
         assert!(frame.ends_with("\n\n"));
+    }
+
+    #[test]
+    fn delivery_success_with_outcome_includes_attempts_status_and_receiver_id() {
+        let event = SseEvent::delivery_success_with_outcome(
+            Some("wh-1".to_string()),
+            2,
+            200,
+            Some("recv-42".to_string()),
+        );
+        let frame = event.to_sse_frame();
+        assert!(frame.contains("\"attempts\":2"));
+        assert!(frame.contains("\"status_code\":200"));
+        assert!(frame.contains("\"receiver_id\":\"recv-42\""));
+    }
+
+    #[test]
+    fn delivery_failed_with_outcome_omits_status_code_on_transport_failure() {
+        let event = SseEvent::delivery_failed_with_outcome(
+            Some("wh-1".to_string()),
+            Some("connection timed out".to_string()),
+            Some(3),
+            None,
+        );
+        let frame = event.to_sse_frame();
+        assert!(frame.contains("\"attempts\":3"));
+        assert!(!frame.contains("\"status_code\""));
+        assert!(frame.contains("\"detail\":\"connection timed out\""));
     }
 
     #[test]
