@@ -253,8 +253,10 @@ pub enum SseEvent {
         webhook_id: Option<String>,
         /// Optional human-readable detail (e.g. error message).
         detail: Option<String>,
-        /// Optional poll-cycle correlation id (Issue #660).
-        cycle_id: Option<String>,
+        /// Counts of alerts suppressed since the last delivered payload,
+        /// carried on the delivery event just like on alert payloads and batch
+        /// envelopes (Issue #745).
+        suppressed_since_last: Option<std::collections::BTreeMap<String, u64>>,
     },
 }
 
@@ -265,21 +267,7 @@ impl SseEvent {
             delivery_status: DeliveryStatus::Success,
             webhook_id,
             detail,
-            cycle_id: None,
-        }
-    }
-
-    /// Creates a successful delivery event carrying a poll-cycle correlation id.
-    pub fn delivery_success_with_cycle(
-        webhook_id: Option<String>,
-        detail: Option<String>,
-        cycle_id: Option<String>,
-    ) -> Self {
-        SseEvent::Delivery {
-            delivery_status: DeliveryStatus::Success,
-            webhook_id,
-            detail,
-            cycle_id,
+            suppressed_since_last: None,
         }
     }
 
@@ -289,82 +277,63 @@ impl SseEvent {
             delivery_status: DeliveryStatus::Failed,
             webhook_id,
             detail,
-            cycle_id: None,
+            suppressed_since_last: None,
         }
     }
 
-    /// Creates a failed delivery event carrying a poll-cycle correlation id.
-    pub fn delivery_failed_with_cycle(
+    /// Creates a successful delivery event carrying the suppression annotation
+    /// gathered since the previous delivery (Issue #745).
+    pub fn delivery_success_with_suppressed(
         webhook_id: Option<String>,
         detail: Option<String>,
-        cycle_id: Option<String>,
+        suppressed_since_last: std::collections::BTreeMap<String, u64>,
     ) -> Self {
         SseEvent::Delivery {
-            delivery_status: DeliveryStatus::Failed,
+            delivery_status: DeliveryStatus::Success,
             webhook_id,
             detail,
-            cycle_id,
-        }
-    }
-
-    /// Returns the SSE event name used for metrics labelling.
-    pub fn event_name(&self) -> &'static str {
-        match self {
-            SseEvent::Alert(_) => "alert",
-            SseEvent::Delivery {
-                delivery_status, ..
-            } => delivery_status.event_name(),
+            suppressed_since_last: Some(suppressed_since_last),
         }
     }
 
     /// Renders this event as an SSE frame.
     pub fn to_sse_frame(&self) -> String {
+        self.to_sse_frame_signed(None)
+    }
+
+    /// Renders this event as an SSE frame, embedding an HMAC-SHA256 signature
+    /// over the unsigned event payload when `signing_secret` is set (Issue #728).
+    pub fn to_sse_frame_signed(&self, signing_secret: Option<&str>) -> String {
         match self {
             SseEvent::Alert(payload) => format!("data: {}\n\n", payload),
             SseEvent::Delivery {
                 delivery_status,
                 webhook_id,
                 detail,
-                cycle_id,
+                suppressed_since_last,
             } => {
                 let status = match delivery_status {
                     DeliveryStatus::Success => "success",
                     DeliveryStatus::Failed => "failed",
                 };
-                let mut data = format!("{{\"delivery_status\":\"{}\"", status);
+                let mut data = serde_json::json!({ "delivery_status": status });
                 if let Some(id) = webhook_id {
-                    data.push_str(&format!(",\"webhook_id\":{}", json_string(id)));
+                    data["webhook_id"] = serde_json::json!(id);
                 }
                 if let Some(detail) = detail {
-                    data.push_str(&format!(",\"detail\":{}", json_string(detail)));
+                    data["detail"] = serde_json::json!(detail);
                 }
-                if let Some(cycle_id) = cycle_id {
-                    data.push_str(&format!(",\"cycle_id\":{}", json_string(cycle_id)));
+                if let Some(counts) = suppressed_since_last {
+                    data["suppressed_since_last"] = serde_json::json!(counts);
                 }
-                data.push('}');
+                let data = match signing_secret {
+                    Some(secret) => sign_event_envelope(&data, secret),
+                    None => data,
+                };
                 format!("event: {}\ndata: {}\n\n", delivery_status.event_name(), data)
             }
         }
     }
-}
-
-/// Minimal JSON string escaping for SSE payloads.
-fn json_string(value: &str) -> String {
-    let mut out = String::with_capacity(value.len() + 2);
-    out.push('"');
-    for c in value.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// Builds the SSE event payload for an alert message, embedding the webhook
@@ -376,18 +345,38 @@ fn json_string(value: &str) -> String {
 /// key falls back to a hash of the raw message so every event still carries a
 /// stable, deduplicable identifier.
 ///
-/// The poll-cycle correlation id (Issue #660) is also embedded as `cycle_id`
-/// when the alert message carries one, so SSE consumers can correlate an
-/// event with the poll cycle that produced it.
-fn build_sse_event(msg: &str) -> String {
+/// When `signing_secret` is set, the envelope additionally carries
+/// `signature` (the same `sha256=<hex>` HMAC-SHA256 form as the webhook
+/// `X-TxWatch-Signature` header) and `signed_fields`, letting consumers verify
+/// event integrity through intermediary proxies or relays (Issue #728).
+fn build_sse_event(msg: &str, signing_secret: Option<&str>) -> String {
     let idempotency_key = extract_idempotency_key(msg);
-    let cycle_id = extract_cycle_id(msg);
-    let payload = serde_json::json!({
+    let envelope = serde_json::json!({
         "idempotency_key": idempotency_key,
         "cycle_id": cycle_id,
         "data": msg,
     });
-    format!("event: alert\ndata: {}\n\n", payload)
+    let envelope = match signing_secret {
+        Some(secret) => sign_event_envelope(&envelope, secret),
+        None => envelope,
+    };
+    format!("event: alert\ndata: {}\n\n", envelope)
+}
+
+/// Embed `signature` and `signed_fields` in a JSON event envelope, signing
+/// every field the envelope currently carries with the shared HMAC secret
+/// scheme used for webhook signatures (Issue #728).
+fn sign_event_envelope(envelope: &serde_json::Value, secret: &str) -> serde_json::Value {
+    let Some(object) = envelope.as_object() else {
+        return envelope.clone();
+    };
+    let signed_fields: Vec<String> = object.keys().cloned().collect();
+    let canonical = serde_json::to_string(envelope).unwrap_or_default();
+    let signature = txwatch_notifier::sign_payload(secret, canonical.as_bytes());
+    let mut signed = envelope.clone();
+    signed["signature"] = serde_json::json!(signature);
+    signed["signed_fields"] = serde_json::json!(signed_fields);
+    signed
 }
 
 /// Extracts the poll-cycle correlation id from an alert message, if present.
@@ -435,6 +424,7 @@ fn extract_idempotency_key(msg: &str) -> String {
 pub async fn run_sse_server(
     addr: SocketAddr,
     expected_token: Option<String>,
+    signing_secret: Option<String>,
     alert_rx: broadcast::Receiver<String>,
 ) -> anyhow::Result<()> {
     run_sse_server_with_dry_run(addr, expected_token, alert_rx, false).await
@@ -972,7 +962,7 @@ mod tests {
     #[test]
     fn sse_event_includes_idempotency_key() {
         let msg = r#"{"contract_id":"C123","transaction_hash":"abc","rule_type":"large_transfer"}"#;
-        let event = build_sse_event(msg);
+        let event = build_sse_event(msg, None);
         assert!(event.contains("\"idempotency_key\":\"C123:abc:large_transfer\""));
     }
 
@@ -1015,10 +1005,46 @@ mod tests {
 
     #[test]
     fn sse_event_has_alert_type_and_single_data_line() {
-        let event = build_sse_event(r#"{"contract_id":"C1"}"#);
+        let event = build_sse_event(r#"{"contract_id":"C1"}"#, None);
         assert!(event.starts_with("event: alert\ndata: "));
         assert!(event.ends_with("\n\n"));
         assert_eq!(event.matches("data: ").count(), 1);
+    }
+
+    /// Issue #728: unsigned mode stays the default — no signature fields.
+    #[test]
+    fn unsigned_sse_event_has_no_signature_fields() {
+        let event = build_sse_event(r#"{"contract_id":"C1"}"#, None);
+        assert!(!event.contains("signature"));
+        assert!(!event.contains("signed_fields"));
+    }
+
+    /// Issue #728: alert envelopes verify against the signing secret, and any
+    /// mutation of a signed byte invalidates the signature.
+    #[test]
+    fn signed_sse_alert_event_verifies_and_rejects_mutation() {
+        let msg = r#"{"contract_id":"C123","transaction_hash":"abc","rule_type":"AnyTransaction"}"#;
+        let secret = "sse-signing-secret";
+        let event = build_sse_event(msg, Some(secret));
+
+        let envelope_json = event
+            .strip_prefix("event: alert\ndata: ")
+            .and_then(|rest| rest.strip_suffix("\n\n"))
+            .expect("envelope should be carried on the data line");
+
+        assert!(verify_sse_event_signature(secret, envelope_json));
+
+        let mutated: serde_json::Value = serde_json::from_str(envelope_json).unwrap();
+        let mut mutated = mutated;
+        mutated["idempotency_key"] = serde_json::json!("C123:abc:Tampered");
+        assert!(
+            !verify_sse_event_signature(secret, &mutated.to_string()),
+            "mutating a signed byte must invalidate the signature"
+        );
+
+        let mut wrong_secret = serde_json::from_str::<serde_json::Value>(envelope_json).unwrap();
+        wrong_secret["data"] = serde_json::json!(msg.replace('a', 'z'));
+        assert!(!verify_sse_event_signature("wrong-secret", &wrong_secret.to_string()));
     }
 
     #[tokio::test]
@@ -1028,7 +1054,7 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         drop(listener);
 
-        run_sse_server(addr, Some("secret123".into()), rx).await.unwrap();
+        run_sse_server(addr, Some("secret123".into()), None, rx).await.unwrap();
 
         // 1. Unauthorized request
         let mut unauth_client = TcpStream::connect(addr).await.unwrap();

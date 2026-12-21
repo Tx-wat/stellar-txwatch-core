@@ -11,7 +11,7 @@
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use txwatch_config::{AlertRule, ContractType, Network};
 
 pub mod clock;
@@ -489,11 +489,12 @@ pub struct AlertPayload {
     /// and filtering. Omitted from the wire format when absent.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tags: Option<HashMap<String, String>>,
-    /// Seconds the contract was idle before this transaction, present when the
-    /// poller had prior history for the contract. Omitted from the wire format
-    /// when absent.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub idle_secs: Option<u64>,
+    /// Counts of alerts for each rule type that were suppressed (per-cycle cap
+    /// or rule cooldown) since the last delivered payload for the same contract.
+    /// Attached by the poller to the first payload delivered after a
+    /// suppression gap and omitted at all other times (Issue #745).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suppressed_since_last: Option<BTreeMap<String, u64>>,
 }
 
 // ── Rolling success-rate window ───────────────────────────────────────────────
@@ -667,7 +668,7 @@ pub fn evaluate_with_tracker(
                 ledger_sequence: tx.ledger_sequence,
                 source_account: tx.source_account.clone(),
                 tags: tags.cloned(),
-                idle_secs: tx.contract_idle_secs,
+                suppressed_since_last: None,
             }),
             Ok(false) => None,
             Err(e) => {
@@ -917,7 +918,7 @@ impl AlertPayload {
             ledger_sequence: tx.ledger_sequence,
             source_account: tx.source_account.clone(),
             tags: ctx.tags.cloned(),
-            idle_secs: tx.contract_idle_secs,
+            suppressed_since_last: None,
         }
     }
 
@@ -961,7 +962,7 @@ impl AlertPayload {
             ledger_sequence: None,
             source_account: None,
             tags: None,
-            idle_secs: None,
+            suppressed_since_last: None,
         }
     }
 }
@@ -991,7 +992,7 @@ pub struct AlertPayloadBuilder {
     ledger_sequence: Option<u32>,
     source_account: Option<String>,
     tags: Option<HashMap<String, String>>,
-    idle_secs: Option<u64>,
+    suppressed_since_last: Option<BTreeMap<String, u64>>,
 }
 
 #[cfg(test)]
@@ -1071,9 +1072,17 @@ impl AlertPayloadBuilder {
         self
     }
 
+    /// Attach per-rule-type counts of alerts suppressed since the last
+    /// delivered payload (Issue #745).
+    pub fn suppressed_since_last(mut self, counts: BTreeMap<String, u64>) -> Self {
+        self.suppressed_since_last = Some(counts);
+        self
+    }
+
     pub fn build(self) -> AlertPayload {
         AlertPayload {
-            contract_type: ContractType::from_contract_id(&self.contract_id),
+            contract_type: ContractType::from_contract_id(&self.contract_id)
+                .unwrap_or(ContractType::Soroban),
             label: self.label,
             contract_id: self.contract_id,
             network: self.network,
@@ -1096,7 +1105,7 @@ impl AlertPayloadBuilder {
             ledger_sequence: self.ledger_sequence,
             source_account: self.source_account,
             tags: self.tags,
-            idle_secs: self.idle_secs,
+            suppressed_since_last: self.suppressed_since_last,
         }
     }
 }
@@ -1108,6 +1117,28 @@ impl AlertPayloadBuilder {
 mod tests {
     use super::*;
     use chrono::Datelike;
+
+    /// Issue #745: the `suppressed_since_last` annotation is omitted from the
+    /// wire format unless the poller attached it, so golden payload shapes for
+    /// unannotated alerts are unchanged.
+    #[test]
+    fn suppressed_annotation_serializes_only_when_present() {
+        let base = || {
+            AlertPayload::builder(
+                "c", "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                Network::Testnet, "AnyTransaction", "AnyTransaction", "tx1",
+            )
+            .build()
+        };
+
+        let unannotated = serde_json::to_value(base()).unwrap();
+        assert!(unannotated.get("suppressed_since_last").is_none());
+
+        let mut counts = BTreeMap::new();
+        counts.insert("AnyTransaction".to_string(), 3);
+        let annotated = serde_json::to_value(base().suppressed_since_last(counts)).unwrap();
+        assert_eq!(annotated["suppressed_since_last"]["AnyTransaction"], 3);
+    }
 
     #[test]
     fn time_window_evaluates_correctly_with_mocked_time() {

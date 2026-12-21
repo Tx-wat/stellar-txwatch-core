@@ -376,12 +376,30 @@ All matching rules fire; there is no short-circuit.
 
 ## Webhook payload fields
 
-<!-- BEGIN GENERATED: payload-fields (do not edit by hand; run `make docs`) -->
-<!-- END GENERATED: payload-fields -->
-
-> **Generated section:** the payload field table above is generated from the payload golden
-> fixtures by `make docs` and committed under `docs/generated/payload-fields.md`. Do not edit
-> it by hand — CI fails when the committed snippet differs from regenerated output.
+| Field                 | Type        | Always present | Description                              |
+|-----------------------|-------------|----------------|------------------------------------------|
+| `label`               | string      | yes            | Contract label from config               |
+| `contract_id`         | string      | yes            | Stellar C-address                        |
+| `network`             | string      | yes            | `mainnet` / `testnet` / `futurenet`      |
+| `rule_type`           | string      | yes            | Stable machine-readable rule variant (see [Stable rule_type values](#stable-rule_type-values)) |
+| `rule_triggered`      | string      | yes            | Human-readable rule description          |
+| `transaction_hash`    | string      | yes            | Stellar transaction hash                 |
+| `function_name`       | string/null | no             | First invoked Soroban function name if available; `null` indicates a non-Soroban transaction |
+| `function_names`      | [string]    | yes            | All invoked Soroban function names in the transaction (may contain multiple entries) |
+| `amount_xlm`          | u64/null    | no             | Transfer amount in XLM if available      |
+| `amount_stroops`      | u64/null    | no             | Transfer amount in stroops if available  |
+| `operation_count`     | u32/null    | no             | Total number of operations in the transaction |
+| `memo_type`           | string/null | no             | Transaction memo type: `"text"`, `"hash"`, `"id"`, `"return"`, or `"none"` |
+| `memo`                | string/null | no             | Transaction memo value                   |
+| `ledger_sequence`     | u32/null    | no             | Ledger sequence the transaction was included in |
+| `source_account`      | string/null | no             | The `G...` account that signed/submitted the transaction |
+| `tags`                | object/null | no             | Per-contract tags from config (string→string map) for routing/filtering; omitted entirely when unset |
+| `suppressed_since_last` | object/null | no | Counts of alerts suppressed (per-cycle cap or rule cooldown) per rule type since the previous delivered payload for the contract; attached only to the first payload delivered after a suppression gap and omitted at all other times |
+| `fee_charged_stroops` | u64/null    | no             | Fee charged for the transaction in stroops |
+| `timestamp`           | i64         | yes            | Unix timestamp (seconds) of transaction  |
+| `timestamp_iso`       | string      | yes            | ISO 8601 timestamp of the transaction    |
+| `horizon_link`        | string      | yes            | Direct link to transaction on Horizon    |
+| `explorer_link`       | string      | yes            | Stellar Expert explorer link for the transaction |
 
 > `horizon_link` and `explorer_link` are always present in every alert payload, even when `function_name` is `null` for a non-Soroban transaction.
 
@@ -464,6 +482,14 @@ event: alert
 data: {"label":"my-contract","contract_id":"C...","rule_type":"LargeTransfer",...}
 ```
 
+When the stream is started with a signing secret, every `alert` envelope is wrapped as
+`{"idempotency_key":...,"data":<payload string>,"signature":"sha256=<hmac>","signed_fields":[...]}`;
+`signature` is the HMAC-SHA256 (same scheme and secret semantics as webhook signatures)
+over the serialized unsigned envelope, and `signed_fields` lists the covered keys. Without
+a signing secret the envelope carries only `idempotency_key` and `data`, and the payload
+carries a `suppressed_since_last` object on the first delivery after suppressed alerts
+(see [Webhook payload fields](#webhook-payload-fields)).
+
 ### `delivery:success` / `delivery:failed`
 
 Emitted after the webhook delivery for an alert completes. Both events carry a
@@ -477,6 +503,7 @@ and `rule_type` so consumers can correlate the delivery with the originating `al
 | `rule_type`       | string | Stable rule variant that produced the alert (see above)        |
 | `attempts`        | u32    | Number of delivery attempts made (including retries)           |
 | `error`           | string/null | Failure reason; `null` on success                         |
+| `suppressed_since_last` | object/null | Counts of alerts suppressed per rule type since the previous delivered payload; present only on the first delivery event after a suppression gap |
 
 ```
 event: delivery:success

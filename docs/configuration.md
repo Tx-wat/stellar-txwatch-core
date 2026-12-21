@@ -111,7 +111,8 @@ not exercising the intended path.
 | `webhook_timeout_seconds` | integer (optional) | Timeout for each webhook delivery attempt, in seconds (default: `15`). Applies to all webhook deliveries, including contracts using TLS or pinned-certificate clients. |
 | `max_alerts_per_cycle` | integer (optional) | Upper bound on the number of alerts dispatched per polling cycle (default: `100`). |
 | `batch_alerts_per_tx` | boolean (optional) | When `true`, alerts from multiple rules firing on the same transaction are grouped and delivered as a single webhook POST containing a `rules_triggered` array instead of one POST per rule (default: `false`). |
-| `allow_internal_webhook_urls` | boolean (optional) | Global opt-in that allows webhook URLs resolving to internal/private addresses. Can be overridden per contract (default: `false`). |
+| `include_suppressed_annotations` | boolean (optional) | Attach a `suppressed_since_last` annotation to the first alert payload delivered after alerts for the same contract were suppressed by the per-cycle cap or a rule cooldown, then reset the counts (default: `true`). |
+| `allow_internal_webhook_urls` | boolean (optional) | Global opt-out of SSRF protection for webhook URLs, allowing internal/private addresses. Can be overridden per contract (default: `false`). |
 | `tls` | table (optional) | TLS settings for the webhook HTTP client. See [TLS settings](#tls-settings). |
 | `webhook_tls_cert_pem` | string (optional) | Path to a PEM-encoded client certificate (or CA bundle) used for webhook TLS connections. |
 | `dead_letter_file` | string (optional) | Path to a JSONL dead-letter file for webhook deliveries that exhaust all retries. Disabled by default (no file is written). See [Dead-letter file](#dead-letter-file). |
@@ -372,6 +373,17 @@ If the override's host differs from the network's official Horizon base (for
 example, a typo in the hostname), validation emits a warning so the divergence
 is visible before monitoring starts. A valid custom mirror on a different host is
 accepted, but still produces this warning.
+
+### Suppressed-alert annotations
+
+Alerts suppressed by `max_alerts_per_cycle`, the per-contract rate limit, or a rule
+cooldown are not delivered. So the next delivered payload is not read as a quiet
+period, the poller counts suppressed alerts per rule type since the previous delivery
+and attaches them to that next payload as `suppressed_since_last`
+(`{ "<rule_type>": <count> }`). The counts reset with that delivery, so the
+annotation appears exactly once per suppression gap; subsequent payloads omit the
+field entirely. Batch envelopes and SSE delivery events can carry the same field.
+Set `include_suppressed_annotations = false` to omit the annotation altogether.
 
 ### Migrating cursors for renamed contracts
 

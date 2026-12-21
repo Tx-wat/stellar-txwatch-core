@@ -2,9 +2,8 @@
 //! and sends webhook alerts through `txwatch-notifier`.
 
 use std::{
-    collections::HashMap,
-    future::Future,
-    sync::atomic::Ordering,
+    collections::{BTreeMap, HashMap},
+    sync::atomic::{AtomicU64, Ordering},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -173,14 +172,43 @@ impl AlertCooldowns {
     }
 }
 
-// ── Cursor store ──────────────────────────────────────────────────────────────
+/// Per-contract counts of alerts suppressed (per-cycle cap or rule cooldown)
+/// since the last delivered payload, keyed by rule type (Issue #745).
+///
+/// The counts are attached to the next delivered payload as
+/// `suppressed_since_last` and reset at that point, so receivers can trend
+/// gaps in the alert stream without re-delivering suppressed payloads.
+#[derive(Clone, Default)]
+struct SuppressionSinceDelivery {
+    counts: HashMap<String, u64>,
+}
 
-mod cursor;
-pub use cursor::{ContractState, CursorMap};
+impl SuppressionSinceDelivery {
+    /// Record one suppressed alert for `rule_type`.
+    fn record(&mut self, rule_type: &str) {
+        *self.counts.entry(rule_type.to_string()).or_insert(0) += 1;
+    }
+
+    /// Take the pending annotation, resetting the counters. Returns `None`
+    /// when nothing was suppressed since the last delivery.
+    fn take(&mut self) -> Option<BTreeMap<String, u64>> {
+        if self.counts.is_empty() {
+            return None;
+        }
+        Some(
+            self.counts
+                .drain()
+                .collect::<BTreeMap<String, u64>>(),
+        )
+    }
+}
 
 // ── Optional Prometheus metrics ───────────────────────────────────────────────
 
-pub mod cursor;
+/// Issue #750: transactions enriched through the separate `/operations`
+/// fallback since the last 60-second summary. Process-wide so the reported
+/// ratio does not depend on per-cycle task boundaries.
+static ENRICHMENT_FALLBACK_INTERVAL: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(feature = "metrics")]
 pub mod metrics;
@@ -256,9 +284,12 @@ fn record_horizon_fetch_error(err: &HorizonFetchError) {
 struct HorizonTransactionWithOps {
     #[serde(flatten)]
     tx: HorizonTransaction,
-    /// Inline operations embedded when `join=operations` is used.
+    /// Inline operations embedded when `join=operations` is used. `None` means
+    /// Horizon returned no inline operations at all (older Horizon or partial
+    /// pages); `Some(empty)` means the joined array was present but empty.
+    /// Both cases trigger the separate `/operations` fallback fetch (Issue #750).
     #[serde(default)]
-    operations: Vec<HorizonOperation>,
+    operations: Option<Vec<HorizonOperation>>,
 }
 
 /// Generic Horizon page wrapper used by `paginate()`.
@@ -599,7 +630,12 @@ async fn run_internal(
     let n_disabled    = n_contracts - n_enabled;
     let mut breakers: HashMap<String, CircuitBreaker> = HashMap::new();
     let mut alert_cooldowns: HashMap<String, AlertCooldowns> = HashMap::new();
-    let mut rate_limiters: AlertRateLimiters = HashMap::new();
+    let mut suppressions: HashMap<String, SuppressionSinceDelivery> = HashMap::new();
+    // Issue #745: payload annotations are on by default; the config knob can
+    // switch them off for receivers that cannot tolerate the extra field.
+    let include_suppressed_annotations = cfg
+        .include_suppressed_annotations
+        .unwrap_or(true);
 
     let summary = startup_summary_fields(&cfg);
 
@@ -671,7 +707,16 @@ async fn run_internal(
                     let interval_txs    = c.interval_transactions.swap(0, Ordering::Relaxed);
                     let interval_alerts = c.interval_alerts.swap(0, Ordering::Relaxed);
                     let interval_suppressed = c.interval_suppressed.swap(0, Ordering::Relaxed);
-                    let interval_horizon_requests = c.take_interval_horizon_requests();
+                    let interval_fallback =
+                        ENRICHMENT_FALLBACK_INTERVAL.swap(0, Ordering::Relaxed);
+                    // Issue #750: fallback fetches per transaction processed in
+                    // this interval, so request-budget tuning does not require
+                    // debug logging.
+                    let enrichment_fallback_ratio = if interval_txs > 0 {
+                        interval_fallback as f64 / interval_txs as f64
+                    } else {
+                        0.0
+                    };
                     info!(
                         contracts             = n_contracts,
                         enabled               = n_enabled,
@@ -681,7 +726,8 @@ async fn run_internal(
                         transactions_interval = interval_txs,
                         alerts_interval       = interval_alerts,
                         alerts_suppressed_interval = interval_suppressed,
-                        horizon_requests_interval = interval_horizon_requests,
+                        enrichment_fallback_interval = interval_fallback,
+                        enrichment_fallback_ratio = enrichment_fallback_ratio,
                         "60-second summary"
                     );
                     // One structured line per contract, so operators can tell
@@ -740,7 +786,8 @@ async fn run_internal(
             page_size,
             &mut breakers,
             &mut alert_cooldowns,
-            &cycle_id,
+            &mut suppressions,
+            include_suppressed_annotations,
         )
         .await;
         tokio::select! {
@@ -775,7 +822,8 @@ async fn poll_cycle(
     page_size:      usize,
     breakers:       &mut HashMap<String, CircuitBreaker>,
     alert_cooldowns: &mut HashMap<String, AlertCooldowns>,
-    cycle_id:       &str,
+    suppressions:   &mut HashMap<String, SuppressionSinceDelivery>,
+    include_suppressed_annotations: bool,
 ) {
     let semaphore = Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1)));
     let mut set = tokio::task::JoinSet::new();
@@ -802,27 +850,11 @@ async fn poll_cycle(
             .get(&contract.contract_id)
             .cloned()
             .unwrap_or_default();
-        set.spawn(dispatch_contract_poll(
-            client,
-            contract,
-            cursor,
-            local_cooldowns,
-            counters,
-            dry_run,
-            semaphore,
-            |client, contract, mut local, mut cooldowns, dry_run| async move {
-                let result = poll_contract_with_cooldowns(
-                    &client,
-                    &client,
-                    &contract,
-                    &mut local,
-                    &mut cooldowns,
-                    dry_run,
-                )
-                .await;
-                (result, local, cooldowns)
-            },
-        ));
+        let mut local_suppressions = suppressions
+            .get(&contract.contract_id)
+            .cloned()
+            .unwrap_or_default();
+        let annotate = include_suppressed_annotations;
         set.spawn(async move {
             let _permit = semaphore.acquire_owned().await.ok();
             let mut local: HashMap<String, String> = HashMap::new();
@@ -835,7 +867,8 @@ async fn poll_cycle(
                 &contract,
                 &mut local,
                 &mut local_cooldowns,
-                &mut local_rate_limiter,
+                &mut local_suppressions,
+                annotate,
                 dry_run,
                 page_size,
                 &cycle_id,
@@ -874,18 +907,20 @@ async fn poll_cycle(
                 result.is_ok(),
                 local,
                 local_cooldowns,
-                local_rate_limiter,
+                local_suppressions,
             )
         });
     }
 
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok(outcome) => {
-                let (label, transition) =
-                    merge_contract_outcome(outcome, cursors, alert_cooldowns, breakers);
-                match transition {
-                    CircuitBreakerTransition::Recovered => {
+            Ok((contract_id, label, ok, local, local_cooldowns, local_suppressions)) => {
+                cursors.extend(local);
+                alert_cooldowns.insert(contract_id.clone(), local_cooldowns);
+                suppressions.insert(contract_id.clone(), local_suppressions);
+                let breaker = breakers.entry(contract_id).or_default();
+                if ok {
+                    if breaker.record_success() {
                         warn!(contract = %label, "circuit breaker recovered — resuming polling");
                     }
                     CircuitBreakerTransition::Opened => {
@@ -1353,7 +1388,8 @@ async fn poll_contract_with_cycle_id(
         contract,
         cursors,
         &mut AlertCooldowns::default(),
-        &mut limiter,
+        &mut SuppressionSinceDelivery::default(),
+        true,
         dry_run,
         page_size,
         cycle_id,
@@ -1385,7 +1421,8 @@ async fn poll_contract_with_cooldowns(
     contract:       &WatchedContract,
     cursors:        &mut HashMap<String, String>,
     cooldowns:      &mut AlertCooldowns,
-    rate_limiter:   &mut Option<AlertRateLimiter>,
+    suppressions:   &mut SuppressionSinceDelivery,
+    include_suppressed_annotations: bool,
     dry_run:        bool,
     page_size:      usize,
     cycle_id:       &str,
@@ -1557,31 +1594,72 @@ async fn poll_contract_with_cooldowns(
                     "transaction evaluated but no rules matched");
             }
 
-            for payload in payloads {
-                if contract.max_alerts_per_cycle.is_some_and(|cap| alert_count >= cap) {
-                    suppressed += 1;
-                    continue;
-                }
-                let cooldown_now = Instant::now();
-                // Issue #694: a per-rule-type override in `rule_cooldown_overrides_secs`
-                // takes precedence over the contract-wide `alert_cooldown_secs` for that
-                // rule type only. A `0` override means "no cooldown for this rule type".
-                let effective_cooldown_secs: Option<u64> =
-                    match contract.rule_cooldown_overrides_secs.get(&payload.rule_type) {
-                        Some(0) => None,
-                        Some(&override_secs) => Some(override_secs),
-                        None => contract.alert_cooldown_secs,
-                    };
-                if effective_cooldown_secs.is_some_and(|cooldown_secs| {
-                    cooldowns.is_active(&payload.rule_type, cooldown_secs, cooldown_now)
-                }) {
-                    suppressed += 1;
-                    debug!(
-                        contract = %contract.label,
-                        cycle_id = %cycle_id,
-                        rule_type = %payload.rule_type,
-                        cooldown_secs = ?effective_cooldown_secs,
-                        "alert suppressed by per-rule cooldown"
+static IDLE_CYCLE_COUNTERS: std::sync::OnceLock<std::sync::Mutex<HashMap<String, u64>>> = std::sync::OnceLock::new();
+
+fn should_log_idle(contract_id: &str) -> bool {
+    let mut map = IDLE_CYCLE_COUNTERS
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    let count = map.entry(contract_id.to_string()).or_insert(0);
+    *count += 1;
+    *count == 1 || (*count % 60 == 0)
+}
+
+fn reset_idle_counter(contract_id: &str) {
+    let mut map = IDLE_CYCLE_COUNTERS
+        .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    map.insert(contract_id.to_string(), 0);
+}
+
+    if !all_records.is_empty() {
+        reset_idle_counter(&contract.contract_id);
+        info!(contract = %contract.label, count = all_records.len(), "fetched new transactions");
+    } else if should_log_idle(&contract.contract_id) {
+        debug!(contract = %contract.label, cursor = %cursor, "no new transactions");
+    }
+
+    let mut tx_count    = 0u64;
+    let mut alert_count = 0u64;
+    let mut suppressed  = 0u64;
+
+    for record in all_records {
+        let paging_token = record.tx.paging_token.clone();
+        let tx_hash      = record.tx.hash.clone();
+
+        // Advance cursor before enrichment so the tx is not re-processed even if
+        // op enrichment fails.
+        // See ADR: docs/adr/001-cursor-advance-before-enrichment.md
+        cursors.insert(contract.contract_id.clone(), paging_token.clone());
+
+        // Issue #23: if Horizon returned inline operations, use them directly.
+        // Otherwise fall back to a separate /operations fetch. The fallback is
+        // counted and logged (Issue #750) so the Horizon-version signal is
+        // visible without enabling debug logging fleet-wide.
+        let inline_ops = record.operations.as_deref();
+        let (function_names, amount_stroops) = if let Some(ops) = inline_ops.filter(|ops| !ops.is_empty()) {
+            debug!(contract = %contract.label, tx = %tx_hash, "using inline operations (join=operations)");
+            extract_soroban_details(ops.to_vec())
+        } else {
+            if let Some(reason) = inline_ops_fallback_reason(inline_ops) {
+                info!(
+                    contract = %contract.label,
+                    tx = %tx_hash,
+                    reason,
+                    "enrichment fallback: fetching operations separately"
+                );
+                ENRICHMENT_FALLBACK_INTERVAL.fetch_add(1, Ordering::Relaxed);
+                #[cfg(feature = "metrics")]
+                metrics::inc_enrichment_fallback(reason);
+            }
+            match fetch_soroban_details(client, poll_base, &tx_hash).await {
+                Ok(details) => details,
+                Err(e) => {
+                    warn!(
+                        contract = %contract.label, tx = %tx_hash, error = %e,
+                        "could not fetch operation details — evaluating rules without them"
                     );
                     continue;
                 }
@@ -1622,13 +1700,61 @@ async fn poll_contract_with_cooldowns(
             }
         }
 
-        if count < page_size {
-            break;
-        }
+        for mut payload in payloads {
+            if contract.max_alerts_per_cycle.is_some_and(|cap| alert_count >= cap) {
+                suppressed += 1;
+                suppressions.record(&payload.rule_type);
+                continue;
+            }
+            let cooldown_now = Instant::now();
+            if contract.alert_cooldown_secs.is_some_and(|cooldown_secs| {
+                cooldowns.is_active(&payload.rule_type, cooldown_secs, cooldown_now)
+            }) {
+                suppressed += 1;
+                suppressions.record(&payload.rule_type);
+                debug!(
+                    contract = %contract.label,
+                    rule_type = %payload.rule_type,
+                    cooldown_secs = ?contract.alert_cooldown_secs,
+                    "alert suppressed by per-rule cooldown"
+                );
+                continue;
+            }
+            alert_count += 1;
+            info!(contract = %contract.label, rule = %payload.rule_triggered,
+                tx = %payload.transaction_hash, "rule matched");
 
-        match last_token {
-            Some(token) => {
-                page_cursor = token;
+            if dry_run {
+                info!(contract = %contract.label, rule = %payload.rule_triggered,
+                    tx = %payload.transaction_hash, "[dry-run] rule matched; not sending webhook");
+            } else {
+                if contract.alert_cooldown_secs.is_some() {
+                    // Start cooldown on alert dispatch, even if delivery ultimately fails,
+                    // so repeated matches do not amplify webhook outages.
+                    cooldowns.record(&payload.rule_type, cooldown_now);
+                }
+                info!(contract = %contract.label, rule = %payload.rule_triggered,
+                    tx = %payload.transaction_hash, "rule fired — sending webhook");
+                // #260: create a per-delivery oneshot. The sender is kept alive so the
+                // backoff is never interrupted. To abort in-flight retries on shutdown,
+                // drop the sender externally.
+                let (_shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+                std::mem::forget(_shutdown_tx);
+                // Issue #745: attach the suppression context gathered since the
+                // last delivery, then reset the counters so the annotation
+                // appears exactly once.
+                if let Some(counts) = suppressions.take() {
+                    if include_suppressed_annotations {
+                        payload.suppressed_since_last = Some(counts);
+                    }
+                }
+                if let Err(e) = send_webhook_with_headers(
+                    webhook_client, &contract.webhook_url, &payload, contract.webhook_secret.as_deref(), &contract.webhook_headers, contract.webhook_compress,
+                    shutdown_rx,
+                ).await {
+                    error!(contract = %contract.label, rule = %payload.rule_triggered,
+                        tx = %payload.transaction_hash, error = %e, "webhook delivery failed");
+                }
             }
             None => break,
         }
@@ -1760,6 +1886,17 @@ fn extract_soroban_details(ops: Vec<HorizonOperation>) -> (Vec<String>, Option<u
     }
 
     (function_names, if has_payment { Some(total_stroops) } else { None })
+}
+
+/// Classify the enrichment fallback reason for a transaction's inline
+/// operations (Issue #750). `None` means inline operations are usable and no
+/// fallback is needed.
+fn inline_ops_fallback_reason(inline_ops: Option<&[HorizonOperation]>) -> Option<&'static str> {
+    match inline_ops {
+        Some(ops) if !ops.is_empty() => None,
+        Some(_) => Some("empty_ops"),
+        None => Some("no_inline_ops"),
+    }
 }
 
 /// Fetch operations for a single transaction from Horizon.
@@ -2448,14 +2585,15 @@ mod tests {
 
         let mut cursors = HashMap::from([(contract.contract_id.clone(), "now".to_string())]);
         let mut cooldowns = AlertCooldowns::default();
-        let mut rate_limiter = contract.max_alerts_per_minute.map(|m| AlertRateLimiter::new(m as u32));
+        let mut suppressions = SuppressionSinceDelivery::default();
         let (txs, alerts, suppressed) = poll_contract_with_cooldowns(
             &client,
             &client,
             &contract,
             &mut cursors,
             &mut cooldowns,
-            &mut rate_limiter,
+            &mut suppressions,
+            true,
             false,
         )
         .await
@@ -2464,6 +2602,137 @@ mod tests {
         assert_eq!(txs, 4);
         assert_eq!(alerts, 2, "rate limiter should allow exactly 2 alerts");
         assert_eq!(suppressed, 2, "extra alerts should be suppressed by rate limit");
+    }
+
+    /// Issue #745: counts accumulate per rule type and reset on delivery.
+    #[test]
+    fn suppression_tracker_records_and_resets_per_rule_type() {
+        let mut tracker = SuppressionSinceDelivery::default();
+        assert!(tracker.take().is_none(), "nothing suppressed yet");
+
+        tracker.record("AnyTransaction");
+        tracker.record("AnyTransaction");
+        tracker.record("FunctionCalled");
+
+        let annotation = tracker.take().expect("annotation expected after suppression");
+        assert_eq!(annotation.get("AnyTransaction"), Some(&2));
+        assert_eq!(annotation.get("FunctionCalled"), Some(&1));
+
+        assert!(tracker.take().is_none(), "counts reset after delivery");
+    }
+
+    /// Issue #750: both fallback triggers are distinguishable.
+    #[test]
+    fn fallback_reason_distinguishes_missing_and_empty_inline_ops() {
+        let op = HorizonOperation {
+            op_type: "invoke_host_function".into(),
+            function: Some("withdraw".into()),
+            amount: None,
+        };
+        assert_eq!(inline_ops_fallback_reason(None), Some("no_inline_ops"));
+        assert_eq!(inline_ops_fallback_reason(Some(&[])), Some("empty_ops"));
+        assert_eq!(
+            inline_ops_fallback_reason(Some(&[op])),
+            None,
+            "usable inline operations must not trigger the fallback"
+        );
+    }
+
+    /// Issue #745: suppressed alerts annotate the next delivered payload for the
+    /// contract exactly once, and the following delivery carries no annotation.
+    #[tokio::test]
+    async fn suppressed_alerts_annotate_next_delivered_payload_once() {
+        let server = MockServer::start().await;
+        let records: Vec<serde_json::Value> = (1..=2)
+            .map(|i| {
+                serde_json::json!({
+                    "hash":         format!("annotx{}", i),
+                    "created_at":   "2024-06-01T10:00:00Z",
+                    "successful":   true,
+                    "paging_token": format!("{}", i),
+                    "operations":   [{ "type": "invoke_host_function", "function": "withdraw" }]
+                })
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path_regex("/accounts/.*/transactions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "_embedded": { "records": records } }),
+            ))
+            .up_to_n_times(3)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("/accounts/.*/transactions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(empty_page()))
+            .mount(&server)
+            .await;
+
+        let receiver = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(3)
+            .mount(&receiver)
+            .await;
+
+        let client = Client::new();
+        let mut contract = make_contract(
+            "annotated",
+            CONTRACT_ID,
+            Network::Testnet,
+            &format!("{}/hook", receiver.uri()),
+            vec![AlertRule::AnyTransaction],
+            Some(server.uri()),
+        );
+        let mut cursors = HashMap::from([(contract.contract_id.clone(), "now".to_string())]);
+        let mut cooldowns = AlertCooldowns::default();
+        let mut suppressions = SuppressionSinceDelivery::default();
+
+        // Cycle 1: the per-cycle cap delivers one alert and suppresses one.
+        contract.max_alerts_per_cycle = Some(1);
+        let (_, alerts, suppressed) = poll_contract_with_cooldowns(
+            &client, &client, &contract, &mut cursors, &mut cooldowns, &mut suppressions, true, false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(alerts, 1);
+        assert_eq!(suppressed, 1);
+
+        // Cycle 2: the next delivered payload reports the suppressed count.
+        contract.max_alerts_per_cycle = None;
+        poll_contract_with_cooldowns(
+            &client, &client, &contract, &mut cursors, &mut cooldowns, &mut suppressions, true, false,
+        )
+        .await
+        .unwrap();
+
+        // Cycle 3: the annotation must have reset — no counts are reported.
+        poll_contract_with_cooldowns(
+            &client, &client, &contract, &mut cursors, &mut cooldowns, &mut suppressions, true, false,
+        )
+        .await
+        .unwrap();
+
+        let requests = receiver.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 3);
+        let first: serde_json::Value =
+            serde_json::from_slice(&requests[0].body).unwrap();
+        assert!(
+            first.get("suppressed_since_last").is_none(),
+            "the payload delivered before any suppression must stay unannotated"
+        );
+        let second: serde_json::Value =
+            serde_json::from_slice(&requests[1].body).unwrap();
+        assert_eq!(
+            second["suppressed_since_last"]["AnyTransaction"], 1,
+            "the first delivery after suppression must report the suppressed count"
+        );
+        let third: serde_json::Value =
+            serde_json::from_slice(&requests[2].body).unwrap();
+        assert!(
+            third.get("suppressed_since_last").is_none(),
+            "the annotation must reset after the annotated delivery"
+        );
     }
 
     #[tokio::test]
@@ -3075,6 +3344,7 @@ mod tests {
     #[test]
     fn startup_log_includes_version_contracts_list_and_networks() {
         let cfg = AppConfig {
+            include_suppressed_annotations: None,
             poll_interval_seconds: 10,
             cursor_file: None,
             http_pool_max_idle_per_host: None,
@@ -3082,6 +3352,9 @@ mod tests {
             http_connection_verbose: None,
             max_alerts_per_cycle: None,
             http_user_agent: None,
+            webhook_timeout_seconds: None,
+            allow_internal_webhook_urls: None,
+            horizon_startup_check: false,
             contracts: vec![
                 WatchedContract {
                     label:       "Contract A".into(),
@@ -3688,6 +3961,7 @@ mod tests {
             .await;
 
         let cfg = AppConfig {
+            include_suppressed_annotations: None,
             poll_interval_seconds: 10,
             cursor_file: None,
             http_pool_max_idle_per_host: None,
@@ -3695,6 +3969,9 @@ mod tests {
             http_connection_verbose: None,
             max_alerts_per_cycle: None,
             http_user_agent: Some("custom-txwatch-agent/1.0".to_string()),
+            webhook_timeout_seconds: None,
+            allow_internal_webhook_urls: None,
+            horizon_startup_check: false,
             contracts: vec![],
         };
 

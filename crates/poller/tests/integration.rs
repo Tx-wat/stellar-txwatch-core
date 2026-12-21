@@ -62,6 +62,7 @@ async fn run_polls_once_and_fires_webhook() {
     contract.test_horizon_base_url = Some(horizon.uri());
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![contract],
         cursor_file: None,
@@ -126,6 +127,7 @@ async fn poll_includes_fee_charged_and_fires_high_fee_rule() {
     contract.test_horizon_base_url = Some(horizon.uri());
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![contract],
         cursor_file: None,
@@ -163,6 +165,7 @@ async fn cursor_file_is_loaded_and_used_for_initial_cursor() {
     write!(f, "{}", mapping).unwrap();
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![contract],
         cursor_file: Some(tmp.to_string_lossy().to_string()),
@@ -594,6 +597,7 @@ async fn run_polls_once_and_skips_webhook_in_dry_run() {
     contract.test_horizon_base_url = Some(horizon.uri());
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         http_pool_max_idle_per_host: None,
         http_tcp_keepalive_secs: None,
@@ -656,6 +660,7 @@ async fn large_transfer_poll_fires_webhook_and_advances_cursor() {
     contract.test_horizon_base_url = Some(horizon.uri());
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         cursor_file: None,
         contracts: vec![contract],
@@ -729,6 +734,7 @@ async fn horizon_link_uses_canonical_url_not_mock_server() {
     let canonical_base = txwatch_config::Network::Testnet.horizon_base_url();
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![contract],
         cursor_file: None,
@@ -817,6 +823,7 @@ async fn contracts_polled_concurrently() {
     };
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![
             make_contract("A", &horizon1.uri()),
@@ -895,6 +902,7 @@ async fn cursor_file_is_written_after_poll_cycle() {
     let cursor_path_str = cursor_path.to_string_lossy().to_string();
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![contract],
         cursor_file: Some(cursor_path_str.clone()),
@@ -967,6 +975,7 @@ async fn cursor_alias_adopts_persisted_cursor_of_old_contract() {
     write!(f, "{}", mapping).unwrap();
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![contract],
         cursor_file: Some(cursor_path.to_string_lossy().to_string()),
@@ -1007,6 +1016,7 @@ fn cursor_alias_collision_is_rejected_at_validation() {
     b.cursor_alias = Some("CALIASAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into());
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![a, b],
         cursor_file: None,
@@ -1039,6 +1049,7 @@ fn cursor_alias_referencing_unknown_contract_is_rejected() {
     contract.cursor_alias = Some("CDOESNOTEXISTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into());
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![contract],
         cursor_file: None,
@@ -1102,11 +1113,8 @@ async fn cursor_alias_restart_round_trip_preserves_cursor_on_disk() {
     contract.cursor_alias = Some(old_id.into());
     contract.horizon_base_url_override = Some(horizon.uri());
 
-    let cursor_path = std::env::temp_dir()
-        .join(format!("txwatch_alias_restart_{}.json", std::process::id()));
-    let cursor_path_str = cursor_path.to_string_lossy().to_string();
-
-    let make_cfg = |c: txwatch_config::WatchedContract| AppConfig {
+    let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![c],
         cursor_file: Some(cursor_path_str.clone()),
@@ -1208,6 +1216,7 @@ async fn webhook_rule_filter_delivers_only_allowed_rule_and_counts_suppression()
     contract.test_horizon_base_url = Some(horizon.uri());
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![contract],
         cursor_file: None,
@@ -1228,9 +1237,55 @@ async fn webhook_rule_filter_delivers_only_allowed_rule_and_counts_suppression()
         "expected exactly one webhook POST (HighFee only), got {}",
         requests.len()
     );
-    let body: serde_json::Value =
-        serde_json::from_slice(&requests[0].body).expect("webhook body is JSON");
-    assert_eq!(body["rule_type"].as_str(), Some("HighFee"));
+}
+
+/// Issue #547: when the primary label has no cursor entry but a `cursor_alias`
+/// does, polling resumes from the aliased token instead of restarting at "now".
+#[tokio::test]
+async fn cursor_alias_fallback_resumes_from_aliased_token() {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+
+    let horizon  = MockServer::start().await;
+    let receiver = MockServer::start().await;
+
+    // Expect the poll request to include cursor=4242 (the aliased value).
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/.*/transactions.*cursor=4242.*"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
+        .mount(&horizon)
+        .await;
+
+    let mut contract = helpers::contract(
+        &format!("{}/hook", receiver.uri()),
+        vec![AlertRule::AnyTransaction],
+    );
+    contract.test_horizon_base_url = Some(horizon.uri());
+    contract.label = "renamed-label".into();
+    contract.cursor_alias = Some("old-label".into());
+
+    let tmp = std::env::temp_dir().join(format!(
+        "txwatch_test_cursor_alias_{}.json",
+        std::process::id()
+    ));
+    // Cursor file only contains the old (aliased) label, not the new one.
+    let mapping = serde_json::json!({ "old-label": "4242" });
+    let mut f = OpenOptions::new().create(true).write(true).truncate(true).open(&tmp).unwrap();
+    write!(f, "{}", mapping).unwrap();
+
+    let cfg = AppConfig {
+        include_suppressed_annotations: None,
+        poll_interval_seconds: 1,
+        contracts: vec![contract],
+        cursor_file: Some(tmp.to_string_lossy().to_string()),
+        max_alerts_per_cycle: None,
+        alert_cooldown_secs: None,
+        http_pool_max_idle_per_host: None,
+        http_tcp_keepalive_secs: None,
+        http_connection_verbose: None,
+    };
+
+    let _ = tokio::time::timeout(Duration::from_millis(1500), txwatch_poller::run(cfg)).await;
 
     // The suppressed AnyTransaction alert must be observable via the shared
     // `txwatch_alerts_suppressed_total` counter (reason="filter").

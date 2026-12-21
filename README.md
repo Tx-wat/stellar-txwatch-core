@@ -295,6 +295,7 @@ Optional OpenTelemetry trace export: build with `--features opentelemetry` and s
 - `--from-beginning` — start polling from the earliest available transaction (cursor `0`) instead of `now`. Overrides any persisted `cursor_file` values for this run (does not modify the file). Warning: may generate many alerts for historical transactions.
 - `--stream-addr <ADDR>` — enable Server-Sent Events (SSE) streaming on `GET /stream` (e.g. `127.0.0.1:8088`) for local development without public webhooks.
 - `--stream-token <TOKEN>` — optional bearer authentication token required to connect to the SSE `/stream` endpoint.
+- `--stream-signing-secret <SECRET>` — optional HMAC-SHA256 secret that signs every SSE event envelope (`signature` + `signed_fields`), using the same scheme as webhook signatures. Unset keeps the stream unsigned (default).
 
 ### Dry-run report (`--poll-once --dry-run`)
 
@@ -416,6 +417,23 @@ reverse proxies and load balancers do not close the connection as idle:
 Comments are ignored by `EventSource` clients and carry no `id`, so they do not affect
 `Last-Event-ID` resumption.
 
+When `--stream-signing-secret` (or `TXWATCH_STREAM_SIGNING_SECRET`) is set, each envelope
+additionally carries `signature` (`sha256=<hex>`, HMAC-SHA256 over the serialized unsigned
+envelope) and `signed_fields` (the envelope keys covered by the signature), so consumers
+behind proxies or relays can verify event integrity independent of transport:
+
+```
+event: alert
+data: {"data":"{\"label\":\"My Escrow Contract\", ...}","idempotency_key":"CAAA...:abc123:LargeTransfer","signature":"sha256=<hmac>","signed_fields":["data","idempotency_key"]}
+```
+
+Verification mirrors the webhook receiver contract: rebuild the unsigned envelope from the
+fields listed in `signed_fields`, serialize it, and compare the recomputed HMAC-SHA256
+against `signature` using a constant-time comparison. See
+[docs/adr/002-signed-sse-event-streams.md](docs/adr/002-signed-sse-event-streams.md).
+Delivery events (`delivery:success` / `delivery:failed`) are signed the same way when the
+secret is configured.
+
 ---
 
 ## Config
@@ -528,7 +546,8 @@ See [docs/alert-rules.md](docs/alert-rules.md) for full details.
   "explorer_link":    "https://stellar.expert/explorer/testnet/tx/abc123...",
   "ledger_sequence":  12345678,
   "source_account":   "GABC...",
-  "tags":             { "team": "payments", "env": "prod" }
+  "tags":             { "team": "payments", "env": "prod" },
+  "suppressed_since_last": { "AnyTransaction": 2 }
 }
 ```
 
@@ -537,11 +556,12 @@ See [docs/alert-rules.md](docs/alert-rules.md) for full details.
 > is a JSON object mapping string keys to string values, copied from the contract's
 > `tags` config and useful for routing and filtering in downstream systems.
 
-> **Batching and payload versioning:** When `batch_alerts_per_tx` is set above `1`, alerts
-> for the same transaction are delivered together in a `BatchedAlertPayload` whose
-> `rules_triggered[]` entries preserve the single-payload fields verbatim. The rationale,
-> compatibility rules, header semantics per batch, and the payload version bump policy are
-> documented in [docs/adr/003-alert-batching-and-versioning.md](docs/adr/003-alert-batching-and-versioning.md).
+> **Note:** `suppressed_since_last` is likewise omitted entirely unless alerts for the same
+> contract were suppressed (per-cycle cap or rule cooldown) since the previous delivery.
+> When present, it maps each suppressed rule type to the number of suppressed alerts, is
+> attached only to the first payload delivered afterwards, and is reset by that delivery —
+> so receivers can restore alert-continuity trends without re-delivering suppressed
+> payloads. Set `include_suppressed_annotations = false` in the config to omit it entirely.
 
 **Webhook headers:**
 - `Content-Type: application/json`
@@ -808,9 +828,10 @@ Counters registered:
 | `txwatch_transactions_total` | Total Stellar transactions processed across all watched contracts |
 | `txwatch_transactions_per_contract` | Transactions processed, labelled by `contract`. Use it to find high-activity contracts. |
 | `txwatch_alerts_total` | Total alert payloads sent (rules matched) |
-| `txwatch_alerts_suppressed_total` | Total alerts suppressed, labelled by `reason`: `cooldown` (suppressed by the per-rule cooldown window), `cap` (suppressed because the per-cycle alert cap was hit), or `filter` (excluded by a rule filter). |
-| `txwatch_webhook_failures_total` | Total permanent webhook delivery failures (after all retries) |
+| `txwatch_webhook_failures_total` | Permanent webhook delivery failures (after all retries), labelled by `reason`: `connect`, `timeout`, `http_5xx`, `http_4xx`, `redirect`, `unknown`. The label set is fixed, so cardinality is bounded at six series. |
+| `txwatch_webhook_retry_attempts_total` | Failed webhook delivery attempts, including attempts that a later retry turned into an eventual success. Use it together with the labelled failure counter to tune `MAX_RETRIES` and `Retry-After` handling. |
 | `txwatch_enrichment_errors_total` | Transactions skipped because enrichment failed (e.g. an unparseable `created_at`). The cursor still advances past them, so they are not retried. |
+| `txwatch_enrichment_fallback_total` | Transactions enriched through the separate `/operations` fetch fallback instead of the inline `join=operations` payload, labelled by `reason`: `no_inline_ops` (Horizon returned no inline operations — expected on older Horizon versions) or `empty_ops` (the joined operations array was present but empty — expected on partial pages). Each fallback costs one extra Horizon request per affected transaction. |
 | `txwatch_config_reload_total` | Total config loads and reloads (starts at 1 at startup; hot-reload support #227) |
 | `txwatch_config_reload_errors_total` | Total hot-reloads rejected because the new config failed to parse or validate (previous config stays active) |
 | `txwatch_sse_clients_connected` | Gauge of currently connected SSE `/stream` clients; rises on connect and falls on disconnect. |
@@ -855,6 +876,10 @@ Suggested cursor persistence lag alert (tune to your flush cadence):
 The `txwatch_webhook_latency_ms` histogram records each regular or batched HTTP attempt
 from request send until response headers arrive (or a transport error occurs). Retries are
 observed separately; retry backoff and response-body reading are excluded.
+
+The 60-second summary log additionally reports `enrichment_fallback_interval` and
+`enrichment_fallback_ratio` (separate `/operations` fallback fetches per transaction
+processed in the interval), so request-budget tuning does not require debug logging.
 
 To start the `/metrics` endpoint, call `txwatch_poller::serve_metrics(addr)` before `run_with`.
 The endpoint serves the standard Prometheus text exposition format and can be scraped by any

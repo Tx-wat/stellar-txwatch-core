@@ -8,8 +8,8 @@ Everything else is configured through the TOML file described in
 | Variable | Description | Default | Example |
 | --- | --- | --- | --- |
 | `TXWATCH_CONFIG` | Path to the TOML configuration file loaded at startup. | `config/example.toml` | `TXWATCH_CONFIG=/etc/txwatch/config.toml` |
-| `TXWATCH_HEALTHCHECK_METRICS_ADDR` | Expected local address of the `/metrics` endpoint checked by `txwatch healthcheck`. Must be loopback. | unset | `TXWATCH_HEALTHCHECK_METRICS_ADDR=127.0.0.1:9100` |
-| `TXWATCH_HEALTHCHECK_STREAM_ADDR` | Expected local address of the `/stream` endpoint checked by `txwatch healthcheck`. Must be loopback. | unset | `TXWATCH_HEALTHCHECK_STREAM_ADDR=127.0.0.1:8088` |
+| `TXWATCH_STREAM_TOKEN` | Bearer token required to connect to the SSE `/stream` endpoint when it is enabled with `--stream-addr`. | unset (no auth) | `TXWATCH_STREAM_TOKEN=change-me` |
+| `TXWATCH_STREAM_SIGNING_SECRET` | HMAC-SHA256 secret that signs every SSE event envelope (`signature` + `signed_fields`) using the same scheme as webhook signatures. | unset (unsigned stream) | `TXWATCH_STREAM_SIGNING_SECRET=sse-hmac-secret` |
 | `RUST_LOG` | Log verbosity filter for the `tracing` subscriber (e.g. `info`, `debug`, or per-crate filters). | `info` | `RUST_LOG=txwatch=debug,info` |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP collector endpoint used when OpenTelemetry export is enabled. | unset (export disabled) | `OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317` |
 | `OTEL_SERVICE_NAME` | Service name reported to the OpenTelemetry collector. | `txwatch` | `OTEL_SERVICE_NAME=txwatch-prod` |

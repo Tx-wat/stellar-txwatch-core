@@ -2346,6 +2346,32 @@ webhook_url = "https://example.com/hook"
         assert!(c.validate().is_ok());
     }
 
+    /// Issue #745: the suppression-annotation knob parses explicitly and stays
+    /// optional (unset means the annotation is enabled by the poller).
+    #[test]
+    fn include_suppressed_annotations_is_optional_and_parses() {
+        let base = r#"
+            poll_interval_seconds = 10
+            [[contracts]]
+            label       = "Annotations"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            network     = "testnet"
+            webhook_url = "https://hooks.example.com/hook"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+
+        let unset = deserialize_toml_with_field_context::<AppConfig>(base).unwrap();
+        assert_eq!(unset.include_suppressed_annotations, None);
+
+        let disabled = deserialize_toml_with_field_context::<AppConfig>(&format!(
+            "include_suppressed_annotations = false\n{}",
+            base
+        ))
+        .unwrap();
+        assert_eq!(disabled.include_suppressed_annotations, Some(false));
+    }
+
     #[test]
     fn webhook_url_rejects_internal_and_loopback_ips_by_default() {
         for url in [
@@ -2407,6 +2433,7 @@ webhook_url = "https://example.com/hook"
         explicit_true.allow_internal_webhook_urls = Some(true);
 
         let mut cfg = AppConfig {
+            include_suppressed_annotations: None,
             http_user_agent: None,
             webhook_timeout_seconds: None,
             poll_interval_seconds: 10,
@@ -2584,6 +2611,7 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn rejects_zero_global_max_alerts_per_cycle() {
         let mut cfg = AppConfig {
+            include_suppressed_annotations: None,
             http_user_agent: None,
             poll_interval_seconds: 10,
             contracts: vec![valid_contract()],
@@ -2643,6 +2671,7 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn rejects_zero_global_webhook_timeout_seconds() {
         let mut cfg = AppConfig {
+            include_suppressed_annotations: None,
             http_user_agent: None,
             poll_interval_seconds: 10,
             contracts: vec![valid_contract()],
@@ -3321,6 +3350,7 @@ webhook_url = "https://example.com/hook"
 
     fn app_config_with_cursor(cursor_file: String) -> AppConfig {
         AppConfig {
+            include_suppressed_annotations: None,
             http_user_agent: None,
             max_alerts_per_cycle: None,
             poll_interval_seconds: 10,
@@ -3627,6 +3657,7 @@ webhook_url = "https://example.com/hook"
     fn rejects_duplicate_labels() {
         let c = valid_contract();
         let mut cfg = AppConfig {
+            include_suppressed_annotations: None,
             http_user_agent: None,
             poll_interval_seconds: 10,
             contracts: vec![c.clone(), c],
@@ -3655,6 +3686,7 @@ webhook_url = "https://example.com/hook"
 
     fn config_with(contracts: Vec<WatchedContract>) -> AppConfig {
         AppConfig {
+            include_suppressed_annotations: None,
             http_user_agent: None,
             max_alerts_per_cycle: None,
             poll_interval_seconds: 10,
@@ -3710,6 +3742,7 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn appconfig_validate_rejects_empty_contracts() {
         let mut cfg = AppConfig {
+            include_suppressed_annotations: None,
             http_user_agent: None,
             poll_interval_seconds: 10,
             contracts: vec![],
@@ -3879,6 +3912,7 @@ webhook_url = "https://example.com/hook"
     fn rejects_poll_interval_too_low() {
         for val in 0u64..5 {
             let mut cfg = AppConfig {
+                include_suppressed_annotations: None,
                 poll_interval_seconds: val,
                 contracts: vec![],
                 rule_templates: HashMap::new(),
@@ -4084,6 +4118,8 @@ webhook_url = "https://example.com/hook"
             .collect();
 
         AppConfig {
+            include_suppressed_annotations: None,
+
             http_user_agent: None,
             poll_interval_seconds: 10,
             contracts,

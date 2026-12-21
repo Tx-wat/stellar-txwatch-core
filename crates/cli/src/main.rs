@@ -283,9 +283,11 @@ enum Command {
         #[arg(long, env = "TXWATCH_STREAM_TOKEN")]
         stream_token: Option<String>,
 
-        /// Number of recent SSE events retained for `Last-Event-ID` replay
-        #[arg(long, env = "TXWATCH_STREAM_REPLAY_BUFFER", default_value_t = 1024)]
-        stream_replay_buffer: usize,
+        /// Optional HMAC-SHA256 secret that signs every SSE event envelope
+        /// (`signature` + `signed_fields` fields) using the same scheme as
+        /// webhook signatures. Unset keeps the stream unsigned (Issue #728).
+        #[arg(long, env = "TXWATCH_STREAM_SIGNING_SECRET")]
+        stream_signing_secret: Option<String>,
 
         /// Only watch contracts whose label matches one of these (comma-separated)
         #[arg(long, value_delimiter = ',')]
@@ -1535,7 +1537,7 @@ async fn main() -> Result<()> {
             ops_addr,
             stream_addr,
             stream_token,
-            stream_replay_buffer,
+            stream_signing_secret,
             contracts,
             report,
         } => {
@@ -1571,10 +1573,9 @@ async fn main() -> Result<()> {
                 cfg,
                 dry_run,
                 from_beginning,
-                ops_addr,
                 stream_addr,
                 stream_token,
-                stream_replay_buffer,
+                stream_signing_secret,
             )
             .await
         }
@@ -1716,7 +1717,7 @@ async fn run_watch(
     ops_addr: Option<std::net::SocketAddr>,
     stream_addr: Option<std::net::SocketAddr>,
     stream_token: Option<String>,
-    stream_replay_buffer: usize,
+    stream_signing_secret: Option<String>,
 ) -> Result<()> {
     // Issue #681: the cursor store is not safe for concurrent writers. Take an
     // exclusive process-level lock on the configured cursor_file (if any) so a
@@ -1738,51 +1739,11 @@ async fn run_watch(
 
     spawn_config_watcher(config_path, Arc::clone(&shared), shutdown_rx.clone());
 
-    // Keep the sender alive for the lifetime of the watch loop. Each alert
-    // event carries the poll-cycle correlation id alongside the payload so
-    // SSE receivers can join deliveries back to the originating cycle.
-    let (_alert_tx, alert_rx) = tokio::sync::broadcast::channel::<stream::AlertEvent>(256);
-
-    // Single-listener operational endpoints: /metrics (feature-gated) and /stream.
-    let ops_task = if let Some(addr) = ops_addr {
-        info!(
-            addr = %addr,
-            auth = stream_token.is_some(),
-            replay_buffer = stream_replay_buffer,
-            "starting ops server"
-        );
-        Some(stream::run_ops_server(
-            addr,
-            stream_token.clone(),
-            alert_rx.clone(),
-            shutdown_rx.clone(),
-            stream_replay_buffer,
-        ))
-    } else {
-        None
-    };
-
-    // Legacy flag: SSE-only listener, kept for backwards compatibility.
-    let sse_task = if ops_task.is_none() {
-        if let Some(addr) = stream_addr {
-            info!(
-                addr = %addr,
-                auth = stream_token.is_some(),
-                replay_buffer = stream_replay_buffer,
-                "starting SSE server"
-            );
-            Some(stream::run_sse_server(
-                addr,
-                stream_token,
-                alert_rx,
-                stream_replay_buffer,
-            ))
-        } else {
-            None
-        }
-    } else {
-        None
-    };
+    // Keep the sender alive for the lifetime of the watch loop.
+    let (_alert_tx, alert_rx) = tokio::sync::broadcast::channel::<String>(256);
+    if let Some(addr) = stream_addr {
+        stream::run_sse_server(addr, stream_token, stream_signing_secret, alert_rx).await?;
+    }
 
     let poller = tokio::spawn(txwatch_poller::run_with_options(
         cfg,

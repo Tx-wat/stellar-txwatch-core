@@ -50,6 +50,7 @@ async fn dry_run_logs_matches_but_sends_no_webhooks() {
     contract.test_horizon_base_url = Some(horizon.uri());
 
     let cfg = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 1,
         contracts: vec![contract],
         cursor_file: None,

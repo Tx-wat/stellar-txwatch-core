@@ -96,6 +96,14 @@
         "null"
       ]
     },
+    "include_suppressed_annotations": {
+      "description": "Attach a `suppressed_since_last` annotation (per-rule-type counts) to the first alert payload delivered after alerts for the same contract were suppressed by the per-cycle cap or a rule cooldown, then reset the counts (Issue #745). Unset (the default) means the annotation is enabled.",
+      "default": null,
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "max_alerts_per_cycle": {
       "description": "Maximum webhooks sent per contract in a single poll cycle. Alerts above the cap are logged and suppressed, not silently dropped. Unset (default) means unlimited. A contract's own `max_alerts_per_cycle` takes precedence over this value.",
       "default": null,
