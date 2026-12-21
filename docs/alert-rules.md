@@ -236,6 +236,81 @@ type       = "FirstActivityAfterIdle"
 idle_hours = 24
 ```
 
+### `LedgerSequenceRange`
+
+| Field  | Type | Required | Description                                              |
+|--------|------|----------|----------------------------------------------------------|
+| `from` | u32  | yes      | Inclusive lower bound of the ledger sequence range       |
+| `to`   | u32  | yes      | Inclusive upper bound of the ledger sequence range       |
+
+Matches when the transaction's `ledger_sequence` falls within the inclusive range
+`from <= ledger_sequence <= to`. Both bounds are inclusive, so a transaction in ledger
+`from` or ledger `to` matches.
+
+**Validation:** `from` must be less than or equal to `to` (`from <= to`). A config where
+`from > to` is rejected at config-validation time with a clear error rather than silently
+never matching.
+
+**Null-ledger behaviour:** if Horizon omits `ledger_sequence` for a transaction (the field
+is absent or `null`), the rule **does not fire**. There is no fallback to the poller's
+current ledger or to any other field.
+
+**Use case:** monitor a planned protocol-upgrade ledger window — for example, alert on every
+transaction touching a contract while a network upgrade is being rolled out across a known
+range of ledgers.
+
+```toml
+[[contracts.rules]]
+type = "LedgerSequenceRange"
+from = 50000000
+to   = 50001000
+```
+
+Worked example — watch a contract during a planned protocol-upgrade window and page on any
+activity in that ledger range:
+
+```toml
+[[contracts]]
+id    = "my-contract"
+label = "my-contract"
+
+[[contracts.rules]]
+type = "LedgerSequenceRange"
+from = 50000000   # first ledger of the upgrade window
+to   = 50001000   # last ledger of the upgrade window
+```
+
+### `FunctionCallCount`
+
+| Field           | Type   | Required | Description                                              |
+|-----------------|--------|----------|----------------------------------------------------------|
+| `function_name` | string | yes      | Exact function name (case-sensitive) to count            |
+| `min_count`     | u32    | yes      | Minimum number of invocations in one transaction (≥ 1)   |
+
+Matches when a single transaction invokes `function_name` at least `min_count` times.
+Counting is **per transaction**, not per poll cycle: a transaction that calls the function
+three times counts as three, and separate transactions are never summed together.
+
+**Validation:** `min_count` must be ≥ 1. A value of `0` is rejected at config-validation
+time.
+
+**Batched webhook payloads:** when a transaction matches, the alert is produced once for
+that transaction (not once per invocation), and the payload's `function_name` is the
+matched function. If several rules match the same transaction, each fires an independent
+webhook call as usual.
+
+**Use case:** detect multi-op batching or loops in contract entry points — e.g. flag a
+transaction that calls `mint` three or more times. This is distinct from `FunctionCalled`,
+which fires on any single invocation, and from repeating a `FunctionCalled` rule, which
+still produces one alert per matching transaction rather than counting invocations.
+
+```toml
+[[contracts.rules]]
+type          = "FunctionCallCount"
+function_name = "mint"
+min_count     = 3
+```
+
 ### `TimeWindow`
 Restricts alert firing to specific UTC hours and weekdays to prevent alert fatigue outside business hours. Can optionally wrap another rule via `wrap_rule`.
 

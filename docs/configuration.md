@@ -45,6 +45,24 @@ to run this command before monitoring:
 txwatch --config config/my-config.toml validate
 ```
 
+### Webhook URL and header security
+
+Webhook URLs are checked twice: literal localhost/private addresses are rejected
+while loading the configuration, then each distinct hostname is resolved once
+when the HTTP client is built. If any resolved address is loopback, private,
+link-local, shared, or otherwise non-public, client creation fails unless
+`allow_internal_webhook_urls = true` is set globally or on that contract.
+Approved DNS results are pinned in the client, so later DNS changes cannot
+redirect deliveries to a different address. The same DNS check is repeated for
+configuration reload candidates; a failed check leaves the previous config in
+place. Client redirects are disabled.
+
+The internal-address option is intended for trusted, controlled networks such
+as local development or private webhook receivers. It bypasses the private-IP
+rejection; it does not enable redirects or relax header validation. Custom
+`webhook_headers` values cannot contain control characters, including tabs,
+carriage returns, or line feeds.
+
 See [CONTRIBUTING.md](../CONTRIBUTING.md#configuration-schema) to regenerate the
 committed schema after configuration changes.
 
@@ -92,10 +110,38 @@ not exercising the intended path.
 | `http_user_agent` | string (optional) | Custom HTTP User-Agent header for Horizon requests (default: `txwatch/<version>`). |
 | `webhook_timeout_seconds` | integer (optional) | Timeout for each webhook delivery attempt, in seconds (default: `15`). Applies to all webhook deliveries, including contracts using TLS or pinned-certificate clients. |
 | `max_alerts_per_cycle` | integer (optional) | Upper bound on the number of alerts dispatched per polling cycle (default: `100`). |
-| `batch_alerts_per_tx` | boolean (optional) | When `true`, alerts from multiple rules firing on the same transaction are grouped and delivered as a single webhook POST containing a `rules_triggered` array instead of one POST per rule (default: `false`). See [ADR 003: Alert batching and payload versioning](adr/003-alert-batching-and-versioning.md) for the batched payload shape, per-batch header semantics, and versioning/compatibility rules. |
-| `allow_internal_webhook_urls` | boolean (optional) | Global opt-out of SSRF protection for webhook URLs, allowing internal/private addresses. Can be overridden per contract (default: `false`). |
+| `batch_alerts_per_tx` | boolean (optional) | When `true`, alerts from multiple rules firing on the same transaction are grouped and delivered as a single webhook POST containing a `rules_triggered` array instead of one POST per rule (default: `false`). |
+| `allow_internal_webhook_urls` | boolean (optional) | Global opt-in that allows webhook URLs resolving to internal/private addresses. Can be overridden per contract (default: `false`). |
 | `tls` | table (optional) | TLS settings for the webhook HTTP client. See [TLS settings](#tls-settings). |
 | `webhook_tls_cert_pem` | string (optional) | Path to a PEM-encoded client certificate (or CA bundle) used for webhook TLS connections. |
+| `dead_letter_file` | string (optional) | Path to a JSONL dead-letter file for webhook deliveries that exhaust all retries. Disabled by default (no file is written). See [Dead-letter file](#dead-letter-file). |
+| `dead_letter_max_bytes` | integer (optional) | Maximum size of the dead-letter file in bytes before it is rotated/truncated (default: `1048576`, i.e. 1 MiB). Only used when `dead_letter_file` is set. |
+
+### Dead-letter file
+
+When a webhook delivery exhausts all retries, the payload is otherwise only
+logged and counted in `txwatch_webhook_failures_total`. Set `dead_letter_file`
+to persist permanently failed deliveries to a local JSONL file so they can be
+inspected and replayed later:
+
+```toml
+dead_letter_file      = "/var/lib/txwatch/dead-letter.jsonl"
+dead_letter_max_bytes = 5242880  # optional, default 1 MiB
+```
+
+Behavior:
+
+- Each permanently failed delivery appends one JSON object per line with the
+  fields `payload`, `url`, `contract_id`, `first_attempt_iso`, `attempts`, and
+  `last_error`.
+- The file is created if it does not exist. When appending would exceed
+  `dead_letter_max_bytes`, the file is rotated/truncated and the rotation is
+  logged.
+- The feature is **disabled by default**: when `dead_letter_file` is unset, no
+  dead-letter file is written.
+- Replay queued entries with `txwatch replay-dead-letter` (supports
+  `--url-override` and `--dry-run`). Successfully replayed entries are removed
+  from the file; entries whose replay fails are kept.
 
 ### Horizon request budget
 
@@ -152,7 +198,7 @@ independent: `rules`, `webhook_url`, and `network` apply only to that contract.
 | `network` | yes | One of `mainnet`, `testnet`, `futurenet`. |
 | `webhook_url` | yes | Endpoint that receives alert payloads. |
 | `webhook_secret` | no | HMAC-SHA256 secret sent as `X-TxWatch-Signature`. |
-| `allow_internal_webhook_urls` | no | Per-contract opt-out of SSRF protection for local webhook development. Overrides the top-level setting. |
+| `allow_internal_webhook_urls` | no | Per-contract opt-in for webhook URLs resolving to internal/private addresses. Overrides the top-level setting. |
 | `webhook_timeout_seconds` | no | Per-contract override of the webhook delivery timeout, in seconds. Falls back to the top-level `webhook_timeout_seconds` (default: `15`). |
 | `max_alerts_per_minute` | no | Per-contract alert rate limit, in alerts per minute. When unset, no per-contract limit is applied (only the global `max_alerts_per_cycle` applies). See [Alert rate limiting](#alert-rate-limiting). |
 | `alert_cooldown_secs` | no | Suppress repeated alerts with the same rule type for this many seconds. Unset disables cooldown; cooldown state is in-memory and resets when TxWatch restarts. |
@@ -192,9 +238,22 @@ Behavior:
 Set `alert_cooldown_secs` on a contract to deliver at most one alert for each
 rule type during the configured interval. For example, `alert_cooldown_secs = 300`
 allows one `LargeTransfer` alert and one `FunctionCalled` alert every five minutes;
-one rule type does not suppress another. Cooldown timestamps are kept in memory
-and reset when TxWatch restarts. Cooldown begins when delivery is attempted, even
-if the webhook ultimately fails; dry-run matches do not start a cooldown.
+one rule type does not suppress another. Cooldown begins when delivery is
+attempted, even if the webhook ultimately fails; dry-run matches do not start a
+cooldown.
+
+Cooldown state is **in-memory only** and is keyed per contract and per rule type,
+so two contracts with the same rule type have independent cooldown windows. The
+timestamps are not persisted to disk: **restarting TxWatch clears all cooldown
+state**, so the first matching transaction after a restart is delivered even if
+the previous alert was sent moments before shutdown. This behaviour is covered by
+the cooldown tests in `crates/poller/src/lib.rs`, which verify within-window
+suppression, re-allowance after the window expires, independence across rule
+types and contracts, and the reset-on-restart semantics.
+
+Each suppressed alert increments the `txwatch_alerts_suppressed_total` counter
+with a `contract` label set to the contract's `label` and a `reason` label of
+`cooldown`, so silent suppression remains observable in metrics.
 
 ### Suppression evaluation order
 
@@ -206,8 +265,10 @@ evaluates them in this fixed order:
 2. **Per-cycle cap** — if the global `max_alerts_per_cycle` budget for the
    current polling cycle is exhausted, the alert is suppressed and counted under
    the cap reason.
-3. **Rule filter** — the alert is matched against the contract's rules; alerts
-   that match no rule are not delivered.
+3. **Rule filter** — the alert is matched against the contract's rules and its
+   `webhook_rule_filter` allow-list; alerts that match no rule, or whose rule
+   type is not in the allow-list, are not delivered and are counted under the
+   rule filter suppression reason.
 
 Because the cooldown check runs first, an alert suppressed by cooldown never
 consumes a per-cycle cap slot. Conversely, an alert suppressed by the per-cycle
@@ -298,8 +359,124 @@ persisted under the new key. A subsequent restart (with or without
 `cursor_alias`) resumes from that persisted position rather than re-adopting
 the old cursor, so no transactions are replayed and none are skipped.
 
+### Webhook compression
+
+`webhook_compress` enables gzip compression of webhook request bodies for a
+contract. It is a per-contract boolean and defaults to `false`.
+
+| Key | Type | Default | Validation |
+| --- | --- | --- | --- |
+| `webhook_compress` | boolean | `false` | Must be a boolean; any other TOML type is rejected at parse time. No cross-field constraints. |
+
+```toml
+[[contracts]]
+label            = "Mainnet Vault"
+contract_id      = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+network          = "mainnet"
+webhook_url      = "https://hooks.example.com/vault"
+webhook_secret   = "replace-with-a-long-random-secret"
+webhook_compress = true
+```
+
+Receiver-side implications:
+
+- **`Content-Encoding` handling.** When compression is enabled, every webhook
+  POST carries `Content-Encoding: gzip`. Receivers must decompress the body
+  before parsing the JSON payload. Most HTTP frameworks do this automatically
+  only when the header is present and the framework's decompression middleware
+  is enabled; verify this for your stack.
+- **Signature over the uncompressed body.** `X-TxWatch-Signature` is computed
+  over the **uncompressed** JSON payload, not over the gzip bytes. Decompress
+  first, then verify the signature against the decompressed body. See
+  [Webhook Signature Verification Security Notice](#webhook-signature-verification-security-notice)
+  for constant-time verification examples.
+- **No negotiation.** TxWatch does not inspect `Accept-Encoding`; compression is
+  controlled solely by `webhook_compress`. A receiver that cannot decompress
+  gzip will fail to parse the payload, so only enable this for endpoints you
+  control.
+
+### Webhook rule filter
+
+`webhook_rule_filter` restricts which rule types are delivered to a contract's
+webhook. It is an optional array of rule type names; when omitted, every rule
+type fires normally.
+
+| Key | Type | Default | Validation |
+| --- | --- | --- | --- |
+| `webhook_rule_filter` | array of strings | unset (all rule types delivered) | Each entry must be a known rule type (`TransactionFailed`, `LargeTransfer`, `FunctionCalled`, `SourceAccountMatch`). Unknown names are rejected by `txwatch validate`. An empty array suppresses all deliveries for the contract. |
+
+```toml
+[[contracts]]
+label               = "Mainnet Vault"
+contract_id         = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+network             = "mainnet"
+webhook_url         = "https://hooks.example.com/vault"
+webhook_rule_filter = ["LargeTransfer", "TransactionFailed"]
+
+[[contracts.rules]]
+type          = "LargeTransfer"
+threshold_xlm = 10000
+
+[[contracts.rules]]
+type = "FunctionCalled"
+function_names = ["withdraw"]
+```
+
+In the example above, `LargeTransfer` alerts are delivered, while
+`FunctionCalled` alerts are **silently suppressed**: they are not sent to the
+webhook and are not logged as errors. Suppression is counted under the rule
+filter reason in the suppression metrics (see
+[Suppression evaluation order](#suppression-evaluation-order)), so you can
+confirm that alerts are being filtered rather than lost. Filtered alerts do not
+consume per-cycle cap slots or start cooldown windows, because the filter is
+evaluated after cooldown and the per-cycle cap.
+
+### Webhook correlation headers
+
+Every webhook POST includes correlation headers so receivers can join
+deliveries back to the poll cycle that produced them:
+
+| Header | Description |
+| --- | --- |
+| `X-TxWatch-Cycle-Id` | Short identifier for the poll cycle that produced the alert. |
+| `X-TxWatch-Idempotency-Key` | Identifier for the individual delivery, used for deduplication. |
+
+The same cycle id is also included as the `cycle_id` field in SSE alert event
+envelopes.
+
+**Stability guarantees:** the cycle id is stable **per poll cycle, not per
+delivery**. All alerts produced by one poll cycle — across contracts, rules, and
+retries — share the same `X-TxWatch-Cycle-Id`. A retried delivery of the same
+alert keeps the original cycle id, so receivers must not treat the cycle id as a
+deduplication key; use `X-TxWatch-Idempotency-Key` for that. Cycle ids are
+opaque strings and should be treated as such (no parsing or ordering
+assumptions).
+
 ### Webhook Signature Verification Security Notice
+
+#### Signing byte range and gzip-compressed bodies
+
+`X-TxWatch-Signature` is an HMAC-SHA256 over the **uncompressed UTF-8 JSON body**
+(the exact bytes TxWatch would send when compression is disabled), formatted as
+`sha256=<hex digest>`.
+
+When a contract enables `webhook_compress = true`, TxWatch sends the
+gzip-compressed bytes with a `Content-Encoding: gzip` header, but the signature
+is still computed over the uncompressed JSON. Receivers **must** therefore
+decompress the request body before verifying the signature:
+
+1. Read the raw request body bytes.
+2. If `Content-Encoding` is `gzip`, decompress the body first.
+3. Compute HMAC-SHA256 over the decompressed bytes and compare it with
+   `X-TxWatch-Signature` using a constant-time comparison.
+
+Verifying the signature over the compressed bytes will always fail and must not
+be interpreted as tampering.
+
 When verifying the `X-TxWatch-Signature` header, receivers **must** use constant-time comparison (e.g. `hmac.compare_digest` in Python or `crypto.timingSafeEqual` in Node.js) rather than naive string comparison (`==`). Standard equality operators leak timing information through byte-by-byte short-circuiting, exposing endpoints to timing attacks.
+
+When `webhook_compress` is enabled, compute and verify the signature over the
+**decompressed** body (see [Webhook compression](#webhook-compression)).
 
 **Python example:**
 ```python

@@ -1,0 +1,11 @@
+poll_interval_seconds = 10
+poll_interval_seconds = 15
+
+[[contracts]]
+label = "example"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+network = "testnet"
+webhook_url = "https://hooks.example.com/test"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
