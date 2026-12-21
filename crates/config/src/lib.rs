@@ -223,11 +223,16 @@ pub enum AlertRule {
     /// Fires when a transfer of at least the threshold occurs.
     /// Specify either `threshold_stroops` (raw stroops) or `threshold_xlm` (whole XLM,
     /// converted to stroops during validation); the two are mutually exclusive.
+    ///
+    /// When `asset_code` is set, the rule evaluates the summed stroops of payment
+    /// legs carrying that asset code (e.g. `"USDC"`) instead of the native XLM sum.
     LargeTransfer {
         #[serde(default)]
         threshold_xlm: Option<u64>,
         #[serde(default)]
         threshold_stroops: Option<u64>,
+        #[serde(default)]
+        asset_code: Option<String>,
     },
     FunctionCalled      { function_name: String },
     FunctionCallCount { function_name: String, min_count: u32 },
@@ -260,7 +265,38 @@ pub enum AlertRule {
 impl AlertRule {
     pub fn validate(&mut self, contract_label: &str) -> Result<()> {
         match self {
-            AlertRule::LargeTransfer { threshold_xlm, threshold_stroops } => {
+            AlertRule::LargeTransfer { threshold_xlm, threshold_stroops, asset_code } => {
+                if let Some(code) = asset_code {
+                    let trimmed = code.trim();
+                    if trimmed.is_empty() {
+                        bail!(contract_validation_message(
+                            contract_label,
+                            "rules.LargeTransfer.asset_code",
+                            "must not be empty"
+                        ));
+                    }
+                    if trimmed.len() > 12 {
+                        bail!(contract_validation_message(
+                            contract_label,
+                            "rules.LargeTransfer.asset_code",
+                            "must be at most 12 characters"
+                        ));
+                    }
+                    if !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                        bail!(contract_validation_message(
+                            contract_label,
+                            "rules.LargeTransfer.asset_code",
+                            "must contain only ASCII alphanumeric characters"
+                        ));
+                    }
+                    if threshold_xlm.is_some() {
+                        bail!(contract_validation_message(
+                            contract_label,
+                            "rules.LargeTransfer",
+                            "asset_code requires threshold_stroops, not threshold_xlm"
+                        ));
+                    }
+                }
                 match (*threshold_xlm, *threshold_stroops) {
                     (Some(_), Some(_)) => bail!(contract_validation_message(
                         contract_label,
@@ -2421,7 +2457,7 @@ webhook_url = "https://example.com/hook"
     fn webhook_rule_filter_matches_rule_type_labels() {
         let mut c = valid_contract();
         c.rules = vec![
-            RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(100), threshold_stroops: None }),
+            RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(100), threshold_stroops: None, asset_code: None }),
             RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: 100, threshold_xlm: None }),
         ];
         let rule_types: Vec<String> = c
@@ -2787,6 +2823,8 @@ webhook_url = "https://example.com/hook"
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
             horizon_page_size: DEFAULT_HORIZON_PAGE_SIZE,
+            dead_letter_file: None,
+            dead_letter_max_bytes: None,
         }
     }
 
@@ -2873,6 +2911,7 @@ webhook_url = "https://example.com/hook"
         let rule = AlertRule::LargeTransfer {
             threshold_xlm: None,
             threshold_stroops: Some(5_000_000),
+            asset_code: None,
         };
         assert_eq!(rule.label(), large_transfer_label(None, Some(5_000_000)));
         assert_eq!(rule.label(), "LargeTransfer(>=5000000 stroops / 0.5 XLM)");
@@ -2938,14 +2977,14 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn rejects_zero_threshold() {
         let mut c = valid_contract();
-        c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(0), threshold_stroops: None })];
+        c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(0), threshold_stroops: None, asset_code: None })];
         assert!(c.validate().is_err());
     }
 
     #[test]
     fn rejects_too_large_large_transfer_threshold() {
         let mut c = valid_contract();
-        c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(MAX_LARGE_TRANSFER_THRESHOLD_XLM + 1), threshold_stroops: None })];
+        c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(MAX_LARGE_TRANSFER_THRESHOLD_XLM + 1), threshold_stroops: None, asset_code: None })];
         let err = c.validate().unwrap_err();
         assert!(err
             .to_string()
@@ -3089,6 +3128,8 @@ webhook_url = "https://example.com/hook"
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
             horizon_page_size: DEFAULT_HORIZON_PAGE_SIZE,
+            dead_letter_file: None,
+            dead_letter_max_bytes: None,
         };
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("duplicate contract label"));
@@ -3116,6 +3157,8 @@ webhook_url = "https://example.com/hook"
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
             horizon_page_size: DEFAULT_HORIZON_PAGE_SIZE,
+            dead_letter_file: None,
+            dead_letter_max_bytes: None,
         }
     }
 
@@ -3168,6 +3211,8 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            dead_letter_file: None,
+            dead_letter_max_bytes: None,
         };
         let err = cfg.validate().unwrap_err();
         assert!(
@@ -3538,6 +3583,8 @@ webhook_url = "https://example.com/hook"
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
             horizon_page_size: DEFAULT_HORIZON_PAGE_SIZE,
+            dead_letter_file: None,
+            dead_letter_max_bytes: None,
         }
     }
 
@@ -3947,5 +3994,91 @@ mod issue_regressions {
         let mut cfg_ok: AppConfig = toml::from_str(raw_ok).unwrap();
         cfg_ok.validate().unwrap();
         assert_eq!(cfg_ok.horizon_max_requests_per_minute, Some(60));
+    }
+
+    #[test]
+    fn large_transfer_asset_code_requires_threshold_stroops() {
+        let mut c = valid_contract();
+        c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer {
+            threshold_xlm: Some(100),
+            threshold_stroops: None,
+            asset_code: Some("USDC".into()),
+        })];
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("asset_code"), "got: {err}");
+
+        let mut ok = valid_contract();
+        ok.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer {
+            threshold_xlm: None,
+            threshold_stroops: Some(5_000_000),
+            asset_code: Some("USDC".into()),
+        })];
+        assert!(ok.validate().is_ok());
+    }
+
+    #[test]
+    fn large_transfer_asset_code_is_validated() {
+        for code in ["", "   ", "TOO-LONG-ASSET", "US DC"] {
+            let mut c = valid_contract();
+            c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer {
+                threshold_xlm: None,
+                threshold_stroops: Some(1),
+                asset_code: Some(code.into()),
+            })];
+            assert!(c.validate().is_err(), "code {code:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn dead_letter_config_defaults_to_disabled() {
+        let raw = r#"
+            poll_interval_seconds = 10
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+        let mut cfg: AppConfig = toml::from_str(raw).unwrap();
+        assert!(cfg.dead_letter_file.is_none());
+        assert!(cfg.dead_letter_max_bytes.is_none());
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn dead_letter_config_accepts_valid_file_and_size() {
+        let dir = std::env::temp_dir().join(format!(
+            "txwatch-dead-letter-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("dead-letter.jsonl");
+        let mut cfg = config_with(vec![valid_contract()]);
+        cfg.dead_letter_file = Some(file.clone());
+        cfg.dead_letter_max_bytes = Some(1024 * 1024);
+        assert!(cfg.validate().is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dead_letter_config_rejects_missing_directory() {
+        let dir = std::env::temp_dir()
+            .join(format!("txwatch-dead-letter-missing-{}", std::process::id()))
+            .join("no-such-subdir");
+        let mut cfg = config_with(vec![valid_contract()]);
+        cfg.dead_letter_file = Some(dir.join("dead-letter.jsonl"));
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("dead_letter_file"), "got: {err}");
+    }
+
+    #[test]
+    fn dead_letter_config_rejects_zero_max_bytes() {
+        let mut cfg = config_with(vec![valid_contract()]);
+        cfg.dead_letter_file = Some(std::env::temp_dir().join("dead-letter.jsonl"));
+        cfg.dead_letter_max_bytes = Some(0);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("dead_letter_max_bytes"), "got: {err}");
     }
 }

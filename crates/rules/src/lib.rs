@@ -54,30 +54,54 @@ pub fn network_passphrase(network: &Network) -> String {
 #[derive(Debug, Clone, Deserialize)]
 pub struct HorizonOperation {
     /// The operation type string as returned by Horizon (e.g. `"invoke_host_function"`,
-    /// `"payment"`).
+    /// `"payment"`, `"path_payment_strict_receive"`, `"create_account"`, `"account_merge"`).
     #[serde(rename = "type")]
     pub op_type: String,
     /// Present on `invoke_host_function` operations — the Soroban function name.
     pub function: Option<String>,
-    /// Present on `payment` operations — amount as a decimal string (e.g. `"1000.0000000"`).
+    /// Present on `payment` / path-payment / `create_account` operations — amount as a
+    /// decimal string (e.g. `"1000.0000000"`).
     pub amount: Option<String>,
+    /// Asset type of the operation's amount (`"native"`, `"credit_alphanum4"`,
+    /// `"credit_alphanum12"`). Absent on `create_account` (always native XLM).
+    pub asset_type: Option<String>,
+    /// Asset code for issued assets (e.g. `"USDC"`). Absent for native XLM.
+    pub asset_code: Option<String>,
+    /// Asset issuer account for issued assets. Absent for native XLM.
+    pub asset_issuer: Option<String>,
+    /// Destination account of the operation, when Horizon reports one.
+    pub to: Option<String>,
 }
 
-/// Extract Soroban function names and total payment amount from a list of operations.
+/// A single payment leg extracted from a Horizon operation.
+///
+/// `asset` is `"native"` for XLM, otherwise the asset code (e.g. `"USDC"`).
+/// `stroops` is the amount scaled by 10^7 (the same fixed-point scale used for
+/// XLM stroops, so issued-asset amounts keep their full 7-digit precision).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PaymentLeg {
+    pub asset: String,
+    pub stroops: u64,
+}
+
+/// Extract Soroban function names and per-asset payment legs from a list of operations.
 ///
 /// This is a pure data transformation with no I/O — it lives in `txwatch-rules` so it
 /// can be unit-tested without spinning up mock HTTP servers.
 ///
+/// Recognised amount-bearing operations: `payment`, `path_payment_strict_receive`,
+/// `path_payment_strict_send`, `create_account` (always native XLM) and
+/// `account_merge` (always native XLM).
+///
 /// # Returns
-/// `(function_names, amount_stroops)` where:
+/// `(function_names, payment_legs)` where:
 /// - `function_names` contains one entry per `invoke_host_function` op that has a
 ///   `function` field.
-/// - `amount_stroops` is `Some(total)` when at least one `payment` op is present,
-///   otherwise `None`. Amounts are summed using saturating arithmetic.
-pub fn extract_soroban_details(ops: Vec<HorizonOperation>) -> (Vec<String>, Option<u64>) {
+/// - `payment_legs` contains one entry per recognised operation whose amount parses
+///   successfully, carrying the destination asset and the amount in stroops.
+pub fn extract_soroban_details(ops: Vec<HorizonOperation>) -> (Vec<String>, Vec<PaymentLeg>) {
     let mut function_names: Vec<String> = Vec::new();
-    let mut total_stroops: u64 = 0;
-    let mut has_payment = false;
+    let mut legs: Vec<PaymentLeg> = Vec::new();
 
     for op in ops {
         if op.op_type == "invoke_host_function" {
@@ -85,28 +109,84 @@ pub fn extract_soroban_details(ops: Vec<HorizonOperation>) -> (Vec<String>, Opti
                 function_names.push(f);
             }
         }
-        if op.op_type == "payment" {
-            if let Some(amt_str) = op.amount {
-                if let Some(stroops) = parse_xlm_to_stroops(&amt_str) {
-                    total_stroops = total_stroops.saturating_add(stroops);
-                    has_payment = true;
+
+        let asset = match op.op_type.as_str() {
+            "payment" | "path_payment_strict_receive" | "path_payment_strict_send" => {
+                match op.asset_type.as_deref() {
+                    Some("native") | None => "native".to_string(),
+                    Some(_) => op
+                        .asset_code
+                        .clone()
+                        .unwrap_or_else(|| "native".to_string()),
                 }
+            }
+            // create_account and account_merge always move native XLM.
+            "create_account" | "account_merge" => "native".to_string(),
+            _ => continue,
+        };
+
+        if let Some(amt_str) = op.amount {
+            if let Some(stroops) = parse_xlm_to_stroops(&amt_str) {
+                legs.push(PaymentLeg { asset, stroops });
             }
         }
     }
 
-    (function_names, if has_payment { Some(total_stroops) } else { None })
+    (function_names, legs)
 }
 
-/// Parse a decimal XLM amount string into an exact stroop count.
+/// Sum the native-XLM legs of a payment-leg list using saturating arithmetic.
+///
+/// Returns `None` when there is no native leg at all, preserving the historical
+/// `amount_stroops: Option<u64>` semantics for transactions with no XLM movement.
+pub fn native_amount_stroops(legs: &[PaymentLeg]) -> Option<u64> {
+    let mut total: u64 = 0;
+    let mut has_native = false;
+    for leg in legs {
+        if leg.asset == "native" {
+            total = total.saturating_add(leg.stroops);
+            has_native = true;
+        }
+    }
+    if has_native {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+/// Sum the legs for a specific asset code (case-sensitive, matching Horizon's
+/// asset codes). Returns `None` when no leg carries that asset.
+pub fn asset_amount_stroops(legs: &[PaymentLeg], asset_code: &str) -> Option<u64> {
+    let mut total: u64 = 0;
+    let mut found = false;
+    for leg in legs {
+        if leg.asset == asset_code {
+            total = total.saturating_add(leg.stroops);
+            found = true;
+        }
+    }
+    if found {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+/// Parse a decimal amount string into an exact stroop count.
 ///
 /// Uses integer/fixed-point arithmetic (never `f64`) so that amounts with up to
 /// 7 fractional digits convert to stroops without any rounding drift. The
-/// fractional part is padded with zeros or truncated to exactly 7 digits.
+/// fractional part is padded with zeros to exactly 7 digits.
+///
+/// **Policy for more than 7 fractional digits:** the amount is rejected (returns
+/// `None` and logs at `debug` level). This policy is shared by every enrichment
+/// path — inline (`join=operations`) and fallback — because both route through
+/// this single function.
 ///
 /// Returns `None` for malformed input (empty, non-numeric, more than one `.`,
-/// or values that overflow `u64` when scaled to stroops).
-fn parse_xlm_to_stroops(amount: &str) -> Option<u64> {
+/// more than 7 fractional digits, or values that overflow `u64` when scaled).
+pub fn parse_xlm_to_stroops(amount: &str) -> Option<u64> {
     const STROOPS_PER_XLM: u64 = 10_000_000;
     const FRACTION_DIGITS: usize = 7;
 
@@ -133,15 +213,24 @@ fn parse_xlm_to_stroops(amount: &str) -> Option<u64> {
         return None;
     }
 
+    // Locked policy: reject amounts with more than 7 fractional digits.
+    if frac_str.len() > FRACTION_DIGITS {
+        tracing::debug!(
+            amount = %amount,
+            "rejecting amount with more than 7 fractional digits"
+        );
+        return None;
+    }
+
     let whole: u64 = if whole_str.is_empty() {
         0
     } else {
         whole_str.parse().ok()?
     };
 
-    // Pad or truncate the fractional part to exactly 7 digits.
+    // Pad the fractional part to exactly 7 digits.
     let mut frac_digits = [0u8; FRACTION_DIGITS];
-    for (i, byte) in frac_str.bytes().take(FRACTION_DIGITS).enumerate() {
+    for (i, byte) in frac_str.bytes().enumerate() {
         frac_digits[i] = byte - b'0';
     }
     let mut frac: u64 = 0;
@@ -229,11 +318,15 @@ pub struct EnrichedTransaction {
     pub paging_token: String,
     /// All Soroban contract functions invoked in this transaction (may be multiple).
     pub function_names: Vec<String>,
-    /// Transfer amount in stroops (1 XLM = 10_000_000 stroops), if detected.
+    /// Native-XLM transfer amount in stroops (1 XLM = 10_000_000 stroops), if detected.
     /// Uses u64 because the total XLM supply is ~50 billion XLM = ~500 trillion stroops,
     /// which is well within u64::MAX (18.4 quintillion). This type is sufficient for any
     /// realistic transaction amount on the Stellar network.
+    ///
+    /// Non-native asset amounts are excluded from this sum; see [`Self::payments`].
     pub amount_stroops: Option<u64>,
+    /// Per-asset payment legs extracted from the transaction's operations.
+    pub payments: Vec<PaymentLeg>,
     /// Fee charged for this transaction in stroops.
     pub fee_charged_stroops: Option<u64>,
     /// Total number of operations in this transaction as reported by Horizon.
@@ -286,6 +379,7 @@ impl EnrichedTransaction {
             paging_token:  tx.paging_token,
             function_names,
             amount_stroops,
+            payments:      Vec::new(),
             fee_charged_stroops: fee_charged_stroops.or_else(|| {
                 tx.fee_charged
                     .as_deref()
@@ -374,9 +468,13 @@ pub struct AlertPayload {
     /// Amount in whole XLM (stroops / 10_000_000), present for LargeTransfer.
     #[serde(rename = "amount_xlm")]
     pub amount_xlm: Option<u64>,
-    /// Amount in stroops (1 XLM = 10_000_000), present for LargeTransfer.
+    /// Native-XLM amount in stroops (1 XLM = 10_000_000), present for LargeTransfer.
     /// Full precision alongside the truncated `amount_xlm`.
     pub amount_stroops: Option<u64>,
+    /// Per-payment asset/amount legs extracted from the transaction's operations.
+    /// Defaults to an empty list for payloads produced before this field existed.
+    #[serde(default)]
+    pub payments: Vec<PaymentLeg>,
     /// Fee charged in stroops.
     pub fee_charged_stroops: Option<u64>,
     /// Total number of operations in the transaction.
@@ -518,6 +616,7 @@ pub fn evaluate_with_tracker(
                 function_names: tx.function_names.clone(),
                 amount_xlm: tx.amount_stroops.map(|s| s / 10_000_000),
                 amount_stroops: tx.amount_stroops,
+                payments: tx.payments.clone(),
                 fee_charged_stroops: tx.fee_charged_stroops,
                 operation_count: tx.operation_count,
                 memo_type: tx.memo_type.clone(),
@@ -565,7 +664,7 @@ fn eval_rule(
 
         AlertRule::SorobanInvocation => !tx.function_names.is_empty(),
 
-        AlertRule::LargeTransfer { threshold_xlm, threshold_stroops } => {
+        AlertRule::LargeTransfer { threshold_xlm, threshold_stroops, asset_code } => {
             let threshold = match (threshold_xlm, threshold_stroops) {
                 (Some(xlm), None) => xlm
                     .checked_mul(10_000_000)
@@ -573,7 +672,11 @@ fn eval_rule(
                 (None, Some(stroops)) => *stroops,
                 _ => bail!("LargeTransfer requires exactly one of threshold_xlm or threshold_stroops"),
             };
-            tx.amount_stroops
+            let amount = match asset_code {
+                Some(code) => asset_amount_stroops(&tx.payments, code),
+                None => tx.amount_stroops,
+            };
+            amount
                 .map(|s| s >= threshold)
                 .unwrap_or(false)
         }
@@ -743,6 +846,7 @@ impl AlertPayload {
             function_names: tx.function_names.clone(),
             amount_xlm: tx.amount_stroops.map(|s| s / 10_000_000),
             amount_stroops: tx.amount_stroops,
+            payments: tx.payments.clone(),
             fee_charged_stroops: tx.fee_charged_stroops,
             operation_count: tx.operation_count,
             memo_type: tx.memo_type.clone(),
@@ -786,6 +890,7 @@ impl AlertPayload {
             function_names: Vec::new(),
             amount_xlm: None,
             amount_stroops: None,
+            payments: Vec::new(),
             fee_charged_stroops: None,
             operation_count: None,
             memo_type: None,
@@ -815,6 +920,7 @@ pub struct AlertPayloadBuilder {
     function_names: Vec<String>,
     amount_xlm: Option<u64>,
     amount_stroops: Option<u64>,
+    payments: Vec<PaymentLeg>,
     fee_charged_stroops: Option<u64>,
     operation_count: Option<u32>,
     memo_type: Option<String>,
@@ -852,6 +958,11 @@ impl AlertPayloadBuilder {
 
     pub fn amount_stroops(mut self, stroops: u64) -> Self {
         self.amount_stroops = Some(stroops);
+        self
+    }
+
+    pub fn payments(mut self, payments: Vec<PaymentLeg>) -> Self {
+        self.payments = payments;
         self
     }
 
@@ -910,6 +1021,7 @@ impl AlertPayloadBuilder {
             function_names: self.function_names,
             amount_xlm: self.amount_xlm,
             amount_stroops: self.amount_stroops,
+            payments: self.payments,
             fee_charged_stroops: self.fee_charged_stroops,
             operation_count: self.operation_count,
             memo_type: self.memo_type,
@@ -1111,6 +1223,7 @@ mod tests {
             paging_token: "100".into(),
             function_names: function_names.iter().map(|s| s.to_string()).collect(),
             amount_stroops,
+            payments: Vec::new(),
             fee_charged_stroops: None,
             operation_count: None,
             memo_type: None,
@@ -1158,6 +1271,7 @@ mod tests {
             "function_names",
             "amount_xlm",
             "amount_stroops",
+            "payments",
             "fee_charged_stroops",
             "operation_count",
             "memo_type",
@@ -1311,6 +1425,7 @@ mod tests {
             "function_names",
             "amount_xlm",
             "amount_stroops",
+            "payments",
             "fee_charged_stroops",
             "operation_count",
             "memo_type",
@@ -1397,7 +1512,7 @@ mod tests {
     fn rule_label_formats_are_stable() {
         assert_eq!(AlertRule::AnyTransaction.label(), "AnyTransaction");
         assert_eq!(AlertRule::TransactionFailed.label(), "TransactionFailed");
-        assert_eq!(AlertRule::LargeTransfer { threshold_xlm: Some(10_000), threshold_stroops: None }.label(), "LargeTransfer(>=10000XLM)");
+        assert_eq!(AlertRule::LargeTransfer { threshold_xlm: Some(10_000), threshold_stroops: None, asset_code: None }.label(), "LargeTransfer(>=10000XLM)");
         assert_eq!(AlertRule::FunctionCalled { function_name: "withdraw".into() }.label(), "FunctionCalled(withdraw)");
         assert_eq!(AlertRule::AdminFunctionCalled { function_names: vec!["set_admin".into(), "upgrade".into()] }.label(), "AdminFunctionCalled([set_admin, upgrade])");
         assert_eq!(AlertRule::HighFee { threshold_stroops: 10_000, threshold_xlm: None }.label(), "HighFee(>=10000 stroops)");
@@ -1853,6 +1968,7 @@ mod tests {
                 paging_token: "1".into(),
                 function_names: vec![],
                 amount_stroops: None,
+                payments: Vec::new(),
                 fee_charged_stroops: None,
                 operation_count: None,
                 memo_type: None,

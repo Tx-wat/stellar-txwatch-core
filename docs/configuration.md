@@ -114,6 +114,34 @@ not exercising the intended path.
 | `allow_internal_webhook_urls` | boolean (optional) | Global opt-in that allows webhook URLs resolving to internal/private addresses. Can be overridden per contract (default: `false`). |
 | `tls` | table (optional) | TLS settings for the webhook HTTP client. See [TLS settings](#tls-settings). |
 | `webhook_tls_cert_pem` | string (optional) | Path to a PEM-encoded client certificate (or CA bundle) used for webhook TLS connections. |
+| `dead_letter_file` | string (optional) | Path to a JSONL dead-letter file for webhook deliveries that exhaust all retries. Disabled by default (no file is written). See [Dead-letter file](#dead-letter-file). |
+| `dead_letter_max_bytes` | integer (optional) | Maximum size of the dead-letter file in bytes before it is rotated/truncated (default: `1048576`, i.e. 1 MiB). Only used when `dead_letter_file` is set. |
+
+### Dead-letter file
+
+When a webhook delivery exhausts all retries, the payload is otherwise only
+logged and counted in `txwatch_webhook_failures_total`. Set `dead_letter_file`
+to persist permanently failed deliveries to a local JSONL file so they can be
+inspected and replayed later:
+
+```toml
+dead_letter_file      = "/var/lib/txwatch/dead-letter.jsonl"
+dead_letter_max_bytes = 5242880  # optional, default 1 MiB
+```
+
+Behavior:
+
+- Each permanently failed delivery appends one JSON object per line with the
+  fields `payload`, `url`, `contract_id`, `first_attempt_iso`, `attempts`, and
+  `last_error`.
+- The file is created if it does not exist. When appending would exceed
+  `dead_letter_max_bytes`, the file is rotated/truncated and the rotation is
+  logged.
+- The feature is **disabled by default**: when `dead_letter_file` is unset, no
+  dead-letter file is written.
+- Replay queued entries with `txwatch replay-dead-letter` (supports
+  `--url-override` and `--dry-run`). Successfully replayed entries are removed
+  from the file; entries whose replay fails are kept.
 
 ### Horizon request budget
 
@@ -317,6 +345,26 @@ persisted under the new key. A subsequent restart (with or without
 the old cursor, so no transactions are replayed and none are skipped.
 
 ### Webhook Signature Verification Security Notice
+
+#### Signing byte range and gzip-compressed bodies
+
+`X-TxWatch-Signature` is an HMAC-SHA256 over the **uncompressed UTF-8 JSON body**
+(the exact bytes TxWatch would send when compression is disabled), formatted as
+`sha256=<hex digest>`.
+
+When a contract enables `webhook_compress = true`, TxWatch sends the
+gzip-compressed bytes with a `Content-Encoding: gzip` header, but the signature
+is still computed over the uncompressed JSON. Receivers **must** therefore
+decompress the request body before verifying the signature:
+
+1. Read the raw request body bytes.
+2. If `Content-Encoding` is `gzip`, decompress the body first.
+3. Compute HMAC-SHA256 over the decompressed bytes and compare it with
+   `X-TxWatch-Signature` using a constant-time comparison.
+
+Verifying the signature over the compressed bytes will always fail and must not
+be interpreted as tampering.
+
 When verifying the `X-TxWatch-Signature` header, receivers **must** use constant-time comparison (e.g. `hmac.compare_digest` in Python or `crypto.timingSafeEqual` in Node.js) rather than naive string comparison (`==`). Standard equality operators leak timing information through byte-by-byte short-circuiting, exposing endpoints to timing attacks.
 
 **Python example:**
