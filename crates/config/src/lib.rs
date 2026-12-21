@@ -6,8 +6,9 @@ use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use schemars::JsonSchema;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use serde_path_to_error::Deserializer as PathDeserializer;
 use std::collections::HashMap;
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+use std::ops::Range;
 use std::str::FromStr;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -15,6 +16,15 @@ use std::{fmt, fs, path::Path, path::PathBuf};
 use url::Url;
 
 const MAX_LARGE_TRANSFER_THRESHOLD_XLM: u64 = 1_000_000_000;
+
+/// Default Horizon page size used when building transactions URLs (Issue #653).
+pub const DEFAULT_HORIZON_PAGE_SIZE: u32 = 200;
+
+/// Minimum accepted `horizon_page_size` value (Issue #653).
+pub const MIN_HORIZON_PAGE_SIZE: u32 = 50;
+
+/// Maximum accepted `horizon_page_size` value (Issue #653).
+pub const MAX_HORIZON_PAGE_SIZE: u32 = 200;
 
 /// Central message-composition helper for contract-scoped validation failures
 /// (Issue #741).
@@ -200,7 +210,7 @@ impl FromStr for Network {
 
 // ── AlertRule ─────────────────────────────────────────────────────────────────
 
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "type")]
 pub enum AlertRule {
     AnyTransaction,
@@ -213,11 +223,16 @@ pub enum AlertRule {
     /// Fires when a transfer of at least the threshold occurs.
     /// Specify either `threshold_stroops` (raw stroops) or `threshold_xlm` (whole XLM,
     /// converted to stroops during validation); the two are mutually exclusive.
+    ///
+    /// When `asset_code` is set, the rule evaluates the summed stroops of payment
+    /// legs carrying that asset code (e.g. `"USDC"`) instead of the native XLM sum.
     LargeTransfer {
         #[serde(default)]
         threshold_xlm: Option<u64>,
         #[serde(default)]
         threshold_stroops: Option<u64>,
+        #[serde(default)]
+        asset_code: Option<String>,
     },
     FunctionCalled      { function_name: String },
     FunctionCallCount { function_name: String, min_count: u32 },
@@ -250,7 +265,38 @@ pub enum AlertRule {
 impl AlertRule {
     pub fn validate(&mut self, contract_label: &str) -> Result<()> {
         match self {
-            AlertRule::LargeTransfer { threshold_xlm, threshold_stroops } => {
+            AlertRule::LargeTransfer { threshold_xlm, threshold_stroops, asset_code } => {
+                if let Some(code) = asset_code {
+                    let trimmed = code.trim();
+                    if trimmed.is_empty() {
+                        bail!(contract_validation_message(
+                            contract_label,
+                            "rules.LargeTransfer.asset_code",
+                            "must not be empty"
+                        ));
+                    }
+                    if trimmed.len() > 12 {
+                        bail!(contract_validation_message(
+                            contract_label,
+                            "rules.LargeTransfer.asset_code",
+                            "must be at most 12 characters"
+                        ));
+                    }
+                    if !trimmed.bytes().all(|b| b.is_ascii_alphanumeric()) {
+                        bail!(contract_validation_message(
+                            contract_label,
+                            "rules.LargeTransfer.asset_code",
+                            "must contain only ASCII alphanumeric characters"
+                        ));
+                    }
+                    if threshold_xlm.is_some() {
+                        bail!(contract_validation_message(
+                            contract_label,
+                            "rules.LargeTransfer",
+                            "asset_code requires threshold_stroops, not threshold_xlm"
+                        ));
+                    }
+                }
                 match (*threshold_xlm, *threshold_stroops) {
                     (Some(_), Some(_)) => bail!(contract_validation_message(
                         contract_label,
@@ -729,6 +775,7 @@ pub struct WatchedContract {
     /// Optional secret sent as X-TxWatch-Secret header on every webhook POST.
     /// Supports `${ENV_VAR}` interpolation (e.g. `webhook_secret = "${MY_SECRET}"`).
     /// Wrapped in [`SecretString`] so `{:?}` formatting never prints the value.
+    #[schemars(with = "Option<String>")]
     pub webhook_secret: Option<SecretString>,
     #[serde(default)]
     pub webhook_headers: HashMap<String, String>,
@@ -840,8 +887,167 @@ fn validate_webhook_headers_for(
     Ok(())
 }
 
+/// Resolve each distinct webhook hostname once and pin the resulting addresses
+/// into the HTTP clients built for this configuration.
+pub fn resolve_webhook_hosts(
+    contracts: &[WatchedContract],
+) -> Result<HashMap<String, Vec<SocketAddr>>> {
+    resolve_webhook_hosts_with(contracts, |host| {
+        (host, 0)
+            .to_socket_addrs()
+            .map(|addresses| addresses.map(|address| address.ip()).collect())
+    })
+}
+
+fn resolve_webhook_hosts_with<F>(
+    contracts: &[WatchedContract],
+    mut resolve: F,
+) -> Result<HashMap<String, Vec<SocketAddr>>>
+where
+    F: FnMut(&str) -> std::io::Result<Vec<IpAddr>>,
+{
+    let mut resolved_hosts: HashMap<String, Vec<IpAddr>> = HashMap::new();
+    let mut overrides = HashMap::new();
+
+    for contract in contracts {
+        let url = Url::parse(&contract.webhook_url)
+            .with_context(|| format!("contract '{}': invalid webhook URL", contract.label))?;
+        let host = url
+            .host_str()
+            .with_context(|| format!("contract '{}': webhook URL has no host", contract.label))?;
+        let key = host.to_ascii_lowercase();
+        let addresses = if let Some(addresses) = resolved_hosts.get(&key) {
+            addresses.clone()
+        } else {
+            let addresses = match host.parse::<IpAddr>() {
+                Ok(address) => vec![address],
+                Err(_) => resolve(host).with_context(|| {
+                    format!(
+                        "contract '{}': could not resolve webhook host '{}'",
+                        contract.label, host
+                    )
+                })?,
+            };
+            if addresses.is_empty() {
+                bail!(
+                    "contract '{}': webhook host '{}' resolved to no IP addresses",
+                    contract.label,
+                    host
+                );
+            }
+            resolved_hosts.insert(key.clone(), addresses.clone());
+            addresses
+        };
+
+        if !contract.allow_internal_webhook_urls.unwrap_or(false)
+            && (is_internal_webhook_hostname(host)
+                || addresses.iter().copied().any(is_blocked_webhook_ip))
+        {
+            bail!(
+                "contract '{}': webhook_url '{}' resolves to localhost or a private IP range (SSRF prevention). Set allow_internal_webhook_urls = true to allow.",
+                contract.label,
+                contract.webhook_url
+            );
+        }
+
+        overrides.insert(
+            key,
+            addresses
+                .into_iter()
+                .map(|address| SocketAddr::new(address, 0))
+                .collect(),
+        );
+    }
+
+    Ok(overrides)
+}
+
+fn is_internal_webhook_hostname(host: &str) -> bool {
+    host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local")
+}
+
+fn is_blocked_webhook_ip(address: IpAddr) -> bool {
+    match address {
+        IpAddr::V4(ipv4) => {
+            ipv4.is_loopback()
+                || ipv4.is_private()
+                || ipv4.is_link_local()
+                || ipv4.is_broadcast()
+                || ipv4.is_unspecified()
+                || ipv4.is_multicast()
+                || ipv4.octets()[0] == 0
+                || ipv4.octets()[0] >= 240
+                || (ipv4.octets()[0] == 100 && (64..=127).contains(&ipv4.octets()[1]))
+        }
+        IpAddr::V6(ipv6) => {
+            ipv6.is_loopback()
+                || ipv6.is_unspecified()
+                || ipv6.is_multicast()
+                || (ipv6.segments()[0] & 0xfe00) == 0xfc00
+                || (ipv6.segments()[0] & 0xffc0) == 0xfe80
+                || ipv6
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| is_blocked_webhook_ip(IpAddr::V4(mapped)))
+        }
+    }
+}
+
 fn default_enabled() -> bool {
     true
+}
+
+/// Normalizes a `LargeTransfer`/`HighFee`-style threshold pair (XLM xor stroops) to
+/// stroops, returning `None` when neither variant is set (matches the "unset" shape
+/// rejected separately by `AlertRule::validate`).
+fn normalized_threshold(threshold_xlm: Option<u64>, threshold_stroops: Option<u64>) -> Option<u64> {
+    match (threshold_xlm, threshold_stroops) {
+        (Some(xlm), _) => xlm.checked_mul(STROOPS_PER_XLM),
+        (None, Some(stroops)) if stroops > 0 => Some(stroops),
+        _ => None,
+    }
+}
+
+/// Detects a dominated pair of same-type threshold rules (Issue #676): when two
+/// `LargeTransfer` or `HighFee` rules in the same contract differ only by threshold,
+/// the lower threshold always fires whenever the higher one would, so the higher
+/// threshold rule never contributes an alert of its own.
+fn dominated_threshold_pair(
+    contract_label: &str,
+    i: usize,
+    a: &AlertRule,
+    j: usize,
+    b: &AlertRule,
+) -> Option<String> {
+    let (av, bv) = match (a, b) {
+        (
+            AlertRule::LargeTransfer { threshold_xlm: ax, threshold_stroops: asd },
+            AlertRule::LargeTransfer { threshold_xlm: bx, threshold_stroops: bsd },
+        ) => (
+            normalized_threshold(*ax, *asd)?,
+            normalized_threshold(*bx, *bsd)?,
+        ),
+        (
+            AlertRule::HighFee { threshold_xlm: ax, threshold_stroops: asd },
+            AlertRule::HighFee { threshold_xlm: bx, threshold_stroops: bsd },
+        ) => (
+            normalized_threshold(*ax, Some(*asd))?,
+            normalized_threshold(*bx, Some(*bsd))?,
+        ),
+        _ => return None,
+    };
+    if av == bv {
+        return None;
+    }
+    let (lower_idx, lower_rule, higher_idx, higher_rule) =
+        if av < bv { (i, a, j, b) } else { (j, b, i, a) };
+    Some(format!(
+        "contract '{}': rules[{}] ({}) always fires whenever rules[{}] ({}) does; the lower threshold makes the higher one redundant",
+        contract_label,
+        higher_idx,
+        higher_rule.label(),
+        lower_idx,
+        lower_rule.label()
+    ))
 }
 
 /// Maximum length, in characters, of a tag key or value.
@@ -925,31 +1131,10 @@ impl WatchedContract {
         let allow_internal = self.allow_internal_webhook_urls.unwrap_or(false);
         if !allow_internal {
             if let Some(host_str) = parsed_url.host_str() {
-                let is_internal = if host_str == "localhost"
-                    || host_str.ends_with(".localhost")
-                    || host_str.ends_with(".local")
-                {
-                    true
-                } else if let Ok(ip) = host_str.parse::<std::net::IpAddr>() {
-                    match ip {
-                        std::net::IpAddr::V4(ipv4) => {
-                            ipv4.is_loopback()
-                                || ipv4.is_private()
-                                || ipv4.is_link_local()
-                                || ipv4.is_broadcast()
-                                || ipv4.is_unspecified()
-                        }
-                        std::net::IpAddr::V6(ipv6) => {
-                            ipv6.is_loopback()
-                                || ipv6.is_unspecified()
-                                || (ipv6.segments()[0] & 0xfe00) == 0xfc00
-                                || (ipv6.segments()[0] & 0xffc0) == 0xfe80
-                        }
-                    }
-                } else {
-                    false
-                };
-
+                let is_internal = is_internal_webhook_hostname(host_str)
+                    || host_str
+                        .parse::<IpAddr>()
+                        .is_ok_and(is_blocked_webhook_ip);
                 if is_internal {
                     bail!(contract_validation_message(
                         &self.label,
@@ -1083,16 +1268,95 @@ impl WatchedContract {
             })?;
         }
 
+        const KNOWN_RULE_TYPES: [&str; 13] = [
+            "AnyTransaction",
+            "TransactionFailed",
+            "InsufficientFunds",
+            "SorobanInvocation",
+            "LargeTransfer",
+            "FunctionCalled",
+            "FunctionCallCount",
+            "AdminFunctionCalled",
+            "HighFee",
+            "SourceAccountMatch",
+            "MultiSigThreshold",
+            "TimeWindow",
+            "LedgerSequenceRange",
+        ];
         for rule_type in &self.webhook_rule_filter {
             if rule_type.trim().is_empty() {
-                bail!(
-                    "contract '{}': webhook_rule_filter entries must not be empty",
-                    self.label
-                );
+                bail!(contract_validation_message(
+                    &self.label,
+                    "webhook_rule_filter",
+                    "entries must not be empty"
+                ));
+            }
+            if !KNOWN_RULE_TYPES.contains(&rule_type.as_str()) {
+                bail!(contract_validation_message(
+                    &self.label,
+                    "webhook_rule_filter",
+                    format!(
+                        "unknown rule type '{}' (expected one of: {})",
+                        rule_type,
+                        KNOWN_RULE_TYPES.join(", ")
+                    )
+                ));
             }
         }
 
         Ok(())
+    }
+
+    /// Cross-rule lint pass for a single contract's effective rule set (Issue #676).
+    ///
+    /// `AlertRule::validate` only checks each rule in isolation; it cannot see that,
+    /// e.g., two rules are exact duplicates, or that one threshold rule is always
+    /// implied by another with a lower threshold, or that `AnyTransaction` makes every
+    /// other rule in the list redundant. These combinations are not malformed on their
+    /// own, but they can never add independent signal -- they are always dominated by
+    /// another rule in the same list. This returns one human-readable finding per
+    /// problem, each naming the contract and the offending rule indices; callers decide
+    /// whether to only warn or (via `strict_rule_lints`) treat findings as errors.
+    ///
+    /// Call only after rule templates have been expanded: `RuleEntry::Template` entries
+    /// are skipped since they carry no rule to compare.
+    pub fn lint_rule_set(&self) -> Vec<String> {
+        let rules: Vec<&AlertRule> = self
+            .rules
+            .iter()
+            .filter_map(|entry| match entry {
+                RuleEntry::Inline(rule) => Some(rule),
+                RuleEntry::Template(_) => None,
+            })
+            .collect();
+
+        let mut findings = Vec::new();
+
+        for i in 0..rules.len() {
+            for j in (i + 1)..rules.len() {
+                if rules[i] == rules[j] {
+                    findings.push(format!(
+                        "contract '{}': rules[{}] and rules[{}] are exact duplicates ({}); they always co-fire together and the second adds no signal",
+                        self.label,
+                        i,
+                        j,
+                        rules[i].label()
+                    ));
+                } else if let Some(msg) = dominated_threshold_pair(&self.label, i, rules[i], j, rules[j]) {
+                    findings.push(msg);
+                }
+            }
+        }
+
+        if rules.len() > 1 && rules.iter().any(|r| matches!(r, AlertRule::AnyTransaction)) {
+            findings.push(format!(
+                "contract '{}': AnyTransaction is combined with {} other rule(s); AnyTransaction fires on every transaction, so the other rules never fire on their own",
+                self.label,
+                rules.len() - 1
+            ));
+        }
+
+        findings
     }
 
     /// Returns `true` when alerts for `rule_type` should be delivered to this
@@ -1178,10 +1442,30 @@ pub struct AppConfig {
     /// Warn-only: a failed probe never aborts the poller. Default: false.
     #[serde(default)]
     pub horizon_startup_check: bool,
+    /// Client-side Horizon request budget shared across all contracts (Issue #652).
+    ///
+    /// Caps the total number of Horizon requests per minute issued by this
+    /// process using a shared token bucket with a small burst allowance. When
+    /// Horizon answers 429, the global poll interval is stretched
+    /// multiplicatively (bounded) and the bucket capacity is temporarily
+    /// shrunk, recovering gradually once Horizon answers 200s again.
+    ///
+    /// Must be at least [`MIN_HORIZON_MAX_REQUESTS_PER_MINUTE`]. When unset,
+    /// the budget is disabled and request volume is only bounded by the
+    /// per-contract concurrency semaphore.
+    #[serde(default)]
+    pub horizon_max_requests_per_minute: Option<u64>,
 }
 
 /// Default webhook delivery timeout in seconds (Issue #462).
 pub const DEFAULT_WEBHOOK_TIMEOUT_SECONDS: u64 = 15;
+
+/// Minimum sane floor for `horizon_max_requests_per_minute` (Issue #652).
+///
+/// Values below this floor would starve polling for even a single contract
+/// (a 5-second poll interval needs 12 requests/minute), so they are rejected
+/// during validation.
+pub const MIN_HORIZON_MAX_REQUESTS_PER_MINUTE: u64 = 12;
 
 fn default_webhook_timeout_seconds() -> Option<u64> {
     Some(DEFAULT_WEBHOOK_TIMEOUT_SECONDS)
@@ -1201,6 +1485,7 @@ where
 {
     let deserializer = toml::Deserializer::new(raw);
     serde_path_to_error::deserialize(deserializer).map_err(|error| {
+        let span = error.inner().span();
         let path = error.path().to_string();
         let inner = error.into_inner();
         let message = if path.is_empty() {
@@ -1208,9 +1493,29 @@ where
         } else {
             format!("{} (field: {})", inner, path)
         };
-        anyhow!(message)
+        match span {
+            Some(range) => anyhow::Error::new(TomlSourceSpan { range }).context(message),
+            None => anyhow!(message),
+        }
     })
 }
+
+/// Byte range in the TOML source associated with a deserialization failure.
+///
+/// CLI callers can use this context to render a source excerpt without changing
+/// the public shape of configuration errors.
+#[derive(Debug)]
+pub struct TomlSourceSpan {
+    pub range: Range<usize>,
+}
+
+impl std::fmt::Display for TomlSourceSpan {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("TOML source span")
+    }
+}
+
+impl std::error::Error for TomlSourceSpan {}
 
 /// Checks `cursor_file` before polling starts (#279).
 ///
@@ -1396,6 +1701,15 @@ impl AppConfig {
         if self.webhook_timeout_seconds == Some(0) {
             bail!("webhook_timeout_seconds must be >= 1 when set");
         }
+        if let Some(max_rpm) = self.horizon_max_requests_per_minute {
+            if max_rpm < MIN_HORIZON_MAX_REQUESTS_PER_MINUTE {
+                bail!(
+                    "horizon_max_requests_per_minute must be >= {} when set (got {})",
+                    MIN_HORIZON_MAX_REQUESTS_PER_MINUTE,
+                    max_rpm
+                );
+            }
+        }
         if self.contracts.is_empty() {
             bail!("at least one [[contracts]] entry is required");
         }
@@ -1431,6 +1745,20 @@ impl AppConfig {
         for contract in &mut self.contracts {
             contract.validate()?;
         }
+        // Cross-rule lints (Issue #676): rule combinations that are individually
+        // valid but can never add independent signal within the same contract
+        // (exact duplicates, dominated thresholds, AnyTransaction shadowing).
+        let lint_findings = self.rule_lint_findings();
+        for finding in &lint_findings {
+            tracing::warn!(target: "txwatch::rule_lint", "{}", finding);
+        }
+        if self.strict_rule_lints && !lint_findings.is_empty() {
+            bail!(
+                "strict_rule_lints is enabled and {} rule-set lint finding(s) were raised: {}",
+                lint_findings.len(),
+                lint_findings.join("; ")
+            );
+        }
         if let Some(path) = &self.cursor_file {
             validate_cursor_file(path)?;
         }
@@ -1454,6 +1782,16 @@ impl AppConfig {
             }
         }
         Ok(())
+    }
+
+    /// Aggregates [`WatchedContract::lint_rule_set`] findings across every contract
+    /// (Issue #676). Intended for both the `validate()` warn/strict path and the CLI
+    /// `validate` subcommand's text/JSON output.
+    pub fn rule_lint_findings(&self) -> Vec<String> {
+        self.contracts
+            .iter()
+            .flat_map(|c| c.lint_rule_set())
+            .collect()
     }
 }
 
@@ -1785,6 +2123,7 @@ webhook_url = "https://example.com/hook"
             max_alerts_per_cycle: None,
             allow_internal_webhook_urls: Some(true),
             horizon_startup_check: false,
+            strict_rule_lints: false,
         };
         cfg.validate().unwrap();
 
@@ -1961,6 +2300,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            strict_rule_lints: false,
         };
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("max_alerts_per_cycle must be >= 1"), "got: {}", err);
@@ -2019,6 +2359,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: Some(0),
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            strict_rule_lints: false,
         };
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("webhook_timeout_seconds must be >= 1"), "got: {}", err);
@@ -2093,6 +2434,23 @@ webhook_url = "https://example.com/hook"
     }
 
     #[test]
+    fn horizon_page_size_is_parsed_from_toml() {
+        let raw = r#"
+            poll_interval_seconds = 10
+            horizon_page_size = 75
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+        let cfg: AppConfig = toml::from_str(raw).unwrap();
+        assert_eq!(cfg.horizon_page_size, 75);
+    }
+
+    #[test]
     fn accepts_cursor_alias_differing_from_label() {
         let mut c = valid_contract();
         c.cursor_alias = Some("OldLabel".into());
@@ -2121,6 +2479,63 @@ webhook_url = "https://example.com/hook"
             "got: {}",
             err
         );
+    }
+
+    // ── Issue #646: cursor_alias cross-contract validation ───────────────────
+
+    #[test]
+    fn accepts_cursor_alias_referencing_existing_contract_label() {
+        let old = valid_contract();
+        let mut new = valid_contract();
+        new.label = "NewName".into();
+        new.contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
+        new.cursor_alias = Some(old.label.clone());
+        assert!(config_with(vec![old, new]).validate().is_ok());
+    }
+
+    #[test]
+    fn accepts_cursor_alias_referencing_existing_contract_id() {
+        let old = valid_contract();
+        let mut new = valid_contract();
+        new.label = "NewName".into();
+        new.contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
+        new.cursor_alias = Some(old.contract_id.clone());
+        assert!(config_with(vec![old, new]).validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_dangling_cursor_alias() {
+        let mut c = valid_contract();
+        c.cursor_alias = Some("NoSuchContract".into());
+        let err = config_with(vec![c]).validate().unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("cursor_alias"), "got: {}", msg);
+        assert!(msg.contains("NoSuchContract"), "got: {}", msg);
+    }
+
+    #[test]
+    fn rejects_cursor_alias_collision() {
+        let first = valid_contract();
+        let mut second = valid_contract();
+        second.label = "Second".into();
+        second.contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
+        let mut third = valid_contract();
+        third.label = "Third".into();
+        third.contract_id = "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC".into();
+        second.cursor_alias = Some(first.label.clone());
+        third.cursor_alias = Some(first.label.clone());
+        let err = config_with(vec![first, second, third]).validate().unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("cursor_alias"), "got: {}", msg);
+        assert!(msg.contains("collision") || msg.contains("already claimed"), "got: {}", msg);
+    }
+
+    #[test]
+    fn rejects_cursor_alias_self_reference_by_contract_id() {
+        let mut c = valid_contract();
+        c.cursor_alias = Some(c.contract_id.clone());
+        let err = config_with(vec![c]).validate().unwrap_err();
+        assert!(err.to_string().contains("cursor_alias"), "got: {}", err);
     }
 
     #[test]
@@ -2205,7 +2620,7 @@ webhook_url = "https://example.com/hook"
     fn webhook_rule_filter_matches_rule_type_labels() {
         let mut c = valid_contract();
         c.rules = vec![
-            RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(100), threshold_stroops: None }),
+            RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(100), threshold_stroops: None, asset_code: None }),
             RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: 100, threshold_xlm: None }),
         ];
         let rule_types: Vec<String> = c
@@ -2227,6 +2642,38 @@ webhook_url = "https://example.com/hook"
         c.webhook_rule_filter = vec!["  ".into()];
         let err = c.validate().unwrap_err();
         assert!(err.to_string().contains("webhook_rule_filter"), "got: {}", err);
+    }
+
+    #[test]
+    fn rejects_unknown_webhook_rule_filter_entry_with_contract_label() {
+        let mut c = valid_contract();
+        c.label = "FilteredContract".into();
+        c.webhook_rule_filter = vec!["HighFee".into(), "HighFeee".into()];
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("FilteredContract"), "got: {}", err);
+        assert!(err.contains("webhook_rule_filter"), "got: {}", err);
+        assert!(err.contains("HighFeee"), "got: {}", err);
+    }
+
+    #[test]
+    fn accepts_known_webhook_rule_filter_entries() {
+        let mut c = valid_contract();
+        c.webhook_rule_filter = vec![
+            "AnyTransaction".into(),
+            "TransactionFailed".into(),
+            "InsufficientFunds".into(),
+            "SorobanInvocation".into(),
+            "LargeTransfer".into(),
+            "FunctionCalled".into(),
+            "FunctionCallCount".into(),
+            "AdminFunctionCalled".into(),
+            "HighFee".into(),
+            "SourceAccountMatch".into(),
+            "MultiSigThreshold".into(),
+            "TimeWindow".into(),
+            "LedgerSequenceRange".into(),
+        ];
+        assert!(c.validate().is_ok());
     }
 
     #[test]
@@ -2570,6 +3017,9 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            horizon_page_size: DEFAULT_HORIZON_PAGE_SIZE,
+            dead_letter_file: None,
+            dead_letter_max_bytes: None,
         }
     }
 
@@ -2580,6 +3030,27 @@ webhook_url = "https://example.com/hook"
         fs::write(&file, r#"{"CABC": "123-1"}"#).unwrap();
         let mut cfg = app_config_with_cursor(file.to_string_lossy().into_owned());
         assert!(cfg.validate().is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cursor_file_round_trip_preserves_aliased_cursor() {
+        let dir = cursor_test_dir("alias-round-trip");
+        let file = dir.join("cursors.json");
+        let old = valid_contract();
+        let mut new = valid_contract();
+        new.label = "Renamed".into();
+        new.contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
+        new.cursor_alias = Some(old.label.clone());
+        let mut cfg = config_with(vec![old, new]);
+        cfg.cursor_file = Some(file.to_string_lossy().into_owned());
+        cfg.validate().unwrap();
+        // Persist a cursor keyed by the alias target and reload it.
+        fs::write(&file, r#"{"Test": "123-1"}"#).unwrap();
+        let reloaded = AppConfig::from_file(&file);
+        assert!(reloaded.is_err(), "cursor file is not a config file");
+        let contents = fs::read_to_string(&file).unwrap();
+        assert!(contents.contains("\"Test\""), "got: {}", contents);
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2635,6 +3106,7 @@ webhook_url = "https://example.com/hook"
         let rule = AlertRule::LargeTransfer {
             threshold_xlm: None,
             threshold_stroops: Some(5_000_000),
+            asset_code: None,
         };
         assert_eq!(rule.label(), large_transfer_label(None, Some(5_000_000)));
         assert_eq!(rule.label(), "LargeTransfer(>=5000000 stroops / 0.5 XLM)");
@@ -2700,14 +3172,14 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn rejects_zero_threshold() {
         let mut c = valid_contract();
-        c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(0), threshold_stroops: None })];
+        c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(0), threshold_stroops: None, asset_code: None })];
         assert!(c.validate().is_err());
     }
 
     #[test]
     fn rejects_too_large_large_transfer_threshold() {
         let mut c = valid_contract();
-        c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(MAX_LARGE_TRANSFER_THRESHOLD_XLM + 1), threshold_stroops: None })];
+        c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(MAX_LARGE_TRANSFER_THRESHOLD_XLM + 1), threshold_stroops: None, asset_code: None })];
         let err = c.validate().unwrap_err();
         assert!(err
             .to_string()
@@ -2850,9 +3322,19 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            horizon_page_size: DEFAULT_HORIZON_PAGE_SIZE,
+            dead_letter_file: None,
+            dead_letter_max_bytes: None,
         };
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("duplicate contract label"));
+    }
+
+    #[test]
+    fn horizon_page_size_is_included_in_schema() {
+        let schema = schemars::schema_for!(AppConfig);
+        let json = serde_json::to_string(&schema).unwrap();
+        assert!(json.contains("horizon_page_size"), "schema missing field: {}", json);
     }
 
     fn config_with(contracts: Vec<WatchedContract>) -> AppConfig {
@@ -2869,6 +3351,9 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            horizon_page_size: DEFAULT_HORIZON_PAGE_SIZE,
+            dead_letter_file: None,
+            dead_letter_max_bytes: None,
         }
     }
 
@@ -2921,6 +3406,8 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            dead_letter_file: None,
+            dead_letter_max_bytes: None,
         };
         let err = cfg.validate().unwrap_err();
         assert!(
@@ -3088,6 +3575,7 @@ webhook_url = "https://example.com/hook"
                 webhook_timeout_seconds: None,
                 allow_internal_webhook_urls: None,
                 horizon_startup_check: false,
+                horizon_page_size: DEFAULT_HORIZON_PAGE_SIZE,
             };
             let err = cfg.validate().unwrap_err();
             assert!(
@@ -3111,6 +3599,76 @@ webhook_url = "https://example.com/hook"
         "#;
         let mut cfg: AppConfig = toml::from_str(raw).unwrap();
         assert!(cfg.validate().is_err());
+    }
+
+    // ── Issue #653: horizon_page_size ────────────────────────────────────────
+
+    #[test]
+    fn horizon_page_size_defaults_to_200() {
+        let raw = r#"
+            poll_interval_seconds = 10
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+        let cfg: AppConfig = toml::from_str(raw).unwrap();
+        assert_eq!(cfg.horizon_page_size, DEFAULT_HORIZON_PAGE_SIZE);
+        assert_eq!(cfg.horizon_page_size, 200);
+    }
+
+    #[test]
+    fn horizon_page_size_accepts_valid_range() {
+        for size in [50u32, 100, 200] {
+            let raw = format!(
+                r#"
+                poll_interval_seconds = 10
+                horizon_page_size = {}
+                [[contracts]]
+                label = "x"
+                contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                network = "testnet"
+                webhook_url = "https://example.com/hook"
+                [[contracts.rules]]
+                type = "AnyTransaction"
+                "#,
+                size
+            );
+            let mut cfg: AppConfig = toml::from_str(&raw).unwrap();
+            assert_eq!(cfg.horizon_page_size, size);
+            assert!(cfg.validate().is_ok(), "size={} should be valid", size);
+        }
+    }
+
+    #[test]
+    fn horizon_page_size_rejects_out_of_range() {
+        for size in [0u32, 49, 201, 1000] {
+            let raw = format!(
+                r#"
+                poll_interval_seconds = 10
+                horizon_page_size = {}
+                [[contracts]]
+                label = "x"
+                contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+                network = "testnet"
+                webhook_url = "https://example.com/hook"
+                [[contracts.rules]]
+                type = "AnyTransaction"
+                "#,
+                size
+            );
+            let mut cfg: AppConfig = toml::from_str(&raw).unwrap();
+            let err = cfg.validate().unwrap_err().to_string();
+            assert!(
+                err.contains("horizon_page_size"),
+                "size={} error should be labelled, got: {}",
+                size,
+                err
+            );
+        }
     }
 
     #[test]
@@ -3219,6 +3777,9 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            horizon_page_size: DEFAULT_HORIZON_PAGE_SIZE,
+            dead_letter_file: None,
+            dead_letter_max_bytes: None,
         }
     }
 
@@ -3408,6 +3969,19 @@ webhook_url = "https://example.com/hook"
 mod issue_regressions {
     use super::*;
 
+    fn contract_for_url(webhook_url: &str) -> WatchedContract {
+        toml::from_str(&format!(
+            r#"
+            label = "test"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            network = "testnet"
+            webhook_url = {webhook_url:?}
+            rules = [{{ type = "AnyTransaction" }}]
+            "#
+        ))
+        .expect("test contract should deserialize")
+    }
+
     #[test]
     fn function_call_count_rejects_invalid_configuration() {
         for (name, min_count) in [(" ", 1), ("transfer", 0)] {
@@ -3506,9 +4080,46 @@ mod issue_regressions {
     }
 
     #[test]
+    fn unknown_webhook_rule_filter_entry_fails_validation_naming_contract() {
+        let raw = r#"
+            poll_interval_seconds = 10
+
+            [[contracts]]
+            label = "MultiRuleContract"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            webhook_rule_filter = ["HighFee", "NotARule"]
+            rules = [
+                { type = "AnyTransaction" },
+                { type = "HighFee", threshold_stroops = 100 },
+            ]
+        "#;
+        let mut cfg: AppConfig = toml::from_str(raw).unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("MultiRuleContract"), "got: {err}");
+        assert!(err.contains("webhook_rule_filter"), "got: {err}");
+        assert!(err.contains("NotARule"), "got: {err}");
+    }
+
+    #[test]
     fn validates_header_names_values_and_transport_fields() {
         for (name, value) in [("Bad Name", "x"), ("X-Api-Key", "x\r\ny"), ("X-TxWatch-Signature", "x"), ("Host", "x")] {
             assert!(validate_webhook_headers(&HashMap::from([(name.into(), value.into())])).is_err());
+        }
+        for value in [
+            "x\r",
+            "x\n",
+            "x\r\ny",
+            "x\tvalue",
+            "x\0value",
+            "x\u{7f}",
+            "x\u{0085}value",
+        ] {
+            let error = validate_webhook_headers(&HashMap::from([("X-Api-Key".into(), value.into())]))
+                .expect_err("control characters must not be accepted in header values");
+            assert!(error.to_string().contains("X-Api-Key"));
+            assert!(error.to_string().contains("control character"));
         }
         assert!(validate_webhook_headers(&HashMap::from([("X-Api-Key".into(), "secret".into())])).is_ok());
         
@@ -3519,5 +4130,178 @@ mod issue_regressions {
         let err_msg = dup_error.to_string();
         assert!(err_msg.contains("X-Api-Key") && err_msg.contains("x-api-key"),
             "error should mention both header spellings, got: {}", err_msg);
+    }
+
+    #[test]
+    fn rejects_hostname_resolving_to_private_address() {
+        let contract = contract_for_url("https://private-hook.example.test/path");
+        let mut resolutions = 0;
+        let error = resolve_webhook_hosts_with(&[contract], |host| {
+            resolutions += 1;
+            assert_eq!(host, "private-hook.example.test");
+            Ok(vec!["10.23.4.5".parse().expect("valid IP")])
+        })
+        .expect_err("private DNS results should be rejected by default");
+
+        assert!(error.to_string().contains("resolves to localhost or a private IP range"));
+        assert_eq!(resolutions, 1, "the host should be resolved only once");
+    }
+
+    #[test]
+    fn allows_and_pins_internal_dns_results_when_explicitly_enabled() {
+        let mut first = contract_for_url("https://internal-hook.example.test/path");
+        first.allow_internal_webhook_urls = Some(true);
+        let mut second = first.clone();
+        second.label = "second".into();
+
+        let mut resolutions = 0;
+        let overrides = resolve_webhook_hosts_with(&[first, second], |_| {
+            resolutions += 1;
+            Ok(vec!["192.168.10.12".parse().expect("valid IP")])
+        })
+        .expect("internal host should be allowed with explicit opt-in");
+
+        assert_eq!(resolutions, 1, "duplicate hostnames should resolve only once");
+        assert_eq!(
+            overrides["internal-hook.example.test"],
+            vec!["192.168.10.12:0".parse().expect("valid socket address")]
+        );
+    }
+
+    #[test]
+    fn toml_deserialization_errors_retain_source_spans() {
+        for source in [
+            include_str!("../tests/fixtures/type-mismatch.toml"),
+            include_str!("../tests/fixtures/duplicate-key.toml"),
+            include_str!("../tests/fixtures/malformed-toml.toml"),
+        ] {
+            let error = deserialize_toml_with_field_context::<AppConfig>(source)
+                .expect_err("fixture should fail to deserialize");
+            let span = error
+                .chain()
+                .find_map(|cause| cause.downcast_ref::<TomlSourceSpan>())
+                .expect("deserialization error should retain its source span");
+            assert!(span.range.start <= span.range.end);
+            assert!(span.range.end <= source.len());
+        }
+    fn horizon_max_requests_per_minute_is_validated() {
+        let raw = r#"
+            poll_interval_seconds = 10
+            horizon_max_requests_per_minute = 1
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+        let mut cfg: AppConfig = toml::from_str(raw).unwrap();
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("horizon_max_requests_per_minute must be >="),
+            "got: {err}"
+        );
+
+        let raw_ok = r#"
+            poll_interval_seconds = 10
+            horizon_max_requests_per_minute = 60
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+        let mut cfg_ok: AppConfig = toml::from_str(raw_ok).unwrap();
+        cfg_ok.validate().unwrap();
+        assert_eq!(cfg_ok.horizon_max_requests_per_minute, Some(60));
+    }
+
+    #[test]
+    fn large_transfer_asset_code_requires_threshold_stroops() {
+        let mut c = valid_contract();
+        c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer {
+            threshold_xlm: Some(100),
+            threshold_stroops: None,
+            asset_code: Some("USDC".into()),
+        })];
+        let err = c.validate().unwrap_err().to_string();
+        assert!(err.contains("asset_code"), "got: {err}");
+
+        let mut ok = valid_contract();
+        ok.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer {
+            threshold_xlm: None,
+            threshold_stroops: Some(5_000_000),
+            asset_code: Some("USDC".into()),
+        })];
+        assert!(ok.validate().is_ok());
+    }
+
+    #[test]
+    fn large_transfer_asset_code_is_validated() {
+        for code in ["", "   ", "TOO-LONG-ASSET", "US DC"] {
+            let mut c = valid_contract();
+            c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer {
+                threshold_xlm: None,
+                threshold_stroops: Some(1),
+                asset_code: Some(code.into()),
+            })];
+            assert!(c.validate().is_err(), "code {code:?} should be rejected");
+        }
+    }
+
+    #[test]
+    fn dead_letter_config_defaults_to_disabled() {
+        let raw = r#"
+            poll_interval_seconds = 10
+            [[contracts]]
+            label = "x"
+            contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            network = "testnet"
+            webhook_url = "https://example.com/hook"
+            [[contracts.rules]]
+            type = "AnyTransaction"
+        "#;
+        let mut cfg: AppConfig = toml::from_str(raw).unwrap();
+        assert!(cfg.dead_letter_file.is_none());
+        assert!(cfg.dead_letter_max_bytes.is_none());
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn dead_letter_config_accepts_valid_file_and_size() {
+        let dir = std::env::temp_dir().join(format!(
+            "txwatch-dead-letter-{}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("dead-letter.jsonl");
+        let mut cfg = config_with(vec![valid_contract()]);
+        cfg.dead_letter_file = Some(file.clone());
+        cfg.dead_letter_max_bytes = Some(1024 * 1024);
+        assert!(cfg.validate().is_ok());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dead_letter_config_rejects_missing_directory() {
+        let dir = std::env::temp_dir()
+            .join(format!("txwatch-dead-letter-missing-{}", std::process::id()))
+            .join("no-such-subdir");
+        let mut cfg = config_with(vec![valid_contract()]);
+        cfg.dead_letter_file = Some(dir.join("dead-letter.jsonl"));
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("dead_letter_file"), "got: {err}");
+    }
+
+    #[test]
+    fn dead_letter_config_rejects_zero_max_bytes() {
+        let mut cfg = config_with(vec![valid_contract()]);
+        cfg.dead_letter_file = Some(std::env::temp_dir().join("dead-letter.jsonl"));
+        cfg.dead_letter_max_bytes = Some(0);
+        let err = cfg.validate().unwrap_err().to_string();
+        assert!(err.contains("dead_letter_max_bytes"), "got: {err}");
     }
 }

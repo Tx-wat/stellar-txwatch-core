@@ -1,13 +1,15 @@
-use std::{fmt, path::PathBuf, sync::Arc, time::Duration};
+use std::{fmt, path::{Path, PathBuf}, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use reqwest::Client;
 use tokio::sync::{watch, RwLock};
 use tracing::{info, warn};
-use txwatch_config::AppConfig;
+use txwatch_config::{AppConfig, TomlSourceSpan};
 use serde::Deserialize;
-use txwatch_notifier::{build_client, send_webhook_once, test_payload_with_network};
+use txwatch_notifier::{
+    build_client, send_webhook_once_with_cycle_id, test_payload_with_network,
+};
 
 mod stream;
 
@@ -71,8 +73,14 @@ fn spawn_config_watcher(
                     tokio::time::sleep(CONFIG_WATCH_DEBOUNCE).await;
                     while event_rx.try_recv().is_ok() {}
 
-                    match AppConfig::from_file(&path) {
+                    match load_config(&path) {
                         Ok(new_cfg) => {
+                            if let Err(e) = validate_webhook_dns(&new_cfg).await {
+                                #[cfg(feature = "metrics")]
+                                txwatch_poller::metrics::inc_config_reload_errors();
+                                warn!(error = %e, path = %path.display(), "config reload failed; keeping previous config");
+                                continue;
+                            }
                             let mut guard = shared.write().await;
                             *guard = new_cfg;
                             info!(path = %path.display(), "config reloaded");
@@ -152,17 +160,32 @@ enum Command {
         #[arg(long)]
         poll_once: bool,
 
-        /// Optional address to bind the SSE /stream alert server (e.g. 127.0.0.1:8088)
+        /// Address to bind the combined operational endpoints (/metrics, /stream)
+        /// on a single listener (e.g. 127.0.0.1:9090). Preferred over the
+        /// deprecated --stream-addr / metrics listener flags.
         #[arg(long)]
+        ops_addr: Option<std::net::SocketAddr>,
+
+        /// Deprecated: use --ops-addr instead. Optional address to bind the
+        /// SSE /stream alert server (e.g. 127.0.0.1:8088)
+        #[arg(long, conflicts_with = "ops_addr")]
         stream_addr: Option<std::net::SocketAddr>,
 
         /// Optional bearer token for SSE /stream endpoint authentication
         #[arg(long, env = "TXWATCH_STREAM_TOKEN")]
         stream_token: Option<String>,
 
+        /// Number of recent SSE events retained for `Last-Event-ID` replay
+        #[arg(long, env = "TXWATCH_STREAM_REPLAY_BUFFER", default_value_t = 1024)]
+        stream_replay_buffer: usize,
+
         /// Only watch contracts whose label matches one of these (comma-separated)
         #[arg(long, value_delimiter = ',')]
         contracts: Option<Vec<String>>,
+
+        /// Output format for the `--poll-once --dry-run` report: `text` (default) or `json`.
+        #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
+        report: OutputFormat,
     },
 
     /// Parse and validate the config file, then print a summary
@@ -183,8 +206,16 @@ enum Command {
         output: OutputFormat,
     },
 
-    /// Check that the container's PID 1 process is alive
-    Healthcheck,
+    /// Check PID 1 and optionally verify enabled local HTTP endpoints
+    Healthcheck {
+        /// Local address of the expected Prometheus /metrics endpoint
+        #[arg(long, env = "TXWATCH_HEALTHCHECK_METRICS_ADDR")]
+        metrics_addr: Option<std::net::SocketAddr>,
+
+        /// Local address of the expected SSE /stream endpoint
+        #[arg(long, env = "TXWATCH_HEALTHCHECK_STREAM_ADDR")]
+        stream_addr: Option<std::net::SocketAddr>,
+    },
 
     /// Send a test webhook payload to a URL and exit
     ///
@@ -205,6 +236,11 @@ enum Command {
         /// HTTP request timeout in seconds
         #[arg(long, default_value_t = 15)]
         timeout: u64,
+
+        /// Poll-cycle correlation id to send as X-TxWatch-Cycle-Id.
+        /// Defaults to a freshly generated id when omitted.
+        #[arg(long)]
+        cycle_id: Option<String>,
     },
 
     /// Import a contract watchlist from a JSON file and write a TOML config
@@ -221,6 +257,19 @@ enum Command {
         /// Path to write the generated TOML config to
         #[arg(long, value_name = "TOML")]
         output: PathBuf,
+    },
+
+    /// Replay permanently failed webhook deliveries from the dead-letter file
+    ///
+    /// Exit codes: 0 = all entries replayed (or dry-run listed), 1 = one or more replays failed
+    ReplayDeadLetter {
+        /// Override the destination URL for every replayed entry
+        #[arg(long)]
+        url_override: Option<String>,
+
+        /// List queued entries without making any network calls
+        #[arg(long)]
+        dry_run: bool,
     },
 
     /// Enumerate every alert rule variant with its parameters and validation bounds
@@ -278,6 +327,74 @@ enum OutputFormat {
     Json,
 }
 
+/// Builds the machine-readable `--poll-once --dry-run --report json` document.
+fn dry_run_report_json(report: &txwatch_poller::DryRunReport) -> serde_json::Value {
+    let contracts: Vec<_> = report
+        .contracts
+        .iter()
+        .map(|c| {
+            let rules: Vec<_> = c
+                .rules
+                .iter()
+                .map(|r| {
+                    serde_json::json!({
+                        "rule": r.rule,
+                        "matches": r.matches,
+                    })
+                })
+                .collect();
+            serde_json::json!({
+                "label": c.label,
+                "contract_id": c.contract_id,
+                "transactions": c.transactions,
+                "rules": rules,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "dry_run": true,
+        "failed_contracts": report.failed_contracts,
+        "contracts": contracts,
+    })
+}
+
+/// Renders the human-readable `--poll-once --dry-run` report table.
+fn render_dry_run_report(report: &txwatch_poller::DryRunReport) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "{:<24} {:<24} {:<12} {:<24} {}\n",
+        "CONTRACT", "CONTRACT_ID", "TRANSACTIONS", "RULE", "MATCHES"
+    ));
+    out.push_str(&format!("{}\n", "-".repeat(100)));
+    for c in &report.contracts {
+        if c.rules.is_empty() {
+            out.push_str(&format!(
+                "{:<24} {:<24} {:<12} {:<24} {}\n",
+                c.label, c.contract_id, c.transactions, "-", "-"
+            ));
+            continue;
+        }
+        for (i, r) in c.rules.iter().enumerate() {
+            let label = if i == 0 { c.label.as_str() } else { "" };
+            let contract_id = if i == 0 { c.contract_id.as_str() } else { "" };
+            let txs = if i == 0 {
+                c.transactions.to_string()
+            } else {
+                String::new()
+            };
+            out.push_str(&format!(
+                "{:<24} {:<24} {:<12} {:<24} {}\n",
+                label, contract_id, txs, r.rule, r.matches
+            ));
+        }
+    }
+    out.push_str(&format!(
+        "\nfailed_contracts: {}\n",
+        report.failed_contracts
+    ));
+    out
+}
+
 /// Builds the machine-readable `validate --output json` document.
 fn validate_json(cfg: &AppConfig) -> serde_json::Value {
     let contracts: Vec<_> = cfg
@@ -297,6 +414,7 @@ fn validate_json(cfg: &AppConfig) -> serde_json::Value {
         "valid": true,
         "poll_interval_seconds": cfg.poll_interval_seconds,
         "contracts": contracts,
+        "rule_lint_findings": cfg.rule_lint_findings(),
     })
 }
 
@@ -617,6 +735,14 @@ impl fmt::Display for ValidateSummary<'_> {
             )?;
             writeln!(f)?;
         }
+        let lint_findings = cfg.rule_lint_findings();
+        if !lint_findings.is_empty() {
+            writeln!(f, "  Rule-set lint warnings:")?;
+            for finding in &lint_findings {
+                writeln!(f, "    - {}", finding)?;
+            }
+            writeln!(f)?;
+        }
         Ok(())
     }
 }
@@ -637,12 +763,149 @@ fn check_container_process() -> Result<()> {
     Ok(())
 }
 
+const HEALTHCHECK_TIMEOUT: Duration = Duration::from_secs(2);
+
+async fn read_local_http_status(addr: std::net::SocketAddr, path: &str) -> Result<u16> {
+    if !addr.ip().is_loopback() {
+        anyhow::bail!(
+            "healthcheck endpoint {} must use a loopback address, got {}",
+            path,
+            addr
+        );
+    }
+
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let mut socket = tokio::time::timeout(HEALTHCHECK_TIMEOUT, tokio::net::TcpStream::connect(addr))
+        .await
+        .with_context(|| format!("timed out connecting to {} at {}", path, addr))?
+        .with_context(|| format!("could not connect to {} at {}", path, addr))?;
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n",
+        path
+    );
+    tokio::time::timeout(HEALTHCHECK_TIMEOUT, socket.write_all(request.as_bytes()))
+        .await
+        .with_context(|| format!("timed out sending healthcheck request to {}", path))?
+        .with_context(|| format!("failed to send healthcheck request to {}", path))?;
+
+    let mut reader = BufReader::new(socket);
+    let mut status_line = String::new();
+    let bytes_read = tokio::time::timeout(HEALTHCHECK_TIMEOUT, reader.read_line(&mut status_line))
+        .await
+        .with_context(|| format!("timed out waiting for {} response", path))?
+        .with_context(|| format!("failed to read {} response", path))?;
+    if bytes_read == 0 {
+        anyhow::bail!("{} endpoint at {} closed without an HTTP response", path, addr);
+    }
+
+    status_line
+        .split_whitespace()
+        .nth(1)
+        .with_context(|| format!("{} endpoint returned a malformed HTTP status line", path))?
+        .parse()
+        .with_context(|| format!("{} endpoint returned a malformed HTTP status", path))
+}
+
+async fn check_health_endpoints(
+    metrics_addr: Option<std::net::SocketAddr>,
+    stream_addr: Option<std::net::SocketAddr>,
+) -> Result<()> {
+    if let Some(addr) = metrics_addr {
+        let status = read_local_http_status(addr, "/metrics").await?;
+        if status != 200 {
+            anyhow::bail!(
+                "healthcheck failed: /metrics at {} returned HTTP {}",
+                addr,
+                status
+            );
+        }
+    }
+
+    if let Some(addr) = stream_addr {
+        let status = read_local_http_status(addr, "/stream").await?;
+        if status != 200 && !matches!(status, 401 | 403) {
+            anyhow::bail!(
+                "healthcheck failed: /stream at {} returned HTTP {}",
+                addr,
+                status
+            );
+        }
+    }
+
+    Ok(())
+}
+
+fn load_config(path: &Path) -> Result<AppConfig> {
+    let config_error = match AppConfig::from_file(path) {
+        Ok(config) => return Ok(config),
+        Err(error) => error,
+    };
+
+    let span = config_error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<TomlSourceSpan>())
+        .map(|span| span.range.clone());
+    let Some(span) = span else {
+        return Err(config_error);
+    };
+
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("cannot read config file '{}' to render its error", path.display()))?;
+    let source = raw.strip_prefix('\u{feff}').unwrap_or(&raw);
+    if span.start > span.end
+        || span.end > source.len()
+        || !source.is_char_boundary(span.start)
+        || !source.is_char_boundary(span.end)
+    {
+        return Err(config_error);
+    }
+
+    let message = config_error
+        .chain()
+        .filter(|cause| cause.downcast_ref::<TomlSourceSpan>().is_none())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ");
+    let line_start = source[..span.start]
+        .rfind('\n')
+        .map_or(0, |index| index + 1);
+    let line_end = source[span.start..]
+        .find('\n')
+        .map_or(source.len(), |offset| span.start + offset);
+    let line_number = source[..line_start].bytes().filter(|byte| *byte == b'\n').count() + 1;
+    let column = source[line_start..span.start].chars().count() + 1;
+    let excerpt = &source[line_start..line_end];
+    let diagnostic = format!(
+        "{}\n{}:{}:{}\n{}\n{}^",
+        message,
+        path.display(),
+        line_number,
+        column,
+        excerpt,
+        " ".repeat(column.saturating_sub(1))
+    );
+    Err(anyhow::anyhow!(diagnostic))
+}
+
+async fn validate_webhook_dns(config: &AppConfig) -> Result<()> {
+    let contracts = config.contracts.clone();
+    tokio::task::spawn_blocking(move || txwatch_config::resolve_webhook_hosts(&contracts))
+        .await
+        .context("webhook DNS validation task failed")?
+        .map(|_| ())
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
     // Schema and list-rules output are machine-readable: do not initialize stdout logging for them.
-    if !matches!(&cli.command, Command::Schema | Command::ListRules { .. } | Command::Cursor { .. }) {
+    // A JSON dry-run report must also keep stdout free of log lines.
+    let json_report = matches!(
+        &cli.command,
+        Command::Watch { poll_once: true, dry_run: true, report: OutputFormat::Json, .. }
+    );
+    if !matches!(&cli.command, Command::Schema | Command::ListRules { .. }) && !json_report {
         tracing_subscriber::fmt()
             .with_env_filter(
                 tracing_subscriber::EnvFilter::try_from_default_env()
@@ -661,7 +924,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Validate { check_webhooks, check_contracts, output } => {
-            let cfg = AppConfig::from_file(&cli.config)
+            let cfg = load_config(&cli.config)
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
             match output {
                 OutputFormat::Text => print!("{}", ValidateSummary { config: &cfg }),
@@ -718,13 +981,51 @@ async fn main() -> Result<()> {
                             warn!(contract = %c.label, network = %c.network, error = %e, "contract existence check failed");
                         }
                     }
+
+                    // Issue #682: also verify that any rule parameters referencing
+                    // Soroban function names correspond to functions actually
+                    // observed being invoked on this contract on-chain. This is a
+                    // best-effort check (Horizon only reports functions that have
+                    // been called at least once in its retention window), so it
+                    // only warns rather than failing validation outright.
+                    let configured_names = rule_function_names(&c.rules);
+                    if !configured_names.is_empty() {
+                        match fetch_observed_function_names(&client, horizon, &c.contract_id).await
+                        {
+                            Ok(observed) if !observed.is_empty() => {
+                                for name in &configured_names {
+                                    if !observed.contains(name) {
+                                        warn!(
+                                            contract = %c.label,
+                                            function_name = %name,
+                                            "rule references a function name never observed being invoked on this contract; check for typos"
+                                        );
+                                    }
+                                }
+                            }
+                            Ok(_) => {
+                                tracing::debug!(contract = %c.label, "no invoke_host_function operations observed yet; skipping function-name check");
+                            }
+                            Err(e) => {
+                                warn!(contract = %c.label, error = %e, "could not verify rule function parameters against contract invocation history");
+                            }
+                        }
+                    }
                 }
             }
             Ok(())
         }
 
+        Command::Healthcheck {
+            metrics_addr,
+            stream_addr,
+        } => {
+            check_container_process()?;
+            check_health_endpoints(metrics_addr, stream_addr).await
+        }
+
         Command::TestWebhook { url, label, secret, timeout } => {
-            let cfg = AppConfig::from_file(&cli.config)
+            let cfg = load_config(&cli.config)
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
             let first_contract = cfg.contracts.first().ok_or_else(|| {
                 anyhow::anyhow!("config has no contracts; cannot derive network for test-webhook")
@@ -745,15 +1046,25 @@ async fn main() -> Result<()> {
                     .map(|s| s.expose_secret().to_owned())
             });
 
+            // A test webhook is not part of a real poll cycle, so generate a
+            // fresh correlation id unless the caller supplied one explicitly.
+            let cycle_id = cycle_id.unwrap_or_else(txwatch_poller::new_cycle_id);
+
             let client = Client::builder()
                 .timeout(Duration::from_secs(timeout))
                 .build()
                 .context("failed to build HTTP client")?;
 
-            info!(url = %url, timeout_secs = timeout, "sending test webhook");
-            send_webhook_once(&client, &url, &payload, secret.as_deref())
-                .await
-                .with_context(|| format!("test webhook to '{}' failed", url))?;
+            info!(url = %url, timeout_secs = timeout, cycle_id = %cycle_id, "sending test webhook");
+            send_webhook_once_with_cycle_id(
+                &client,
+                &url,
+                &payload,
+                secret.as_deref(),
+                Some(&cycle_id),
+            )
+            .await
+            .with_context(|| format!("test webhook to '{}' failed", url))?;
 
             match secret.as_deref() {
                 Some(s) => {
@@ -768,6 +1079,110 @@ async fn main() -> Result<()> {
                 None => {
                     println!("Test webhook delivered successfully to {} (unsigned)", url);
                 }
+            }
+            Ok(())
+        }
+
+        Command::ReplayDeadLetter { url_override, dry_run } => {
+            let cfg = AppConfig::from_file(&cli.config)
+                .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
+            let path = cfg.dead_letter_file.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "dead_letter_file is not configured; enable it in {} to use replay-dead-letter",
+                    cli.config.display()
+                )
+            })?;
+
+            if !path.exists() {
+                println!("No dead-letter entries at {}", path.display());
+                return Ok(());
+            }
+
+            let raw = std::fs::read_to_string(&path)
+                .with_context(|| format!("failed to read dead-letter file '{}'", path.display()))?;
+
+            let mut entries: Vec<(String, txwatch_notifier::DeadLetterEntry)> = Vec::new();
+            for (idx, line) in raw.lines().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<txwatch_notifier::DeadLetterEntry>(line) {
+                    Ok(entry) => entries.push((line.to_string(), entry)),
+                    Err(e) => warn!(line = idx + 1, error = %e, "skipping malformed dead-letter line"),
+                }
+            }
+
+            if entries.is_empty() {
+                println!("No dead-letter entries at {}", path.display());
+                return Ok(());
+            }
+
+            if dry_run {
+                println!("{} queued dead-letter entr{}:", entries.len(), if entries.len() == 1 { "y" } else { "ies" });
+                for (_, entry) in &entries {
+                    let target = url_override.as_deref().unwrap_or(&entry.url);
+                    println!(
+                        "  contract={} attempts={} first_attempt={} target={} last_error={}",
+                        entry.contract_id,
+                        entry.attempts,
+                        entry.first_attempt_iso,
+                        target,
+                        entry.last_error
+                    );
+                }
+                return Ok(());
+            }
+
+            let client = build_client(Duration::from_secs(15))
+                .context("failed to build HTTP client")?;
+
+            let mut remaining: Vec<String> = Vec::new();
+            let mut replayed = 0usize;
+            let mut failed = 0usize;
+
+            for (line, entry) in entries {
+                let target = url_override.as_deref().unwrap_or(&entry.url);
+                // Reuse the original transport settings (secret) when the contract is still configured.
+                let secret = cfg
+                    .contracts
+                    .iter()
+                    .find(|c| c.contract_id == entry.contract_id)
+                    .and_then(|c| c.webhook_secret.as_ref())
+                    .map(|s| s.expose_secret().to_owned());
+
+                match send_webhook_once(&client, target, &entry.payload, secret.as_deref()).await {
+                    Ok(()) => {
+                        replayed += 1;
+                        info!(contract = %entry.contract_id, url = %target, "dead-letter entry replayed");
+                    }
+                    Err(e) => {
+                        failed += 1;
+                        warn!(contract = %entry.contract_id, url = %target, error = %e, "dead-letter replay failed; retaining entry");
+                        remaining.push(line);
+                    }
+                }
+            }
+
+            // Atomically rewrite the dead-letter file with only the entries that failed.
+            let tmp_path = path.with_extension("jsonl.tmp");
+            let mut contents = String::new();
+            for line in &remaining {
+                contents.push_str(line);
+                contents.push('\n');
+            }
+            std::fs::write(&tmp_path, contents)
+                .with_context(|| format!("failed to write temporary dead-letter file '{}'", tmp_path.display()))?;
+            std::fs::rename(&tmp_path, &path)
+                .with_context(|| format!("failed to replace dead-letter file '{}'", path.display()))?;
+
+            println!(
+                "Replayed {} dead-letter entr{}, {} retained",
+                replayed,
+                if replayed == 1 { "y" } else { "ies" },
+                failed
+            );
+            if failed > 0 {
+                return Err(anyhow::anyhow!("{} dead-letter entr{} failed to replay", failed, if failed == 1 { "y" } else { "ies" }));
             }
             Ok(())
         }
@@ -982,24 +1397,51 @@ async fn main() -> Result<()> {
             dry_run,
             from_beginning,
             poll_once,
+            ops_addr,
             stream_addr,
             stream_token,
+            stream_replay_buffer,
             contracts,
+            report,
         } => {
-            let mut cfg = AppConfig::from_file(&cli.config)
+            let mut cfg = load_config(&cli.config)
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
 
             if let Some(labels) = &contracts {
                 cfg.contracts.retain(|c| labels.iter().any(|l| l == &c.label));
             }
 
+            if stream_addr.is_some() {
+                warn!("--stream-addr is deprecated; use --ops-addr to serve /metrics and /stream on one listener");
+            }
+
             if poll_once {
                 let failed = txwatch_poller::run_once(cfg, dry_run).await?;
-                info!(failed, "poll-once: single cycle complete");
+                let cycle_id = txwatch_poller::last_cycle_id();
+                info!(failed, cycle_id = %cycle_id, "poll-once: single cycle complete");
+                if dry_run {
+                    let report = txwatch_poller::last_dry_run_report();
+                    match report {
+                        OutputFormat::Text => print!("{}", render_dry_run_report(&report)),
+                        OutputFormat::Json => {
+                            println!("{}", serde_json::to_string_pretty(&dry_run_report_json(&report))?)
+                        }
+                    }
+                }
                 return Ok(());
             }
 
-            run_watch(cli.config, cfg, dry_run, from_beginning, stream_addr, stream_token).await
+            run_watch(
+                cli.config,
+                cfg,
+                dry_run,
+                from_beginning,
+                ops_addr,
+                stream_addr,
+                stream_token,
+                stream_replay_buffer,
+            )
+            .await
         }
     }
 }
@@ -1026,26 +1468,144 @@ async fn check_contract_exists(client: &Client, horizon: &str, contract_id: &str
     Ok(true)
 }
 
+/// Collects every Soroban function name referenced by a contract's configured
+/// rules (`FunctionCalled`, `FunctionCallCount`, `AdminFunctionCalled`), for
+/// use by `validate --check-contracts` (Issue #682).
+fn rule_function_names(rules: &[AlertRule]) -> std::collections::HashSet<String> {
+    let mut names = std::collections::HashSet::new();
+    for rule in rules {
+        match rule {
+            AlertRule::FunctionCalled { function_name } => {
+                names.insert(function_name.clone());
+            }
+            AlertRule::FunctionCallCount { function_name, .. } => {
+                names.insert(function_name.clone());
+            }
+            AlertRule::AdminFunctionCalled { function_names } => {
+                names.extend(function_names.iter().cloned());
+            }
+            _ => {}
+        }
+    }
+    names
+}
+
+/// Fetches recent `invoke_host_function` operations for `contract_id` from
+/// Horizon and returns the distinct Soroban function names observed.
+///
+/// This is a best-effort heuristic: Horizon's operations endpoint only
+/// returns transactions within its retention window, and the `function`
+/// field is only present on `invoke_host_function` operations. A function
+/// that exists on the contract but hasn't been called recently will not show
+/// up here, which is why callers only warn rather than hard-fail on a
+/// mismatch.
+async fn fetch_observed_function_names(
+    client: &Client,
+    horizon: &str,
+    contract_id: &str,
+) -> Result<std::collections::HashSet<String>> {
+    let url = format!(
+        "{}/accounts/{}/operations?order=desc&limit=200",
+        horizon.trim_end_matches('/'),
+        contract_id
+    );
+    let resp = client.get(&url).send().await?;
+    if !resp.status().is_success() {
+        anyhow::bail!("Horizon returned HTTP {} for {}", resp.status(), url);
+    }
+    let body: serde_json::Value = resp.json().await?;
+    let mut names = std::collections::HashSet::new();
+    if let Some(records) = body
+        .pointer("/_embedded/records")
+        .and_then(|v| v.as_array())
+    {
+        for record in records {
+            if record.get("type").and_then(|t| t.as_str()) == Some("invoke_host_function") {
+                if let Some(fname) = record.get("function").and_then(|f| f.as_str()) {
+                    names.insert(fname.to_string());
+                }
+            }
+        }
+    }
+    Ok(names)
+}
+
 /// Runs the continuous watch loop (default behavior).
 async fn run_watch(
     config_path: PathBuf,
     cfg: AppConfig,
     dry_run: bool,
     from_beginning: bool,
+    ops_addr: Option<std::net::SocketAddr>,
     stream_addr: Option<std::net::SocketAddr>,
     stream_token: Option<String>,
+    stream_replay_buffer: usize,
 ) -> Result<()> {
+    // Issue #681: the cursor store is not safe for concurrent writers. Take an
+    // exclusive process-level lock on the configured cursor_file (if any) so a
+    // second poller instance pointed at the same cursor_file fails fast at
+    // startup instead of silently racing writes with this one. The guard is
+    // held for the lifetime of `run_watch` (i.e. the whole watch loop) and
+    // released automatically on return/panic/process exit.
+    let _cursor_lock = match &cfg.cursor_file {
+        Some(path) => Some(
+            txwatch_poller::cursor::CursorFileLock::acquire(path)
+                .context("failed to acquire single-writer lock on cursor_file")?,
+        ),
+        None => None,
+    };
+
     // The hot-reload watcher keeps its own copy (AppConfig is not Clone).
-    let shared = Arc::new(RwLock::new(AppConfig::from_file(&config_path)?));
+    let shared = Arc::new(RwLock::new(load_config(&config_path)?));
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
     spawn_config_watcher(config_path, Arc::clone(&shared), shutdown_rx.clone());
 
-    // Keep the sender alive for the lifetime of the watch loop.
-    let (_alert_tx, alert_rx) = tokio::sync::broadcast::channel::<String>(256);
-    if let Some(addr) = stream_addr {
-        stream::run_sse_server(addr, stream_token, alert_rx).await?;
-    }
+    // Keep the sender alive for the lifetime of the watch loop. Each alert
+    // event carries the poll-cycle correlation id alongside the payload so
+    // SSE receivers can join deliveries back to the originating cycle.
+    let (_alert_tx, alert_rx) = tokio::sync::broadcast::channel::<stream::AlertEvent>(256);
+
+    // Single-listener operational endpoints: /metrics (feature-gated) and /stream.
+    let ops_task = if let Some(addr) = ops_addr {
+        info!(
+            addr = %addr,
+            auth = stream_token.is_some(),
+            replay_buffer = stream_replay_buffer,
+            "starting ops server"
+        );
+        Some(stream::run_ops_server(
+            addr,
+            stream_token.clone(),
+            alert_rx.clone(),
+            shutdown_rx.clone(),
+            stream_replay_buffer,
+        ))
+    } else {
+        None
+    };
+
+    // Legacy flag: SSE-only listener, kept for backwards compatibility.
+    let sse_task = if ops_task.is_none() {
+        if let Some(addr) = stream_addr {
+            info!(
+                addr = %addr,
+                auth = stream_token.is_some(),
+                replay_buffer = stream_replay_buffer,
+                "starting SSE server"
+            );
+            Some(stream::run_sse_server(
+                addr,
+                stream_token,
+                alert_rx,
+                stream_replay_buffer,
+            ))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     let poller = tokio::spawn(txwatch_poller::run_with_options(
         cfg,
@@ -1054,8 +1614,26 @@ async fn run_watch(
         shutdown_rx,
     ));
 
+    // The poller records the correlation id of the most recent cycle; expose it
+    // so the shutdown summary log can be joined with the cycle's other lines.
+    let last_cycle_id = txwatch_poller::last_cycle_id();
+    info!(cycle_id = %last_cycle_id, "watch loop started");
+
     tokio::signal::ctrl_c().await.ok();
     info!("shutdown signal received");
     let _ = shutdown_tx.send(true);
-    poller.await.context("poller task panicked")?
+
+    // Drain operational listeners so in-flight connections (including SSE
+    // writes) finish before the process exits.
+    if let Some(task) = ops_task {
+        task.await.context("ops server task panicked")??;
+    }
+    if let Some(task) = sse_task {
+        task.await.context("sse server task panicked")??;
+    }
+
+    let failed = poller.await.context("poller task panicked")??;
+    let cycle_id = txwatch_poller::last_cycle_id();
+    info!(failed, cycle_id = %cycle_id, "watch loop stopped");
+    Ok(())
 }

@@ -49,6 +49,64 @@ pub fn horizon_errors_total(status_code: u16) -> u64 {
         .unwrap_or(0)
 }
 
+// ── Transactions URL builder ──────────────────────────────────────────────────
+
+/// Default number of transactions requested per Horizon page.
+pub const DEFAULT_HORIZON_PAGE_SIZE: u32 = 200;
+
+/// Minimum accepted `horizon_page_size` value.
+pub const MIN_HORIZON_PAGE_SIZE: u32 = 50;
+
+/// Maximum accepted `horizon_page_size` value.
+pub const MAX_HORIZON_PAGE_SIZE: u32 = 200;
+
+/// Validate a configured Horizon page size, returning a labelled error when it
+/// falls outside the supported range.
+pub fn validate_horizon_page_size(page_size: u32) -> Result<u32> {
+    if !(MIN_HORIZON_PAGE_SIZE..=MAX_HORIZON_PAGE_SIZE).contains(&page_size) {
+        anyhow::bail!(
+            "horizon_page_size must be between {} and {}, got {}",
+            MIN_HORIZON_PAGE_SIZE,
+            MAX_HORIZON_PAGE_SIZE,
+            page_size
+        );
+    }
+    Ok(page_size)
+}
+
+/// Build the Horizon transactions URL for the given base URL, optional cursor
+/// and page size. This is the single place where the `limit` and
+/// `join=operations` query parameters are constructed.
+pub fn build_transactions_url(base_url: &str, cursor: Option<&str>, page_size: u32) -> String {
+    let base = base_url.trim_end_matches('/');
+    let mut url = format!(
+        "{}/transactions?limit={}&join=operations",
+        base, page_size
+    );
+    if let Some(cursor) = cursor {
+        url.push_str("&cursor=");
+        url.push_str(cursor);
+    }
+    url
+}
+
+/// Fetch a single page of transactions from Horizon, counting non-success
+/// HTTP status responses in `txwatch_horizon_errors_total`.
+pub fn fetch_page<C: HorizonClient>(
+    client: &C,
+    cursor: Option<&str>,
+) -> Result<TransactionPage> {
+    match client.fetch_transactions(cursor) {
+        Ok(page) => Ok(page),
+        Err(err) => {
+            if let Some(status) = err.downcast_ref::<HorizonStatusError>() {
+                record_horizon_error(status.status_code);
+            }
+            Err(err)
+        }
+    }
+}
+
 /// Error carrying the HTTP status code returned by Horizon.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HorizonStatusError {
@@ -104,5 +162,129 @@ mod tests {
     fn resolve_ignores_blank_override() {
         let resolved = resolve_horizon_url(Some("   "), "https://horizon-testnet.stellar.org");
         assert_eq!(resolved, "https://horizon-testnet.stellar.org");
+    }
+
+    #[test]
+    fn build_transactions_url_reflects_configured_page_size() {
+        let url = build_transactions_url(
+            "https://horizon-testnet.stellar.org",
+            None,
+            75,
+        );
+        assert_eq!(
+            url,
+            "https://horizon-testnet.stellar.org/transactions?limit=75&join=operations"
+        );
+    }
+
+    #[test]
+    fn build_transactions_url_includes_cursor_and_strips_trailing_slash() {
+        let url = build_transactions_url(
+            "https://horizon-testnet.stellar.org/",
+            Some("cursor-abc"),
+            50,
+        );
+        assert_eq!(
+            url,
+            "https://horizon-testnet.stellar.org/transactions?limit=50&join=operations&cursor=cursor-abc"
+        );
+    }
+
+    #[test]
+    fn validate_horizon_page_size_accepts_range_bounds() {
+        assert_eq!(validate_horizon_page_size(50).unwrap(), 50);
+        assert_eq!(validate_horizon_page_size(200).unwrap(), 200);
+    }
+
+    #[test]
+    fn validate_horizon_page_size_rejects_out_of_range() {
+        let too_small = validate_horizon_page_size(49).unwrap_err().to_string();
+        assert!(
+            too_small.contains("horizon_page_size"),
+            "error should be labelled: {too_small}"
+        );
+        let too_large = validate_horizon_page_size(201).unwrap_err().to_string();
+        assert!(
+            too_large.contains("horizon_page_size"),
+            "error should be labelled: {too_large}"
+        );
+    }
+
+    struct TwoPageHorizon {
+        pages: std::cell::RefCell<Vec<TransactionPage>>,
+        cursors: std::cell::RefCell<Vec<Option<String>>>,
+    }
+
+    impl HorizonClient for TwoPageHorizon {
+        fn fetch_transactions(&self, cursor: Option<&str>) -> Result<TransactionPage> {
+            self.cursors.borrow_mut().push(cursor.map(|c| c.to_string()));
+            let mut pages = self.pages.borrow_mut();
+            if pages.is_empty() {
+                Ok(empty_page())
+            } else {
+                Ok(pages.remove(0))
+            }
+        }
+    }
+
+    fn page_of(n: usize, prefix: &str) -> TransactionPage {
+        TransactionPage {
+            embedded: EmbeddedRecords {
+                records: (0..n)
+                    .map(|i| TransactionRecord {
+                        id: format!("{prefix}-{i}"),
+                        paging_token: format!("{prefix}-token-{i}"),
+                    })
+                    .collect(),
+            },
+        }
+    }
+
+    #[test]
+    fn pagination_follows_cursor_at_configured_page_size() {
+        let page_size = 50u32;
+        let client = TwoPageHorizon {
+            pages: std::cell::RefCell::new(vec![
+                page_of(page_size as usize, "p1"),
+                page_of(3, "p2"),
+            ]),
+            cursors: std::cell::RefCell::new(Vec::new()),
+        };
+
+        let first = poll_contract(&client, None).expect("first poll should succeed");
+        assert_eq!(first.transactions, page_size as usize);
+        let cursor = first.cursor.clone().expect("cursor should advance");
+
+        let second = poll_contract(&client, Some(&cursor)).expect("second poll should succeed");
+        assert_eq!(second.transactions, 3);
+        assert_eq!(
+            client.cursors.borrow().as_slice(),
+            &[None, Some(cursor.clone())]
+        );
+
+        let url = build_transactions_url(
+            "https://horizon-testnet.stellar.org",
+            Some(&cursor),
+            page_size,
+        );
+        assert!(url.contains(&format!("limit={page_size}")));
+    }
+
+    #[test]
+    fn transaction_with_ops_deserialises_source_account() {
+        // `source_account` lives on `HorizonTransaction` and must survive the
+        // `#[serde(flatten)]` in `HorizonTransactionWithOps`.
+        let json = r#"{
+            "id": "abc",
+            "hash": "deadbeef",
+            "source_account": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+            "successful": true,
+            "operations": []
+        }"#;
+        let parsed: HorizonTransactionWithOps = serde_json::from_str(json).unwrap();
+        assert_eq!(
+            parsed.tx.source_account.as_deref(),
+            Some("GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF")
+        );
     }
 }
