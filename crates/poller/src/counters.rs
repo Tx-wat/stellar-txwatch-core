@@ -83,4 +83,130 @@ impl Counters {
         map.clear();
         out
     }
+
+    /// Snapshot the per-contract interval counters without resetting them.
+    pub(crate) fn snapshot_interval_per_contract(
+        &self,
+        labels: &[String],
+    ) -> Vec<(String, ContractInterval)> {
+        let map = self
+            .interval_per_contract
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        labels
+            .iter()
+            .map(|label| {
+                let interval = map.get(label).copied().unwrap_or_default();
+                (label.clone(), interval)
+            })
+            .collect()
+    }
+}
+
+impl ContractInterval {
+    /// True when the contract saw no activity at all during the interval.
+    pub(crate) fn is_idle(&self) -> bool {
+        self.transactions == 0 && self.alerts == 0 && self.rule_evaluated == 0
+    }
+
+    /// Format this contract's interval counters as a single summary line body.
+    pub(crate) fn format_line(&self, label: &str) -> String {
+        let ratio = match self.evaluated_matched_ratio() {
+            Some(r) => format!("{:.2}", r),
+            None => "n/a".to_string(),
+        };
+        format!(
+            "contract={} txs={} alerts={} rule_evaluated={} rule_matched={} matched_ratio={}",
+            label,
+            self.transactions,
+            self.alerts,
+            self.rule_evaluated,
+            self.rule_matched,
+            ratio
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn labels(names: &[&str]) -> Vec<String> {
+        names.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn take_interval_per_contract_preserves_label_order_and_zero_fills() {
+        let counters = Counters::default();
+        counters.record_contract("b", 3, 1);
+        counters.record_contract_rules("b", 10, 4);
+        counters.record_contract("a", 5, 2);
+
+        let out = counters.take_interval_per_contract(&labels(&["a", "idle", "b"]));
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].0, "a");
+        assert_eq!(out[1].0, "idle");
+        assert_eq!(out[2].0, "b");
+
+        assert_eq!(out[0].1.transactions, 5);
+        assert_eq!(out[0].1.alerts, 2);
+        assert_eq!(out[0].1.rule_evaluated, 0);
+
+        assert!(out[1].1.is_idle());
+
+        assert_eq!(out[2].1.transactions, 3);
+        assert_eq!(out[2].1.alerts, 1);
+        assert_eq!(out[2].1.rule_evaluated, 10);
+        assert_eq!(out[2].1.rule_matched, 4);
+        assert_eq!(out[2].1.evaluated_matched_ratio(), Some(0.4));
+    }
+
+    #[test]
+    fn take_interval_per_contract_resets_counters() {
+        let counters = Counters::default();
+        counters.record_contract("a", 5, 2);
+        counters.record_contract_rules("a", 10, 4);
+
+        let first = counters.take_interval_per_contract(&labels(&["a"]));
+        assert_eq!(first[0].1.transactions, 5);
+
+        let second = counters.take_interval_per_contract(&labels(&["a"]));
+        assert_eq!(second[0].1.transactions, 0);
+        assert_eq!(second[0].1.alerts, 0);
+        assert_eq!(second[0].1.rule_evaluated, 0);
+        assert_eq!(second[0].1.rule_matched, 0);
+        assert!(second[0].1.is_idle());
+    }
+
+    #[test]
+    fn snapshot_interval_per_contract_does_not_reset() {
+        let counters = Counters::default();
+        counters.record_contract("a", 7, 1);
+
+        let snap = counters.snapshot_interval_per_contract(&labels(&["a"]));
+        assert_eq!(snap[0].1.transactions, 7);
+
+        let taken = counters.take_interval_per_contract(&labels(&["a"]));
+        assert_eq!(taken[0].1.transactions, 7);
+    }
+
+    #[test]
+    fn contract_interval_format_line_includes_fields() {
+        let interval = ContractInterval {
+            transactions: 4,
+            alerts: 2,
+            rule_evaluated: 8,
+            rule_matched: 6,
+        };
+        let line = interval.format_line("my-contract");
+        assert!(line.contains("contract=my-contract"));
+        assert!(line.contains("txs=4"));
+        assert!(line.contains("alerts=2"));
+        assert!(line.contains("rule_evaluated=8"));
+        assert!(line.contains("rule_matched=6"));
+        assert!(line.contains("matched_ratio=0.75"));
+
+        let idle = ContractInterval::default();
+        assert!(idle.format_line("idle").contains("matched_ratio=n/a"));
+    }
 }

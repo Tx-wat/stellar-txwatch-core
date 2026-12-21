@@ -84,6 +84,58 @@ fn schema_preserves_optional_fields_defaults_and_skipped_fields() {
 }
 
 #[test]
+fn schema_documents_contracts_dir_and_https_webhook_options() {
+    let schema = schema();
+    let properties = schema["properties"]
+        .as_object()
+        .expect("AppConfig should have properties");
+
+    assert!(
+        properties.contains_key("contracts_dir"),
+        "schema should document the optional contracts_dir knob"
+    );
+    assert!(
+        !required_fields(&schema).contains("contracts_dir"),
+        "contracts_dir should be optional"
+    );
+    assert_eq!(schema["properties"]["contracts_dir"]["type"], "string");
+
+    assert!(
+        properties.contains_key("require_https_webhooks"),
+        "schema should document the global require_https_webhooks flag"
+    );
+    assert!(
+        !required_fields(&schema).contains("require_https_webhooks"),
+        "require_https_webhooks should be optional"
+    );
+    assert_eq!(
+        schema["properties"]["require_https_webhooks"]["type"],
+        "boolean"
+    );
+    assert_eq!(
+        schema["properties"]["require_https_webhooks"]["default"],
+        false
+    );
+
+    let contract = &schema["definitions"]["WatchedContract"];
+    let contract_properties = contract["properties"]
+        .as_object()
+        .expect("contract should have properties");
+    assert!(
+        contract_properties.contains_key("webhook_require_https"),
+        "schema should document the per-contract webhook_require_https override"
+    );
+    assert!(
+        !required_fields(contract).contains("webhook_require_https"),
+        "webhook_require_https should be optional"
+    );
+    assert_eq!(
+        contract_properties["webhook_require_https"]["type"],
+        "boolean"
+    );
+}
+
+#[test]
 fn schema_uses_serde_network_names() {
     let schema = schema();
     let values = schema["definitions"]["Network"]["enum"]
@@ -253,6 +305,45 @@ fn schema_is_byte_identical_across_feature_extremes() {
         "Schema export diverged between --no-default-features and --all-features builds. \
          Schema-related paths must be gated identically across features so `txwatch schema` \
          output is deterministic regardless of build mode."
+    );
+}
+
+#[test]
+fn schema_marks_webhook_secret_as_write_only_with_env_interpolation_guidance() {
+    let schema = schema();
+    let secret = &schema["definitions"]["WatchedContract"]["properties"]["webhook_secret"];
+
+    assert_eq!(
+        secret["type"], "string",
+        "webhook_secret should remain a string property"
+    );
+    assert_eq!(
+        secret["writeOnly"], true,
+        "webhook_secret must be annotated as write-only so schema consumers never display it"
+    );
+    assert_eq!(
+        secret["x-secret"], true,
+        "webhook_secret must carry the agreed secret annotation"
+    );
+    assert_eq!(
+        secret["format"], "env-interpolation",
+        "webhook_secret format should point at ${{VAR_NAME}} interpolation"
+    );
+
+    let description = secret["description"]
+        .as_str()
+        .expect("webhook_secret should document its secret semantics");
+    assert!(
+        description.contains("${VAR_NAME}"),
+        "webhook_secret description should document ${{VAR_NAME}} interpolation, got: {description}"
+    );
+    assert!(
+        description.to_lowercase().contains("secret"),
+        "webhook_secret description should explain that the value is a secret, got: {description}"
+    );
+    assert!(
+        secret.get("examples").is_none(),
+        "webhook_secret must not document example values that could look like real secrets"
     );
 }
 
