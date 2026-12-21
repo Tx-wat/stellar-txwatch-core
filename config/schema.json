@@ -29,6 +29,24 @@
         "null"
       ]
     },
+    "dead_letter_file": {
+      "description": "Optional path to a JSONL dead-letter file for webhook deliveries that permanently failed after exhausting retries (Issue #634). Each line records the payload, target URL, contract id, first attempt timestamp, attempt count and last error so entries can be replayed with `txwatch replay-dead-letter`. Default: disabled (null).",
+      "default": null,
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "dead_letter_max_bytes": {
+      "description": "Maximum size in bytes of the dead-letter file before it is rotated/truncated (Issue #634). Rotation is logged. Default: 10485760 (10 MiB).",
+      "default": 10485760,
+      "type": [
+        "integer",
+        "null"
+      ],
+      "format": "uint64",
+      "minimum": 0.0
+    },
     "horizon_startup_check": {
       "description": "Run an optional Horizon connectivity probe at startup (Issue #380). Warn-only: a failed probe never aborts the poller. Default: false.",
       "default": false,
@@ -95,6 +113,13 @@
           "$ref": "#/definitions/AlertRule"
         }
       }
+    },
+    "sse_replay_buffer_size": {
+      "description": "Maximum number of recent SSE events retained in the in-memory replay ring buffer (Issue #637). Reconnecting clients that send a `Last-Event-ID` header are replayed buffered events with higher ids before switching to live delivery. Set to 0 to disable replay. Default: 1024.",
+      "default": 1024,
+      "type": "integer",
+      "format": "uint",
+      "minimum": 0.0
     },
     "webhook_timeout_seconds": {
       "description": "Webhook delivery timeout in seconds (Issue #462). Applies to every contract unless overridden by a contract's own `webhook_timeout_seconds`. Defaults to 15 seconds for backward compatibility.",
@@ -170,12 +195,28 @@
           }
         },
         {
-          "description": "Fires when a transfer of at least the threshold occurs. Specify either `threshold_stroops` (raw stroops) or `threshold_xlm` (whole XLM, converted to stroops during validation); the two are mutually exclusive.",
+          "description": "Fires when a transfer of at least the threshold occurs. Specify either `threshold_stroops` (raw stroops) or `threshold_xlm` (whole XLM, converted to stroops during validation); the two are mutually exclusive. When `asset_code` is set, the threshold is evaluated against the summed amount of that asset instead of native XLM (Issue #630).",
           "type": "object",
           "required": [
             "type"
           ],
           "properties": {
+            "asset_code": {
+              "description": "Optional asset code (e.g. `USDC`) to evaluate the threshold against instead of native XLM (Issue #630).",
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "asset_issuer": {
+              "description": "Optional issuer account id disambiguating `asset_code` (Issue #630).",
+              "default": null,
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "threshold_stroops": {
               "default": null,
               "type": [
@@ -536,11 +577,15 @@
           }
         },
         "webhook_secret": {
-          "description": "Optional secret sent as X-TxWatch-Secret header on every webhook POST. Supports `${ENV_VAR}` interpolation (e.g. `webhook_secret = \"${MY_SECRET}\"`).",
+          "description": "Optional secret sent as X-TxWatch-Secret header on every webhook POST. SECRET / WRITE-ONLY: this value must never be displayed, logged, or echoed back by schema consumers. Load it via environment interpolation instead of inlining a literal, e.g. `webhook_secret = \"${MY_SECRET}\"`.",
           "type": [
             "string",
             "null"
-          ]
+          ],
+          "format": "env-interpolated-secret",
+          "writeOnly": true,
+          "x-secret": true,
+          "x-env-interpolation": "${VAR_NAME}"
         },
         "webhook_timeout_seconds": {
           "description": "Per-contract webhook delivery timeout in seconds (Issue #462). Unset means the global `webhook_timeout_seconds` applies.",
