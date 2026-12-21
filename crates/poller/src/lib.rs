@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashMap,
+    future::Future,
     sync::atomic::Ordering,
     sync::Arc,
     time::{Duration, Instant},
@@ -17,7 +18,10 @@ use std::fs;
 use tokio::sync::{oneshot, watch};
 use tracing::{debug, error, info, warn};
 use txwatch_config::{AppConfig, WatchedContract};
-use txwatch_notifier::{build_tls_client, send_webhook_with_headers};
+use txwatch_notifier::{
+    build_client_with_settings, build_tls_client_with_settings, send_webhook_with_headers,
+    HttpClientSettings,
+};
 use txwatch_rules::{evaluate, EnrichedTransaction, HorizonTransaction};
 
 // ── Circuit breaker ───────────────────────────────────────────────────────────
@@ -101,17 +105,6 @@ pub mod metrics;
 pub use metrics::serve_metrics;
 
 // ── Horizon response shapes ───────────────────────────────────────────────────
-
-/// Horizon operation record — we only need the fields relevant to Soroban.
-#[derive(Deserialize)]
-struct HorizonOperation {
-    #[serde(rename = "type")]
-    op_type: String,
-    /// Present on `invoke_host_function` operations.
-    function: Option<String>,
-    /// Present on `payment` operations (string, e.g. "1000.0000000").
-    amount: Option<String>,
-}
 
 /// A Horizon transaction record that may include inline operations via `join=operations`.
 /// The transaction fields come from `txwatch_rules::HorizonTransaction`; only `operations` is added here.
@@ -437,6 +430,8 @@ async fn run_internal(
     from_beginning: bool,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
+    let webhook_dns_overrides = txwatch_config::resolve_webhook_hosts(&cfg.contracts)?;
+    let client = build_http_client_with_overrides(&cfg, &webhook_dns_overrides)?;
     let client = build_http_client(&cfg)?;
     let page_size = resolve_horizon_page_size(&cfg)?;
 
@@ -547,12 +542,17 @@ async fn run_internal(
     // Contracts with `[contracts.tls]` deliver webhooks through a dedicated client,
     // so their client certificate is never presented to Horizon.
     let mut webhook_clients: HashMap<String, Client> = HashMap::new();
+    let mut webhook_settings = HttpClientSettings::default();
+    webhook_settings.dns_overrides = webhook_dns_overrides;
     for contract in cfg.contracts.iter().filter(|c| !c.enabled) {
         info!(contract = %contract.label, "contract disabled (enabled = false) — skipping");
     }
     for contract in &cfg.contracts {
         if let Some(tls) = &contract.tls {
-            webhook_clients.insert(contract.label.clone(), build_tls_client(tls)?);
+            webhook_clients.insert(
+                contract.label.clone(),
+                build_tls_client_with_settings(tls, &webhook_settings)?,
+            );
         }
     }
 
@@ -624,10 +624,31 @@ async fn poll_cycle(
         let counters  = Arc::clone(counters);
         let semaphore = Arc::clone(&semaphore);
         let cursor    = cursors.get(&contract.contract_id).cloned();
-        let mut local_cooldowns = alert_cooldowns
+        let local_cooldowns = alert_cooldowns
             .get(&contract.contract_id)
             .cloned()
             .unwrap_or_default();
+        set.spawn(dispatch_contract_poll(
+            client,
+            contract,
+            cursor,
+            local_cooldowns,
+            counters,
+            dry_run,
+            semaphore,
+            |client, contract, mut local, mut cooldowns, dry_run| async move {
+                let result = poll_contract_with_cooldowns(
+                    &client,
+                    &client,
+                    &contract,
+                    &mut local,
+                    &mut cooldowns,
+                    dry_run,
+                )
+                .await;
+                (result, local, cooldowns)
+            },
+        ));
         set.spawn(async move {
             let _permit = semaphore.acquire_owned().await.ok();
             let mut local: HashMap<String, String> = HashMap::new();
@@ -683,22 +704,147 @@ async fn poll_cycle(
 
     while let Some(joined) = set.join_next().await {
         match joined {
-            Ok((contract_id, label, ok, local, local_cooldowns)) => {
-                cursors.extend(local);
-                alert_cooldowns.insert(contract_id.clone(), local_cooldowns);
-                let breaker = breakers.entry(contract_id).or_default();
-                if ok {
-                    if breaker.record_success() {
+            Ok(outcome) => {
+                let (label, transition) =
+                    merge_contract_outcome(outcome, cursors, alert_cooldowns, breakers);
+                match transition {
+                    CircuitBreakerTransition::Recovered => {
                         warn!(contract = %label, "circuit breaker recovered — resuming polling");
                     }
-                } else if breaker.record_failure() {
-                    warn!(contract = %label, "circuit breaker opened after consecutive Horizon failures — backing off");
-                    #[cfg(feature = "metrics")]
-                    metrics::inc_circuit_breaker_open();
+                    CircuitBreakerTransition::Opened => {
+                        warn!(contract = %label, "circuit breaker opened after consecutive Horizon failures — backing off");
+                    }
+                    CircuitBreakerTransition::Unchanged => {}
                 }
             }
             Err(e) => error!(error = ?e, "contract polling task panicked"),
         }
+    }
+}
+
+type ContractCursorMap = HashMap<String, String>;
+type ContractDispatchState = (Result<(u64, u64, u64)>, ContractCursorMap, AlertCooldowns);
+
+struct ContractPollOutcome {
+    contract_id: String,
+    label: String,
+    succeeded: bool,
+    cursor_updates: ContractCursorMap,
+    cooldowns: AlertCooldowns,
+}
+
+async fn dispatch_contract_poll<F, Fut>(
+    client: Client,
+    contract: WatchedContract,
+    cursor: Option<String>,
+    cooldowns: AlertCooldowns,
+    counters: Arc<Counters>,
+    dry_run: bool,
+    semaphore: Arc<tokio::sync::Semaphore>,
+    dispatch: F,
+) -> ContractPollOutcome
+where
+    F: FnOnce(Client, WatchedContract, ContractCursorMap, AlertCooldowns, bool) -> Fut,
+    Fut: Future<Output = ContractDispatchState>,
+{
+    let _permit = semaphore.acquire_owned().await.ok();
+    let mut local = HashMap::new();
+    if let Some(cursor) = cursor {
+        local.insert(contract.contract_id.clone(), cursor);
+    }
+
+    let contract_id = contract.contract_id.clone();
+    let label = contract.label.clone();
+    let (result, cursor_updates, cooldowns) =
+        dispatch(client, contract, local, cooldowns, dry_run).await;
+
+    match &result {
+        Ok((transactions, alerts, suppressed)) => {
+            counters
+                .interval_suppressed
+                .fetch_add(*suppressed, Ordering::Relaxed);
+            counters
+                .transactions
+                .fetch_add(*transactions, Ordering::Relaxed);
+            counters.alerts.fetch_add(*alerts, Ordering::Relaxed);
+            counters
+                .interval_transactions
+                .fetch_add(*transactions, Ordering::Relaxed);
+            counters
+                .interval_alerts
+                .fetch_add(*alerts, Ordering::Relaxed);
+            counters.record_contract(&label, *transactions, *alerts);
+            #[cfg(feature = "metrics")]
+            {
+                metrics::inc_transactions(*transactions);
+                metrics::inc_alerts(*alerts);
+            }
+        }
+        Err(error) => error!(contract = %label, error = %error, "contract polling task failed"),
+    }
+
+    ContractPollOutcome {
+        contract_id,
+        label,
+        succeeded: result.is_ok(),
+        cursor_updates,
+        cooldowns,
+    }
+}
+
+enum CircuitBreakerTransition {
+    Recovered,
+    Opened,
+    Unchanged,
+}
+
+fn merge_contract_outcome(
+    outcome: ContractPollOutcome,
+    cursors: &mut ContractCursorMap,
+    alert_cooldowns: &mut HashMap<String, AlertCooldowns>,
+    breakers: &mut HashMap<String, CircuitBreaker>,
+) -> (String, CircuitBreakerTransition) {
+    cursors.extend(outcome.cursor_updates);
+    alert_cooldowns.insert(outcome.contract_id.clone(), outcome.cooldowns);
+
+    let breaker = breakers.entry(outcome.contract_id).or_default();
+    let transition = if outcome.succeeded {
+        if breaker.record_success() {
+            CircuitBreakerTransition::Recovered
+        } else {
+            CircuitBreakerTransition::Unchanged
+        }
+    } else if breaker.record_failure() {
+        #[cfg(feature = "metrics")]
+        metrics::inc_circuit_breaker_open();
+        CircuitBreakerTransition::Opened
+    } else {
+        CircuitBreakerTransition::Unchanged
+    };
+
+    (outcome.label, transition)
+}
+
+#[cfg(test)]
+mod poll_cycle_outcome_tests {
+    use super::*;
+
+    #[test]
+    fn task_cursor_update_overrides_stale_cycle_entry() {
+        let mut cursors = HashMap::from([("contract-1".into(), "stale".into())]);
+        let mut cooldowns = HashMap::new();
+        let mut breakers = HashMap::new();
+        let outcome = ContractPollOutcome {
+            contract_id: "contract-1".into(),
+            label: "Contract 1".into(),
+            succeeded: true,
+            cursor_updates: HashMap::from([("contract-1".into(), "fresh".into())]),
+            cooldowns: AlertCooldowns::default(),
+        };
+
+        merge_contract_outcome(outcome, &mut cursors, &mut cooldowns, &mut breakers);
+
+        assert_eq!(cursors.get("contract-1").map(String::as_str), Some("fresh"));
     }
 }
 
@@ -871,6 +1017,14 @@ pub async fn run_once(cfg: AppConfig, dry_run: bool) -> Result<usize> {
 }
 
 fn build_http_client(cfg: &AppConfig) -> Result<Client> {
+    let dns_overrides = txwatch_config::resolve_webhook_hosts(&cfg.contracts)?;
+    build_http_client_with_overrides(cfg, &dns_overrides)
+}
+
+fn build_http_client_with_overrides(
+    cfg: &AppConfig,
+    dns_overrides: &HashMap<String, Vec<std::net::SocketAddr>>,
+) -> Result<Client> {
     let max_idle       = cfg.http_pool_max_idle_per_host.unwrap_or(10);
     let keepalive_secs = cfg.http_tcp_keepalive_secs.unwrap_or(30);
     let user_agent     = cfg
@@ -878,11 +1032,17 @@ fn build_http_client(cfg: &AppConfig) -> Result<Client> {
         .as_deref()
         .unwrap_or(concat!("txwatch/", env!("CARGO_PKG_VERSION")));
 
-    Client::builder()
+    let mut builder = Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .user_agent(user_agent)
         .timeout(Duration::from_secs(15))
         .pool_max_idle_per_host(max_idle)
-        .tcp_keepalive(Some(Duration::from_secs(keepalive_secs)))
+        .tcp_keepalive(Some(Duration::from_secs(keepalive_secs)));
+    for (domain, addresses) in dns_overrides {
+        builder = builder.resolve_to_addrs(domain, addresses);
+    }
+
+    builder
         .build()
         .context("failed to build HTTP client")
 }
@@ -1004,10 +1164,16 @@ async fn poll_contract_with_cooldowns(
     let webhook_client = if contract.webhook_headers.is_empty() {
         webhook_client
     } else {
-        // Arbitrary credentials must never be forwarded to a redirect target.
+        // Build a credential-isolated client with the same validated DNS pin.
+        let dns_overrides =
+            txwatch_config::resolve_webhook_hosts(std::slice::from_ref(contract))?;
+        let settings = HttpClientSettings {
+            dns_overrides,
+            ..HttpClientSettings::default()
+        };
         protected_client = match &contract.tls {
-            Some(tls) => build_tls_client(tls)?,
-            None => txwatch_notifier::build_client()?,
+            Some(tls) => build_tls_client_with_settings(tls, &settings)?,
+            None => build_client_with_settings(&settings)?,
         };
         &protected_client
     };
