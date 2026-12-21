@@ -518,6 +518,24 @@ fn validate_json(cfg: &AppConfig) -> serde_json::Value {
             })
         })
         .collect();
+    
+    let env_interpolations: Vec<_> = cfg
+        .collect_env_references()
+        .iter()
+        .map(|(contract_label, field, var_name)| {
+            let status = match AppConfig::resolve_env_reference(var_name) {
+                Ok(()) => "resolved",
+                Err(_) => "unresolved",
+            };
+            serde_json::json!({
+                "contract": contract_label,
+                "field": field,
+                "variable": var_name,
+                "status": status,
+            })
+        })
+        .collect();
+    
     serde_json::json!({
         "valid": true,
         "poll_interval_seconds": cfg.poll_interval_seconds,

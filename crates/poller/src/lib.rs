@@ -100,7 +100,62 @@ impl CircuitBreaker {
     }
 }
 
-/// Per-contract cooldown timestamps, keyed by alert rule type.
+/// Cooldown key composed of contract ID and rule type, ensuring per-contract scoping.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CooldownKey {
+    contract_id: String,
+    rule_type: String,
+}
+
+/// Token-bucket rate limiter for per-contract, per-minute alert delivery ceiling.
+/// Bounded bucket initialized to max capacity, refills linearly over time.
+#[derive(Clone)]
+struct AlertRateLimiter {
+    capacity: f64,
+    refill_per_sec: f64,
+    tokens: f64,
+    last_refill: Instant,
+}
+
+impl AlertRateLimiter {
+    fn new(max_alerts_per_minute: u32) -> Self {
+        let capacity = max_alerts_per_minute as f64;
+        Self {
+            capacity,
+            refill_per_sec: capacity / 60.0,
+            tokens: capacity,
+            last_refill: Instant::now(),
+        }
+    }
+
+    /// Refill based on elapsed time, then try to consume one token.
+    /// Returns `true` if an alert may be sent.
+    fn try_acquire(&mut self) -> bool {
+        self.try_acquire_at(Instant::now())
+    }
+
+    /// Testable variant of [`try_acquire`] with an explicit "now".
+    fn try_acquire_at(&mut self, now: Instant) -> bool {
+        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
+        if elapsed > 0.0 {
+            self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
+            self.last_refill = now;
+        }
+        if self.tokens >= 1.0 {
+            self.tokens -= 1.0;
+            true
+        } else {
+            false
+        }
+    }
+}
+
+/// Per-contract rate limiter map, keyed by contract label. Contracts without a
+/// configured `max_alerts_per_minute` are absent from the map (unlimited).
+type AlertRateLimiters = HashMap<String, AlertRateLimiter>;
+
+/// Per-contract cooldown timestamps, keyed by rule type.
+/// Note: Contracts do not share cooldown entries; each contract has its own AlertCooldowns.
 #[derive(Clone, Default)]
 struct AlertCooldowns {
     last_alert_by_rule: HashMap<String, Instant>,
@@ -544,6 +599,7 @@ async fn run_internal(
     let n_disabled    = n_contracts - n_enabled;
     let mut breakers: HashMap<String, CircuitBreaker> = HashMap::new();
     let mut alert_cooldowns: HashMap<String, AlertCooldowns> = HashMap::new();
+    let mut rate_limiters: AlertRateLimiters = HashMap::new();
 
     let summary = startup_summary_fields(&cfg);
 
@@ -779,6 +835,7 @@ async fn poll_cycle(
                 &contract,
                 &mut local,
                 &mut local_cooldowns,
+                &mut local_rate_limiter,
                 dry_run,
                 page_size,
                 &cycle_id,
@@ -817,6 +874,7 @@ async fn poll_cycle(
                 result.is_ok(),
                 local,
                 local_cooldowns,
+                local_rate_limiter,
             )
         });
     }
@@ -1256,7 +1314,7 @@ fn enrich_transaction(
     })
 }
 
-/// Poll a contract once with fresh cooldown state. The long-running poll loop
+/// Poll a contract once with fresh cooldown and rate limit state. The long-running poll loop
 /// calls `poll_contract_with_cooldowns` with state retained between cycles.
 async fn poll_contract(
     client: &Client,
@@ -1295,6 +1353,7 @@ async fn poll_contract_with_cycle_id(
         contract,
         cursors,
         &mut AlertCooldowns::default(),
+        &mut limiter,
         dry_run,
         page_size,
         cycle_id,
@@ -1326,6 +1385,7 @@ async fn poll_contract_with_cooldowns(
     contract:       &WatchedContract,
     cursors:        &mut HashMap<String, String>,
     cooldowns:      &mut AlertCooldowns,
+    rate_limiter:   &mut Option<AlertRateLimiter>,
     dry_run:        bool,
     page_size:      usize,
     cycle_id:       &str,
@@ -2315,6 +2375,7 @@ mod tests {
             &contract,
             &mut cursors,
             &mut cooldowns,
+            &mut rate_limiter,
             false,
             DEFAULT_HORIZON_PAGE_SIZE,
         )
@@ -2334,6 +2395,75 @@ mod tests {
             1.0,
             "suppression must increment txwatch_alerts_suppressed_total with the contract label"
         );
+    }
+
+    #[tokio::test]
+    async fn poll_respects_per_minute_rate_limit() {
+        // Issue #722: max_alerts_per_minute should enforce a ceiling on deliveries.
+        let server = MockServer::start().await;
+        let records: Vec<serde_json::Value> = (1..=4)
+            .map(|i| {
+                serde_json::json!({
+                    "hash": format!("ratelimittx{i}"),
+                    "created_at": "2024-06-01T10:00:00Z",
+                    "successful": true,
+                    "paging_token": format!("{i}"),
+                    "operations": [{ "type": "invoke_host_function", "function": "execute" }]
+                })
+            })
+            .collect();
+        Mock::given(method("GET"))
+            .and(path_regex("/accounts/.*/transactions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(
+                serde_json::json!({ "_embedded": { "records": records } }),
+            ))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path_regex("/accounts/.*/transactions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(empty_page()))
+            .mount(&server)
+            .await;
+
+        let receiver = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(2)  // Rate limit set to 2 per minute
+            .mount(&receiver)
+            .await;
+
+        let client = Client::new();
+        let mut contract = make_contract(
+            "ratelimited",
+            CONTRACT_ID,
+            Network::Testnet,
+            &format!("{}/hook", receiver.uri()),
+            vec![AlertRule::FunctionCalled {
+                function_name: "execute".into(),
+            }],
+            Some(server.uri()),
+        );
+        contract.max_alerts_per_minute = Some(2);
+
+        let mut cursors = HashMap::from([(contract.contract_id.clone(), "now".to_string())]);
+        let mut cooldowns = AlertCooldowns::default();
+        let mut rate_limiter = contract.max_alerts_per_minute.map(|m| AlertRateLimiter::new(m as u32));
+        let (txs, alerts, suppressed) = poll_contract_with_cooldowns(
+            &client,
+            &client,
+            &contract,
+            &mut cursors,
+            &mut cooldowns,
+            &mut rate_limiter,
+            false,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(txs, 4);
+        assert_eq!(alerts, 2, "rate limiter should allow exactly 2 alerts");
+        assert_eq!(suppressed, 2, "extra alerts should be suppressed by rate limit");
     }
 
     #[tokio::test]

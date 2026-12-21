@@ -1724,6 +1724,57 @@ fn resolve_env_interpolation(value: &str) -> Result<String> {
     Ok(value.to_owned())
 }
 
+
+/// Extract environment variable references from a value without attempting resolution.
+/// Returns `Some(var_name)` if the value is exactly `${VAR_NAME}`, otherwise `None`.
+fn extract_env_reference(value: &str) -> Option<String> {
+    if let Some(var_name) = value.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        let valid = !var_name.is_empty()
+            && var_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if valid {
+            return Some(var_name.to_string());
+        }
+    }
+    None
+}
+
+impl AppConfig {
+    /// Collect all environment variable references from the config.
+    /// Returns a list of (contract_label, field_name, var_name) tuples.
+    pub fn collect_env_references(&self) -> Vec<(String, String, String)> {
+        let mut refs = Vec::new();
+        for contract in &self.contracts {
+            if let Some(secret) = &contract.webhook_secret {
+                if let Some(var) = extract_env_reference(secret) {
+                    refs.push((contract.label.clone(), "webhook_secret".to_string(), var));
+                }
+            }
+            for (header_name, value) in &contract.webhook_headers {
+                if let Some(var) = extract_env_reference(value) {
+                    refs.push((
+                        contract.label.clone(),
+                        format!("webhook_header[{}]", header_name),
+                        var,
+                    ));
+                }
+            }
+            if let Some(var) = extract_env_reference(&contract.webhook_url) {
+                refs.push((contract.label.clone(), "webhook_url".to_string(), var));
+            }
+        }
+        refs.sort();
+        refs
+    }
+
+    /// Resolve an environment variable reference, returning `Ok(value)` if it exists
+    /// or `Err(msg)` if it does not (never returns the actual value).
+    pub fn resolve_env_reference(var_name: &str) -> Result<(), String> {
+        std::env::var(var_name)
+            .map(|_| ())
+            .map_err(|_| format!("env var '{}' is not set", var_name))
+    }
+}
+
 impl AppConfig {
     /// Generate a JSON Schema for the configuration's deserialized structure.
     /// Runtime checks such as file existence and cross-field validation still

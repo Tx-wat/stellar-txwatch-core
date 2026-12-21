@@ -368,48 +368,6 @@ impl IdleTracker {
 /// Capacity is `max_alerts_per_minute`; tokens refill continuously at
 /// `max_alerts_per_minute / 60` per second. State persists across poll cycles.
 pub(crate) struct AlertRateLimiter {
-    capacity: f64,
-    refill_per_sec: f64,
-    tokens: f64,
-    last_refill: Instant,
-}
-
-impl AlertRateLimiter {
-    pub(crate) fn new(max_alerts_per_minute: u32) -> Self {
-        let capacity = max_alerts_per_minute as f64;
-        Self {
-            capacity,
-            refill_per_sec: capacity / 60.0,
-            tokens: capacity,
-            last_refill: Instant::now(),
-        }
-    }
-
-    /// Refill based on elapsed time, then try to consume one token.
-    /// Returns `true` if an alert may be sent.
-    pub(crate) fn try_acquire(&mut self) -> bool {
-        self.try_acquire_at(Instant::now())
-    }
-
-    /// Testable variant of [`try_acquire`] with an explicit "now".
-    pub(crate) fn try_acquire_at(&mut self, now: Instant) -> bool {
-        let elapsed = now.saturating_duration_since(self.last_refill).as_secs_f64();
-        if elapsed > 0.0 {
-            self.tokens = (self.tokens + elapsed * self.refill_per_sec).min(self.capacity);
-            self.last_refill = now;
-        }
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
-            true
-        } else {
-            false
-        }
-    }
-}
-
-/// Per-contract limiter map, keyed by contract label. Contracts without a
-/// configured `max_alerts_per_minute` are absent from the map (unlimited).
-pub(crate) type AlertRateLimiters = HashMap<String, AlertRateLimiter>;
 
 fn limiter_for<'a>(
     limiters: &'a mut AlertRateLimiters,
