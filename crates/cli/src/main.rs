@@ -660,19 +660,29 @@ fn render_config_defaults_markdown() -> String {
     out
 }
 
-/// Extracts rule variant names documented as `### <Variant>` headings in the
+/// Extracts rule variant names documented as `### \`Variant\`` headings in the
 /// alert rules markdown file.
+///
+/// Only backticked PascalCase headings are treated as rule variants, so
+/// neighbouring documentation sections (for example `### \`network_passphrase\``
+/// or `### \`result_code\` …`) and lowercase SSE event headings do not register
+/// as catalogue entries.
 fn documented_rule_variants(markdown: &str) -> Vec<String> {
     markdown
         .lines()
         .filter_map(|line| {
             let rest = line.strip_prefix("### ")?;
             let name = rest.trim().trim_matches('`').trim();
-            if name.is_empty() {
-                None
-            } else {
-                Some(name.to_string())
-            }
+            let looks_like_variant =
+                !name.is_empty()
+                    && name
+                        .chars()
+                        .enumerate()
+                        .all(|(i, c)| {
+                            c.is_ascii_alphanumeric()
+                                && (i != 0 || c.is_ascii_uppercase())
+                        });
+            looks_like_variant.then(|| name.to_string())
         })
         .collect()
 }
