@@ -83,7 +83,9 @@ where
             .parse::<u32>()
             .map(Some)
             .map_err(|_| serde::de::Error::custom("ledger must be a u32 in string form")),
-        Some(_) => Err(serde::de::Error::custom("ledger must be a number or string")),
+        Some(_) => Err(serde::de::Error::custom(
+            "ledger must be a number or string",
+        )),
     }
 }
 
@@ -425,7 +427,10 @@ pub fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> bool {
         TransactionFailed => !tx.successful,
         InsufficientFunds => !tx.successful && tx.result_code == Some(TX_INSUFFICIENT_BALANCE),
         SorobanInvocation => !tx.function_names.is_empty(),
-        LargeTransfer { threshold_stroops, threshold_xlm } => {
+        LargeTransfer {
+            threshold_stroops,
+            threshold_xlm,
+        } => {
             let amount = tx.amount_stroops.unwrap_or(0);
             match (threshold_stroops, threshold_xlm) {
                 (Some(stroops), _) => amount >= *stroops,
@@ -433,11 +438,13 @@ pub fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> bool {
                 (None, None) => false,
             }
         }
-        FunctionCalled { function_name } => tx
-            .function_names
-            .iter()
-            .any(|name| name == function_name),
-        FunctionCallCount { function_name, min_count } => {
+        FunctionCalled { function_name } => {
+            tx.function_names.iter().any(|name| name == function_name)
+        }
+        FunctionCallCount {
+            function_name,
+            min_count,
+        } => {
             let observed = tx
                 .function_names
                 .iter()
@@ -454,7 +461,10 @@ pub fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> bool {
                 .iter()
                 .any(|name| lowered.contains(&name.to_lowercase()))
         }
-        HighFee { threshold_stroops, threshold_xlm } => {
+        HighFee {
+            threshold_stroops,
+            threshold_xlm,
+        } => {
             let fee = tx.fee_charged_stroops.unwrap_or(0);
             match (threshold_stroops, threshold_xlm) {
                 (Some(stroops), _) => fee >= *stroops,
@@ -462,9 +472,15 @@ pub fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> bool {
                 (None, None) => false,
             }
         }
-        SourceAccountMatch { source_account } => tx.source_account.as_deref() == Some(source_account),
+        SourceAccountMatch { source_account } => {
+            tx.source_account.as_deref() == Some(source_account)
+        }
         MultiSigThreshold { min_signers } => tx.signer_count.unwrap_or(0) > *min_signers,
-        TimeWindow { hours_utc, weekdays, wrap_rule } => {
+        TimeWindow {
+            hours_utc,
+            weekdays,
+            wrap_rule,
+        } => {
             let in_hours = time_window_contains(hours_utc, tx.timestamp);
             let in_days = weekdays_is_empty_or_contains(weekdays, tx.timestamp);
             if !(in_hours && in_days) {
@@ -478,7 +494,10 @@ pub fn eval_rule(rule: &AlertRule, tx: &EnrichedTransaction) -> bool {
                 }
                 Some("SorobanInvocation") => !tx.function_names.is_empty(),
                 Some("LargeTransfer") => eval_rule(
-                    &AlertRule::LargeTransfer { threshold_stroops: Some(1), threshold_xlm: None },
+                    &AlertRule::LargeTransfer {
+                        threshold_stroops: Some(1),
+                        threshold_xlm: None,
+                    },
                     tx,
                 ),
                 Some("AnyTransaction") => true,
@@ -527,9 +546,7 @@ fn weekdays_is_empty_or_contains(weekdays: &[String], timestamp: DateTime<Utc>) 
         chrono::Weekday::Sat => "sat",
         chrono::Weekday::Sun => "sun",
     };
-    weekdays
-        .iter()
-        .any(|weekday| weekday.to_lowercase() == day)
+    weekdays.iter().any(|weekday| weekday.to_lowercase() == day)
 }
 
 // ── Golden contract fixtures (#702) ───────────────────────────────────────────
@@ -545,11 +562,24 @@ pub fn golden_rules_fixture() -> Vec<AlertRule> {
         TransactionFailed,
         InsufficientFunds,
         SorobanInvocation,
-        LargeTransfer { threshold_xlm: Some(10_000), threshold_stroops: None },
-        FunctionCalled { function_name: "withdraw".into() },
-        FunctionCallCount { function_name: "deposit".into(), min_count: 2 },
-        AdminFunctionCalled { function_names: vec!["set_admin".into()] },
-        HighFee { threshold_stroops: Some(100_000), threshold_xlm: None },
+        LargeTransfer {
+            threshold_xlm: Some(10_000),
+            threshold_stroops: None,
+        },
+        FunctionCalled {
+            function_name: "withdraw".into(),
+        },
+        FunctionCallCount {
+            function_name: "deposit".into(),
+            min_count: 2,
+        },
+        AdminFunctionCalled {
+            function_names: vec!["set_admin".into()],
+        },
+        HighFee {
+            threshold_stroops: Some(100_000),
+            threshold_xlm: None,
+        },
         SourceAccountMatch {
             source_account: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".into(),
         },
@@ -559,7 +589,10 @@ pub fn golden_rules_fixture() -> Vec<AlertRule> {
             weekdays: vec!["Mon".into()],
             wrap_rule: None,
         },
-        LedgerSequenceRange { from: 1_000, to: 2_000 },
+        LedgerSequenceRange {
+            from: 1_000,
+            to: 2_000,
+        },
     ]
 }
 
@@ -582,9 +615,7 @@ pub fn golden_transaction_fixture() -> EnrichedTransaction {
         envelope_xdr: Some("fixture-envelope-xdr".into()),
         result_xdr: Some("fixture-result-xdr".into()),
         result_code: Some(TX_INSUFFICIENT_BALANCE),
-        source_account: Some(
-            "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".into(),
-        ),
+        source_account: Some("GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".into()),
         ledger_sequence: Some(123_456),
         signer_count: Some(3),
     }
@@ -669,8 +700,7 @@ mod tests {
         let mut tx = horizon_tx("abc123", true);
         tx.result_xdr = Some(result_xdr_with_code(0));
         let enriched =
-            EnrichedTransaction::from_horizon(tx, vec!["withdraw".into()], Some(1_000))
-                .unwrap();
+            EnrichedTransaction::from_horizon(tx, vec!["withdraw".into()], Some(1_000)).unwrap();
         assert_eq!(enriched.fee_charged_stroops, Some(50_000));
         assert_eq!(enriched.operation_count, Some(2));
         assert_eq!(enriched.ledger_sequence, Some(123_456));
@@ -692,10 +722,9 @@ mod tests {
         let as_number: HorizonTransaction =
             serde_json::from_value(base.clone()).expect("numeric ledger parses");
         assert_eq!(as_number.ledger, Some(123_456));
-        base.as_object_mut().unwrap().insert(
-            "ledger".to_string(),
-            serde_json::json!("123456"),
-        );
+        base.as_object_mut()
+            .unwrap()
+            .insert("ledger".to_string(), serde_json::json!("123456"));
         let as_string: HorizonTransaction =
             serde_json::from_value(base).expect("string ledger parses");
         assert_eq!(as_string.ledger, Some(123_456));
@@ -744,7 +773,12 @@ mod tests {
         let mut tx = make_tx(true);
         tx.signer_count = Some(3);
         assert_eq!(
-            evaluate_fixture(&[AlertRule::MultiSigThreshold { min_signers: 2 }], &tx, false).len(),
+            evaluate_fixture(
+                &[AlertRule::MultiSigThreshold { min_signers: 2 }],
+                &tx,
+                false
+            )
+            .len(),
             1
         );
         tx.signer_count = Some(2);
@@ -769,7 +803,10 @@ mod tests {
         tx.amount_stroops = Some(10_000_000);
         assert_eq!(
             evaluate_fixture(
-                &[AlertRule::LargeTransfer { threshold_xlm: Some(1), threshold_stroops: None }],
+                &[AlertRule::LargeTransfer {
+                    threshold_xlm: Some(1),
+                    threshold_stroops: None
+                }],
                 &tx,
                 false
             )
@@ -778,14 +815,20 @@ mod tests {
             "equality fires for threshold_xlm"
         );
         assert!(evaluate_fixture(
-            &[AlertRule::LargeTransfer { threshold_xlm: Some(2), threshold_stroops: None }],
+            &[AlertRule::LargeTransfer {
+                threshold_xlm: Some(2),
+                threshold_stroops: None
+            }],
             &tx,
             false
         )
         .is_empty());
         assert_eq!(
             evaluate_fixture(
-                &[AlertRule::LargeTransfer { threshold_xlm: None, threshold_stroops: Some(10_000_000) }],
+                &[AlertRule::LargeTransfer {
+                    threshold_xlm: None,
+                    threshold_stroops: Some(10_000_000)
+                }],
                 &tx,
                 false
             )
@@ -800,7 +843,10 @@ mod tests {
         tx.fee_charged_stroops = Some(50_000);
         assert_eq!(
             evaluate_fixture(
-                &[AlertRule::HighFee { threshold_stroops: Some(50_000), threshold_xlm: None }],
+                &[AlertRule::HighFee {
+                    threshold_stroops: Some(50_000),
+                    threshold_xlm: None
+                }],
                 &tx,
                 false
             )
@@ -808,7 +854,10 @@ mod tests {
             1
         );
         assert!(evaluate_fixture(
-            &[AlertRule::HighFee { threshold_stroops: Some(50_001), threshold_xlm: None }],
+            &[AlertRule::HighFee {
+                threshold_stroops: Some(50_001),
+                threshold_xlm: None
+            }],
             &tx,
             false
         )
@@ -821,7 +870,9 @@ mod tests {
         tx.function_names = vec!["withdraw".into(), "Set_Admin".into()];
         assert_eq!(
             evaluate_fixture(
-                &[AlertRule::FunctionCalled { function_name: "withdraw".into() }],
+                &[AlertRule::FunctionCalled {
+                    function_name: "withdraw".into()
+                }],
                 &tx,
                 false
             )
@@ -829,14 +880,18 @@ mod tests {
             1
         );
         assert!(evaluate_fixture(
-            &[AlertRule::FunctionCalled { function_name: "Withdraw".into() }],
+            &[AlertRule::FunctionCalled {
+                function_name: "Withdraw".into()
+            }],
             &tx,
             false
         )
         .is_empty());
         assert_eq!(
             evaluate_fixture(
-                &[AlertRule::AdminFunctionCalled { function_names: vec!["set_admin".into()] }],
+                &[AlertRule::AdminFunctionCalled {
+                    function_names: vec!["set_admin".into()]
+                }],
                 &tx,
                 false
             )
@@ -845,7 +900,10 @@ mod tests {
         );
         assert_eq!(
             evaluate_fixture(
-                &[AlertRule::FunctionCallCount { function_name: "withdraw".into(), min_count: 1 }],
+                &[AlertRule::FunctionCallCount {
+                    function_name: "withdraw".into(),
+                    min_count: 1
+                }],
                 &tx,
                 false
             )
@@ -870,7 +928,9 @@ mod tests {
         let tx = make_tx(true);
         assert_eq!(
             evaluate_fixture(
-                &[AlertRule::SourceAccountMatch { source_account: ACCOUNT.into() }],
+                &[AlertRule::SourceAccountMatch {
+                    source_account: ACCOUNT.into()
+                }],
                 &tx,
                 false
             )
@@ -878,7 +938,9 @@ mod tests {
             1
         );
         assert!(evaluate_fixture(
-            &[AlertRule::SourceAccountMatch { source_account: "GAAA".into() }],
+            &[AlertRule::SourceAccountMatch {
+                source_account: "GAAA".into()
+            }],
             &tx,
             false
         )
@@ -890,20 +952,33 @@ mod tests {
         let mut tx = make_tx(true);
         tx.ledger_sequence = Some(1_500);
         assert_eq!(
-            evaluate_fixture(&[AlertRule::LedgerSequenceRange { from: 1_000, to: 2_000 }], &tx, false)
-                .len(),
+            evaluate_fixture(
+                &[AlertRule::LedgerSequenceRange {
+                    from: 1_000,
+                    to: 2_000
+                }],
+                &tx,
+                false
+            )
+            .len(),
             1
         );
         tx.ledger_sequence = Some(999);
         assert!(evaluate_fixture(
-            &[AlertRule::LedgerSequenceRange { from: 1_000, to: 2_000 }],
+            &[AlertRule::LedgerSequenceRange {
+                from: 1_000,
+                to: 2_000
+            }],
             &tx,
             false
         )
         .is_empty());
         tx.ledger_sequence = None;
         assert!(evaluate_fixture(
-            &[AlertRule::LedgerSequenceRange { from: 0, to: u32::MAX }],
+            &[AlertRule::LedgerSequenceRange {
+                from: 0,
+                to: u32::MAX
+            }],
             &tx,
             false
         )
@@ -1073,7 +1148,14 @@ mod tests {
             include_xdr_refs: false,
         };
         let payload = AlertPayload::new(&ctx, &make_tx(true), &AlertRule::AnyTransaction);
-        assert_eq!(payload.tags.as_ref().and_then(|t| t.get("team")).map(String::as_str), Some("payments"));
+        assert_eq!(
+            payload
+                .tags
+                .as_ref()
+                .and_then(|t| t.get("team"))
+                .map(String::as_str),
+            Some("payments")
+        );
     }
 
     // ── Enrichment extraction ────────────────────────────────────────────────

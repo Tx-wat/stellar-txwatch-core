@@ -1,12 +1,7 @@
 //! Schema generation tests: determinism, committed-snapshot drift detection,
 //! tagged rule variants, and feature-independence of the exported schema.
 
-use std::{
-    collections::BTreeSet,
-    fs,
-    path::PathBuf,
-    process::Command,
-};
+use std::{collections::BTreeSet, fs, path::PathBuf, process::Command};
 
 use serde_json::{json, Value};
 use txwatch_config::{AlertRule, AppConfig, Network};
@@ -80,10 +75,7 @@ fn schema_preserves_optional_fields_defaults_and_skipped_fields() {
         false
     );
     // #703: the XDR-reference knob is optional at both levels and defaults off.
-    assert_eq!(
-        schema["properties"]["include_xdr_refs"]["default"],
-        false
-    );
+    assert_eq!(schema["properties"]["include_xdr_refs"]["default"], false);
 
     let contract = &schema["definitions"]["WatchedContract"];
     let properties = contract["properties"]
@@ -284,8 +276,7 @@ fn schema_documents_rule_templates_and_expansion_target_shape() {
     );
     assert!(!required_fields(&schema).contains("rule_templates"));
     assert_eq!(
-        schema["properties"]["rule_templates"]["type"],
-        "object",
+        schema["properties"]["rule_templates"]["type"], "object",
         "rule_templates should be a named map"
     );
     assert_eq!(

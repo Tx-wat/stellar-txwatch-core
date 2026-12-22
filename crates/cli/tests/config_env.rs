@@ -33,7 +33,11 @@ fn txwatch_config_env_var_is_used_when_flag_is_absent() {
         .output()
         .expect("failed to run txwatch");
 
-    assert!(output.status.success(), "stderr: {}", String::from_utf8_lossy(&output.stderr));
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
     assert!(String::from_utf8_lossy(&output.stdout).contains("Config is valid."));
 }
 
@@ -75,7 +79,10 @@ fn missing_config_without_flag_or_env_falls_back_to_default_path() {
 
 #[test]
 fn help_text_mentions_txwatch_config_env_var() {
-    let output = txwatch_bin().arg("--help").output().expect("failed to run txwatch");
+    let output = txwatch_bin()
+        .arg("--help")
+        .output()
+        .expect("failed to run txwatch");
 
     assert!(String::from_utf8_lossy(&output.stdout).contains("TXWATCH_CONFIG"));
 }

@@ -13,7 +13,11 @@ fn watch_help_documents_poll_once_flag() {
 
     assert!(output.status.success());
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("--poll-once"), "help should list --poll-once:\n{}", stdout);
+    assert!(
+        stdout.contains("--poll-once"),
+        "help should list --poll-once:\n{}",
+        stdout
+    );
 }
 
 #[test]
@@ -193,10 +197,8 @@ async fn poll_once_exits_zero_when_all_contracts_succeed() {
         .await;
 
     let receiver = MockServer::start().await;
-    let config_path = env::temp_dir().join(format!(
-        "txwatch_poll_once_ok_{}.toml",
-        std::process::id()
-    ));
+    let config_path =
+        env::temp_dir().join(format!("txwatch_poll_once_ok_{}.toml", std::process::id()));
     fs::write(
         &config_path,
         config_toml(&horizon.uri(), None, &format!("{}/hook", receiver.uri())),
@@ -331,10 +333,8 @@ async fn poll_once_delivers_webhook_and_persists_cursor() {
         "txwatch_poll_once_cursor_{}.json",
         std::process::id()
     ));
-    let config_path = env::temp_dir().join(format!(
-        "txwatch_poll_once_e2e_{}.toml",
-        std::process::id()
-    ));
+    let config_path =
+        env::temp_dir().join(format!("txwatch_poll_once_e2e_{}.toml", std::process::id()));
     fs::write(
         &config_path,
         format!(

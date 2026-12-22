@@ -43,8 +43,7 @@ fn contract(label: &str, contract_id: &str, network: Network) -> WatchedContract
 fn exported_config() -> AppConfig {
     let mut primary = contract("Primary Escrow", CONTRACT_A, Network::Testnet);
     primary.webhook_secret = Some(SecretString::new(SECRET_CANARY));
-    primary.webhook_headers =
-        HashMap::from([("X-Sign".to_string(), HEADER_CANARY.to_string())]);
+    primary.webhook_headers = HashMap::from([("X-Sign".to_string(), HEADER_CANARY.to_string())]);
     primary.webhook_compress = true;
     primary.include_xdr_refs = true;
     primary.max_alerts_per_cycle = Some(5);
@@ -54,7 +53,10 @@ fn exported_config() -> AppConfig {
     primary.webhook_timeout_seconds = Some(45);
     primary.allow_internal_webhook_urls = Some(true);
     primary.horizon_url = Some("https://horizon-mirror.example.com".into());
-    primary.tags = Some(HashMap::from([("team".to_string(), "payments".to_string())]));
+    primary.tags = Some(HashMap::from([(
+        "team".to_string(),
+        "payments".to_string(),
+    )]));
     primary.webhook_rule_filter = vec!["AnyTransaction".to_string()];
     primary.rules = vec![
         RuleEntry::Inline(AlertRule::AnyTransaction),
@@ -98,7 +100,9 @@ fn exported_config() -> AppConfig {
 
 #[test]
 fn export_toml_redacts_all_secret_material() {
-    let toml = exported_config().export_toml().expect("TOML export succeeds");
+    let toml = exported_config()
+        .export_toml()
+        .expect("TOML export succeeds");
 
     assert!(
         !toml.contains(SECRET_CANARY),
@@ -114,7 +118,9 @@ fn export_toml_redacts_all_secret_material() {
 
 #[test]
 fn export_json_redacts_secret_material_and_keeps_contract_shape() {
-    let json = exported_config().export_json().expect("JSON export succeeds");
+    let json = exported_config()
+        .export_json()
+        .expect("JSON export succeeds");
     assert!(!json.contains(SECRET_CANARY));
     assert!(!json.contains(HEADER_CANARY));
 
@@ -132,8 +138,10 @@ fn exported_toml_round_trips_to_an_equivalent_config() {
     let original = exported_config();
     let toml = original.export_toml().expect("TOML export succeeds");
 
-    let path: PathBuf = std::env::temp_dir()
-        .join(format!("txwatch_export_roundtrip_{}.toml", std::process::id()));
+    let path: PathBuf = std::env::temp_dir().join(format!(
+        "txwatch_export_roundtrip_{}.toml",
+        std::process::id()
+    ));
     std::fs::write(&path, &toml).expect("write exported config");
 
     std::env::set_var("TXWATCH_WEBHOOK_SECRET", SECRET_CANARY);
@@ -145,11 +153,17 @@ fn exported_toml_round_trips_to_an_equivalent_config() {
 
     // Global knobs.
     assert_eq!(reloaded.poll_interval_seconds, 15);
-    assert_eq!(reloaded.cursor_file.as_deref(), Some("cursors/exported.json"));
+    assert_eq!(
+        reloaded.cursor_file.as_deref(),
+        Some("cursors/exported.json")
+    );
     assert_eq!(reloaded.http_pool_max_idle_per_host, Some(20));
     assert_eq!(reloaded.http_tcp_keepalive_secs, Some(45));
     assert!(reloaded.http_connection_verbose);
-    assert_eq!(reloaded.http_user_agent.as_deref(), Some("txwatch-support/1"));
+    assert_eq!(
+        reloaded.http_user_agent.as_deref(),
+        Some("txwatch-support/1")
+    );
     assert_eq!(reloaded.webhook_timeout_seconds, Some(30));
     assert_eq!(reloaded.max_alerts_per_cycle, Some(50));
     assert_eq!(reloaded.allow_internal_webhook_urls, Some(false));
@@ -196,7 +210,11 @@ fn exported_toml_round_trips_to_an_equivalent_config() {
         Some("https://horizon-mirror.example.com")
     );
     assert_eq!(
-        primary.tags.as_ref().and_then(|t| t.get("team")).map(String::as_str),
+        primary
+            .tags
+            .as_ref()
+            .and_then(|t| t.get("team"))
+            .map(String::as_str),
         Some("payments")
     );
     assert_eq!(primary.webhook_rule_filter, vec!["AnyTransaction"]);
@@ -204,7 +222,10 @@ fn exported_toml_round_trips_to_an_equivalent_config() {
 
     let secondary = &reloaded.contracts[1];
     assert_eq!(secondary.label, "Secondary Vault");
-    assert!(!secondary.enabled, "disabled contracts stay disabled after export");
+    assert!(
+        !secondary.enabled,
+        "disabled contracts stay disabled after export"
+    );
     assert_eq!(secondary.network.as_str(), "mainnet");
     assert_eq!(secondary.rules.len(), 1);
 }

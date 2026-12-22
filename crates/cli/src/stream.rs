@@ -148,7 +148,11 @@ impl SseEvent {
                     data.push_str(&format!(",\"detail\":{}", json_string(detail)));
                 }
                 data.push('}');
-                format!("event: {}\ndata: {}\n\n", delivery_status.event_name(), data)
+                format!(
+                    "event: {}\ndata: {}\n\n",
+                    delivery_status.event_name(),
+                    data
+                )
             }
         }
     }
@@ -264,7 +268,8 @@ pub async fn run_sse_server_with_dry_run(
                 let mut buf_reader = BufReader::new(reader);
 
                 let mut request_line = String::new();
-                if buf_reader.read_line(&mut request_line).await.is_err() || request_line.is_empty() {
+                if buf_reader.read_line(&mut request_line).await.is_err() || request_line.is_empty()
+                {
                     return;
                 }
 
@@ -278,7 +283,8 @@ pub async fn run_sse_server_with_dry_run(
                     if let Some(ref expected) = token {
                         if line.to_lowercase().starts_with("authorization:") {
                             let value = line["authorization:".len()..].trim();
-                            if value == format!("Bearer {}", expected) || value == expected.as_str() {
+                            if value == format!("Bearer {}", expected) || value == expected.as_str()
+                            {
                                 auth_ok = true;
                             }
                         }
@@ -287,7 +293,9 @@ pub async fn run_sse_server_with_dry_run(
 
                 if !auth_ok {
                     let _ = writer
-                        .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nUnauthorized")
+                        .write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nUnauthorized",
+                        )
                         .await;
                     return;
                 }
@@ -389,7 +397,8 @@ pub async fn run_sse_server_with_delivery_and_dry_run(
                 let mut buf_reader = BufReader::new(reader);
 
                 let mut request_line = String::new();
-                if buf_reader.read_line(&mut request_line).await.is_err() || request_line.is_empty() {
+                if buf_reader.read_line(&mut request_line).await.is_err() || request_line.is_empty()
+                {
                     return;
                 }
 
@@ -403,7 +412,8 @@ pub async fn run_sse_server_with_delivery_and_dry_run(
                     if let Some(ref expected) = token {
                         if line.to_lowercase().starts_with("authorization:") {
                             let value = line["authorization:".len()..].trim();
-                            if value == format!("Bearer {}", expected) || value == expected.as_str() {
+                            if value == format!("Bearer {}", expected) || value == expected.as_str()
+                            {
                                 auth_ok = true;
                             }
                         }
@@ -412,7 +422,9 @@ pub async fn run_sse_server_with_delivery_and_dry_run(
 
                 if !auth_ok {
                     let _ = writer
-                        .write_all(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nUnauthorized")
+                        .write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nUnauthorized",
+                        )
                         .await;
                     return;
                 }
@@ -436,9 +448,7 @@ pub async fn run_sse_server_with_delivery_and_dry_run(
                     let sse_msg = if dry_run {
                         match &event {
                             SseEvent::Alert(payload) => build_dry_run_suppressed_event(payload),
-                            SseEvent::Delivery { .. } => {
-                                build_dry_run_suppressed_event("delivery")
-                            }
+                            SseEvent::Delivery { .. } => build_dry_run_suppressed_event("delivery"),
                         }
                     } else {
                         event.to_sse_frame()
@@ -486,11 +496,16 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         drop(listener);
 
-        run_sse_server(addr, Some("secret123".into()), rx).await.unwrap();
+        run_sse_server(addr, Some("secret123".into()), rx)
+            .await
+            .unwrap();
 
         // 1. Unauthorized request
         let mut unauth_client = TcpStream::connect(addr).await.unwrap();
-        unauth_client.write_all(b"GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").await.unwrap();
+        unauth_client
+            .write_all(b"GET /stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .await
+            .unwrap();
         let mut resp = [0u8; 128];
         let n = unauth_client.read(&mut resp).await.unwrap();
         let response_str = String::from_utf8_lossy(&resp[..n]);
@@ -546,7 +561,9 @@ mod tests {
 
     #[test]
     fn dry_run_suppressed_event_is_explicit() {
-        let frame = build_dry_run_suppressed_event(r#"{"contract_id":"C1","transaction_hash":"h","rule_type":"r"}"#);
+        let frame = build_dry_run_suppressed_event(
+            r#"{"contract_id":"C1","transaction_hash":"h","rule_type":"r"}"#,
+        );
         assert!(frame.starts_with("event: dry_run:suppressed\ndata: "));
         assert!(frame.contains("\"dry_run\":true"));
         assert!(frame.contains("\"suppressed\":true"));
@@ -561,7 +578,9 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         drop(listener);
 
-        run_sse_server_with_dry_run(addr, None, rx, true).await.unwrap();
+        run_sse_server_with_dry_run(addr, None, rx, true)
+            .await
+            .unwrap();
 
         let mut client = TcpStream::connect(addr).await.unwrap();
         client

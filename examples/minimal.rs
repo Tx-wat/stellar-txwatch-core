@@ -26,7 +26,9 @@ async fn main() -> anyhow::Result<()> {
                         println!("\n[Received Webhook Alert]:\n{}", body);
                     }
                 }
-                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK").await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                    .await;
             });
         }
     });

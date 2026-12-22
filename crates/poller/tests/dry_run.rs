@@ -18,7 +18,9 @@ async fn dry_run_logs_matches_but_sends_no_webhooks() {
 
     Mock::given(method("GET"))
         .and(path_regex("/accounts/.*/transactions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::tx_page("dry001", "700", true)))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(helpers::tx_page("dry001", "700", true)),
+        )
         .up_to_n_times(1)
         .mount(&horizon)
         .await;
@@ -66,7 +68,9 @@ async fn dry_run_sends_zero_requests_across_all_delivery_variants() {
 
     Mock::given(method("GET"))
         .and(path_regex("/accounts/.*/transactions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::tx_page("dry002", "700", true)))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_json(helpers::tx_page("dry002", "700", true)),
+        )
         .up_to_n_times(1)
         .mount(&horizon)
         .await;
@@ -134,9 +138,7 @@ async fn dry_run_sends_zero_requests_across_all_delivery_variants() {
         "dry-run must still read from Horizon"
     );
     assert!(
-        horizon_requests
-            .iter()
-            .any(|r| r.method.as_str() == "GET"),
+        horizon_requests.iter().any(|r| r.method.as_str() == "GET"),
         "dry-run must issue GET reads against Horizon"
     );
 

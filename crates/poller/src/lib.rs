@@ -34,8 +34,10 @@ use std::{
 use tokio::sync::{oneshot, watch};
 use tracing::{debug, error, info, warn};
 use txwatch_config::{AlertRule, AppConfig, RuleEntry, WatchedContract};
-use txwatch_rules::{evaluate, extract_soroban_details, EnrichedTransaction, HorizonOperation, HorizonTransaction};
 use txwatch_notifier::{send_webhook, send_webhook_with_headers};
+use txwatch_rules::{
+    evaluate, extract_soroban_details, EnrichedTransaction, HorizonOperation, HorizonTransaction,
+};
 
 // ── Horizon wire types ────────────────────────────────────────────────────────
 
@@ -269,9 +271,7 @@ pub(crate) fn format_rule_eval_counts(counts: &RuleEvalCounts) -> String {
     counts
         .entries()
         .into_iter()
-        .map(|(rule_type, evaluated, matched)| {
-            format!("{rule_type}:{evaluated}/{matched}")
-        })
+        .map(|(rule_type, evaluated, matched)| format!("{rule_type}:{evaluated}/{matched}"))
         .collect::<Vec<_>>()
         .join(",")
 }
@@ -365,7 +365,12 @@ impl AlertSuppressor {
     /// Whether an alert of `rule_type` may be delivered right now given the
     /// contract's cooldown window; records the attempt timestamp when `true`
     /// is returned.
-    pub(crate) fn cooldown_allows(&mut self, rule_type: &str, cooldown_secs: Option<u64>, now: i64) -> bool {
+    pub(crate) fn cooldown_allows(
+        &mut self,
+        rule_type: &str,
+        cooldown_secs: Option<u64>,
+        now: i64,
+    ) -> bool {
         match cooldown_secs {
             None => true,
             Some(0) => true,
@@ -396,8 +401,7 @@ pub(crate) struct StartupLogFields<'a> {
 
 /// Collect the stable startup log fields for a configuration.
 pub(crate) fn startup_log_fields<'a>(cfg: &'a AppConfig, version: &'a str) -> StartupLogFields<'a> {
-    let contract_labels: Vec<&str> =
-        cfg.contracts.iter().map(|c| c.label.as_str()).collect();
+    let contract_labels: Vec<&str> = cfg.contracts.iter().map(|c| c.label.as_str()).collect();
     let mut networks: Vec<&str> = cfg.contracts.iter().map(|c| c.network.as_str()).collect();
     networks.sort_unstable();
     networks.dedup();
@@ -482,8 +486,10 @@ pub async fn run_with_options(
     // #751: last-flushed token per contract drives the persistence lag gauge.
     let mut last_flushed_tokens: HashMap<String, Option<String>> = HashMap::new();
     for contract in &cfg.contracts {
-        last_flushed_tokens
-            .insert(contract.contract_id.clone(), cursors.get(&contract.contract_id).cloned());
+        last_flushed_tokens.insert(
+            contract.contract_id.clone(),
+            cursors.get(&contract.contract_id).cloned(),
+        );
     }
 
     let interval = Duration::from_secs(cfg.poll_interval_seconds);
@@ -522,8 +528,7 @@ pub async fn run_with_options(
 
     // Background 60-second summary logger; never blocks the poll loop.
     let counters_for_summary = Arc::clone(&counters);
-    let labels_for_summary: Vec<String> =
-        cfg.contracts.iter().map(|c| c.label.clone()).collect();
+    let labels_for_summary: Vec<String> = cfg.contracts.iter().map(|c| c.label.clone()).collect();
     let _summary_guard = tokio::spawn(async move {
         loop {
             tokio::time::sleep(summary_every).await;
@@ -538,7 +543,9 @@ pub async fn run_with_options(
                         label,
                         interval.rule_evaluated,
                         interval.rule_matched,
-                        interval.rule_evaluated.saturating_sub(interval.rule_matched)
+                        interval
+                            .rule_evaluated
+                            .saturating_sub(interval.rule_matched)
                     )
                 })
                 .collect::<Vec<_>>()
@@ -567,7 +574,9 @@ pub async fn run_with_options(
             }
 
             if !contract.enabled {
-                let entry = disabled_logged.entry(contract.label.clone()).or_insert(false);
+                let entry = disabled_logged
+                    .entry(contract.label.clone())
+                    .or_insert(false);
                 if !*entry {
                     warn!(contract = %contract.label, "contract disabled; skipping");
                     *entry = true;
@@ -770,8 +779,8 @@ fn load_cursors(cfg: &AppConfig) -> HashMap<String, String> {
 fn save_cursors(path: &std::path::Path, cursors: &HashMap<String, String>) -> Result<()> {
     use std::io::Write;
 
-    let json = serde_json::to_string_pretty(cursors)
-        .context("failed to serialise cursor map to JSON")?;
+    let json =
+        serde_json::to_string_pretty(cursors).context("failed to serialise cursor map to JSON")?;
 
     let mut tmp_name = path
         .file_name()
@@ -784,12 +793,15 @@ fn save_cursors(path: &std::path::Path, cursors: &HashMap<String, String>) -> Re
     };
 
     let write_result = (|| -> Result<()> {
-        let mut file = std::fs::File::create(&tmp_path)
-            .with_context(|| format!("failed to create temp cursor file '{}'", tmp_path.display()))?;
-        file.write_all(json.as_bytes())
-            .with_context(|| format!("failed to write temp cursor file '{}'", tmp_path.display()))?;
-        file.sync_all()
-            .with_context(|| format!("failed to fsync temp cursor file '{}'", tmp_path.display()))?;
+        let mut file = std::fs::File::create(&tmp_path).with_context(|| {
+            format!("failed to create temp cursor file '{}'", tmp_path.display())
+        })?;
+        file.write_all(json.as_bytes()).with_context(|| {
+            format!("failed to write temp cursor file '{}'", tmp_path.display())
+        })?;
+        file.sync_all().with_context(|| {
+            format!("failed to fsync temp cursor file '{}'", tmp_path.display())
+        })?;
         drop(file);
         std::fs::rename(&tmp_path, path).with_context(|| {
             format!(
@@ -856,7 +868,9 @@ async fn poll_contract(
                 );
                 cursors.insert(contract.contract_id.clone(), "now".to_string());
                 let _ = page.insert(HorizonPage {
-                    embedded: EmbeddedRecords { records: Vec::new() },
+                    embedded: EmbeddedRecords {
+                        records: Vec::new(),
+                    },
                 });
                 break;
             }
@@ -869,7 +883,9 @@ async fn poll_contract(
                     .get("retry-after")
                     .and_then(|v| v.to_str().ok())
                     .and_then(|v| v.parse::<u64>().ok());
-                let delay = retry_after.map(Duration::from_secs).unwrap_or(Duration::from_secs(5));
+                let delay = retry_after
+                    .map(Duration::from_secs)
+                    .unwrap_or(Duration::from_secs(5));
                 warn!(
                     contract = %contract.label,
                     retry_after_secs = delay.as_secs(),
@@ -899,7 +915,8 @@ async fn poll_contract(
                     record_horizon_error(0);
                     #[cfg(feature = "metrics")]
                     metrics::inc_horizon_error(0);
-                    return Err(anyhow::Error::new(e)).context(format!("failed to decode horizon page from {url}"));
+                    return Err(anyhow::Error::new(e))
+                        .context(format!("failed to decode horizon page from {url}"));
                 }
             }
         }
@@ -920,9 +937,10 @@ async fn poll_contract(
 
         for record in &records {
             counters.transactions.fetch_add(1, Ordering::Relaxed);
-            counters.interval_transactions.fetch_add(1, Ordering::Relaxed);
             counters
-                .record_contract(&contract.label, 1, 0);
+                .interval_transactions
+                .fetch_add(1, Ordering::Relaxed);
+            counters.record_contract(&contract.label, 1, 0);
             txs_processed += 1;
 
             // Inline operations when present; otherwise fall back to the
@@ -932,14 +950,16 @@ async fn poll_contract(
             } else {
                 let ops_url = horizon_url::operations(&base, &record.tx.hash);
                 match client.get(&ops_url).send().await {
-                    Ok(resp) if resp.status().is_success() => match resp.json::<OperationsPage>().await {
-                        Ok(page) => extract_soroban_details(page.embedded.records),
-                        Err(e) => {
-                            debug!(error = %e, hash = %record.tx.hash, "soroban details decode failed");
-                            enrichment_failed(&contract.label, &record.tx.hash);
-                            (Vec::new(), None)
+                    Ok(resp) if resp.status().is_success() => {
+                        match resp.json::<OperationsPage>().await {
+                            Ok(page) => extract_soroban_details(page.embedded.records),
+                            Err(e) => {
+                                debug!(error = %e, hash = %record.tx.hash, "soroban details decode failed");
+                                enrichment_failed(&contract.label, &record.tx.hash);
+                                (Vec::new(), None)
+                            }
                         }
-                    },
+                    }
                     Ok(resp) => {
                         debug!(status = %resp.status(), hash = %record.tx.hash, "soroban details fetch failed");
                         enrichment_failed(&contract.label, &record.tx.hash);
@@ -991,8 +1011,7 @@ async fn poll_contract(
                 .map(|payload| payload.rule_type.clone())
                 .collect();
             let matched_total = payloads.len() as u64;
-            counters
-                .record_contract_rules(&contract.label, rules.len() as u64, matched_total);
+            counters.record_contract_rules(&contract.label, rules.len() as u64, matched_total);
 
             for payload in payloads {
                 counters.alerts.fetch_add(1, Ordering::Relaxed);
@@ -1041,27 +1060,28 @@ async fn poll_contract(
                     .as_ref()
                     .map(|s| s.expose_secret().to_string());
                 let (_tx, shutdown_rx) = oneshot::channel();
-                let delivery_result = if contract.webhook_headers.is_empty() && !contract.webhook_compress {
-                    send_webhook(
-                        client,
-                        &contract.webhook_url,
-                        &payload,
-                        secret.as_deref(),
-                        shutdown_rx,
-                    )
-                    .await
-                } else {
-                    send_webhook_with_headers(
-                        client,
-                        &contract.webhook_url,
-                        &payload,
-                        secret.as_deref(),
-                        &contract.webhook_headers,
-                        contract.webhook_compress,
-                        shutdown_rx,
-                    )
-                    .await
-                };
+                let delivery_result =
+                    if contract.webhook_headers.is_empty() && !contract.webhook_compress {
+                        send_webhook(
+                            client,
+                            &contract.webhook_url,
+                            &payload,
+                            secret.as_deref(),
+                            shutdown_rx,
+                        )
+                        .await
+                    } else {
+                        send_webhook_with_headers(
+                            client,
+                            &contract.webhook_url,
+                            &payload,
+                            secret.as_deref(),
+                            &contract.webhook_headers,
+                            contract.webhook_compress,
+                            shutdown_rx,
+                        )
+                        .await
+                    };
                 match delivery_result {
                     Ok(_) => {
                         alerts_fired += 1;
@@ -1243,7 +1263,10 @@ mod tests {
         assert_eq!(horizon_base_url(&contract), "http://127.0.0.1:9/horizon");
 
         contract.horizon_url = Some("https://private-horizon.example.com".into());
-        assert_eq!(horizon_base_url(&contract), "https://private-horizon.example.com");
+        assert_eq!(
+            horizon_base_url(&contract),
+            "https://private-horizon.example.com"
+        );
     }
 
     // ── Circuit breaker (#374) ────────────────────────────────────────────────
@@ -1320,17 +1343,43 @@ mod tests {
             (TransactionFailed, "TransactionFailed"),
             (InsufficientFunds, "InsufficientFunds"),
             (SorobanInvocation, "SorobanInvocation"),
-            (LargeTransfer { threshold_xlm: Some(1), threshold_stroops: None }, "LargeTransfer"),
-            (FunctionCalled { function_name: "withdraw".into() }, "FunctionCalled"),
             (
-                FunctionCallCount { function_name: "withdraw".into(), min_count: 2 },
+                LargeTransfer {
+                    threshold_xlm: Some(1),
+                    threshold_stroops: None,
+                },
+                "LargeTransfer",
+            ),
+            (
+                FunctionCalled {
+                    function_name: "withdraw".into(),
+                },
+                "FunctionCalled",
+            ),
+            (
+                FunctionCallCount {
+                    function_name: "withdraw".into(),
+                    min_count: 2,
+                },
                 "FunctionCallCount",
             ),
-            (AdminFunctionCalled { function_names: vec!["set_admin".into()] }, "AdminFunctionCalled"),
-            (HighFee { threshold_stroops: Some(1), threshold_xlm: None }, "HighFee"),
+            (
+                AdminFunctionCalled {
+                    function_names: vec!["set_admin".into()],
+                },
+                "AdminFunctionCalled",
+            ),
+            (
+                HighFee {
+                    threshold_stroops: Some(1),
+                    threshold_xlm: None,
+                },
+                "HighFee",
+            ),
             (
                 SourceAccountMatch {
-                    source_account: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF".into(),
+                    source_account: "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
+                        .into(),
                 },
                 "SourceAccountMatch",
             ),
@@ -1351,7 +1400,10 @@ mod tests {
                 },
                 "TransactionFailed",
             ),
-            (LedgerSequenceRange { from: 1, to: 2 }, "LedgerSequenceRange"),
+            (
+                LedgerSequenceRange { from: 1, to: 2 },
+                "LedgerSequenceRange",
+            ),
         ];
         for (rule, expected) in cases {
             assert_eq!(rule_type_name(&rule), expected);
@@ -1380,13 +1432,14 @@ mod tests {
         let fields = startup_log_fields(&cfg, "0.1.0-test");
         assert_eq!(fields.version, "0.1.0-test");
         assert_eq!(fields.contracts, 2);
-        assert_eq!(fields.contract_labels, "Poller Test Contract, Second Contract");
+        assert_eq!(
+            fields.contract_labels,
+            "Poller Test Contract, Second Contract"
+        );
         assert_eq!(fields.networks, "mainnet, testnet");
         assert_eq!(
             fields.horizon_urls,
-            format!(
-                "mainnet=https://horizon.stellar.org,testnet={HORIZON}"
-            )
+            format!("mainnet=https://horizon.stellar.org,testnet={HORIZON}")
         );
         assert_eq!(fields.interval_secs, 10);
     }
@@ -1395,7 +1448,8 @@ mod tests {
 
     #[test]
     fn cursor_file_round_trips_atomically() {
-        let tmp = std::env::temp_dir().join(format!("txwatch_cursor_unit_{}.json", std::process::id()));
+        let tmp =
+            std::env::temp_dir().join(format!("txwatch_cursor_unit_{}.json", std::process::id()));
         let mut cursors = HashMap::new();
         cursors.insert(CONTRACT_ID.to_string(), "999".to_string());
         save_cursors(&tmp, &cursors).expect("save should succeed");

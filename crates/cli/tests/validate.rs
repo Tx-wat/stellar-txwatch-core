@@ -65,7 +65,11 @@ fn validate_exits_zero_for_valid_config() {
         .status()
         .expect("failed to run txwatch");
 
-    assert_eq!(status.code(), Some(0), "expected exit code 0 for valid config");
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "expected exit code 0 for valid config"
+    );
 }
 
 #[test]
@@ -78,12 +82,21 @@ fn validate_prints_all_contract_labels_ids_and_rule_counts() {
         .output()
         .expect("failed to run txwatch");
 
-    assert!(output.status.success(), "expected exit code 0 for valid config");
+    assert!(
+        output.status.success(),
+        "expected exit code 0 for valid config"
+    );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    assert!(stdout.contains("Alpha Contract"), "expected 'Alpha Contract' label in output");
-    assert!(stdout.contains("Beta Contract"),  "expected 'Beta Contract' label in output");
+    assert!(
+        stdout.contains("Alpha Contract"),
+        "expected 'Alpha Contract' label in output"
+    );
+    assert!(
+        stdout.contains("Beta Contract"),
+        "expected 'Beta Contract' label in output"
+    );
     assert!(
         stdout.contains("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
         "expected Alpha contract_id in output"
@@ -92,8 +105,14 @@ fn validate_prints_all_contract_labels_ids_and_rule_counts() {
         stdout.contains("CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
         "expected Beta contract_id in output"
     );
-    assert!(stdout.contains("rules        : 1"), "expected rule count 1 for Alpha");
-    assert!(stdout.contains("rules        : 2"), "expected rule count 2 for Beta");
+    assert!(
+        stdout.contains("rules        : 1"),
+        "expected rule count 1 for Alpha"
+    );
+    assert!(
+        stdout.contains("rules        : 2"),
+        "expected rule count 2 for Beta"
+    );
 }
 
 #[test]
@@ -121,7 +140,10 @@ webhook_url = "https://hooks.example.com/test"
         .output()
         .expect("failed to run txwatch");
 
-    assert!(output.status.success(), "expected exit code 0 for valid config");
+    assert!(
+        output.status.success(),
+        "expected exit code 0 for valid config"
+    );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let expected = concat!(
@@ -153,7 +175,11 @@ fn validate_exits_one_for_invalid_config() {
         .status()
         .expect("failed to run txwatch");
 
-    assert_eq!(status.code(), Some(1), "expected exit code 1 for invalid config");
+    assert_eq!(
+        status.code(),
+        Some(1),
+        "expected exit code 1 for invalid config"
+    );
 }
 
 #[test]
@@ -284,7 +310,10 @@ fn version_flag_prints_cargo_pkg_version() {
         .output()
         .expect("failed to run txwatch");
 
-    assert!(output.status.success(), "expected exit code 0 for --version");
+    assert!(
+        output.status.success(),
+        "expected exit code 0 for --version"
+    );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(

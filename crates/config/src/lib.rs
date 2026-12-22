@@ -47,7 +47,11 @@ pub fn contract_validation_error(
     field: &str,
     constraint: impl fmt::Display,
 ) -> anyhow::Error {
-    anyhow!(contract_validation_message(contract_label, field, constraint))
+    anyhow!(contract_validation_message(
+        contract_label,
+        field,
+        constraint
+    ))
 }
 
 /// Stroops per XLM (1 XLM = 10^7 stroops).
@@ -70,7 +74,11 @@ pub fn large_transfer_label(threshold_xlm: Option<u64>, threshold_stroops: Optio
     match (threshold_xlm, threshold_stroops) {
         (Some(xlm), None) => format!("LargeTransfer(>={}XLM)", xlm),
         (None, Some(stroops)) => {
-            format!("LargeTransfer(>={} stroops / {} XLM)", stroops, format_xlm(stroops))
+            format!(
+                "LargeTransfer(>={} stroops / {} XLM)",
+                stroops,
+                format_xlm(stroops)
+            )
         }
         _ => "LargeTransfer".into(),
     }
@@ -85,9 +93,7 @@ pub fn large_transfer_label(threshold_xlm: Option<u64>, threshold_stroops: Optio
 /// This mirrors the contract-address check used for `C-addresses`, and can be
 /// reused by any rule that references a Stellar account ID.
 pub fn is_valid_stellar_account_id(s: &str) -> bool {
-    s.len() == 56
-        && s.starts_with('G')
-        && s.bytes().all(|b| matches!(b, b'A'..=b'Z' | b'2'..=b'7'))
+    s.len() == 56 && s.starts_with('G') && s.bytes().all(|b| matches!(b, b'A'..=b'Z' | b'2'..=b'7'))
 }
 
 // ── ContractType ──────────────────────────────────────────────────────────────
@@ -231,9 +237,16 @@ pub enum AlertRule {
         #[serde(default)]
         threshold_stroops: Option<u64>,
     },
-    FunctionCalled      { function_name: String },
-    FunctionCallCount { function_name: String, min_count: u32 },
-    AdminFunctionCalled { function_names: Vec<String> },
+    FunctionCalled {
+        function_name: String,
+    },
+    FunctionCallCount {
+        function_name: String,
+        min_count: u32,
+    },
+    AdminFunctionCalled {
+        function_names: Vec<String>,
+    },
     /// Fires when the transaction's fee exceeds the threshold.
     /// Specify either `threshold_stroops` (raw stroops) or `threshold_xlm` (whole XLM,
     /// converted to stroops during validation); the two are mutually exclusive.
@@ -244,9 +257,13 @@ pub enum AlertRule {
         threshold_xlm: Option<u64>,
     },
     /// Fires when the transaction's source account equals `source_account`.
-    SourceAccountMatch { source_account: String },
+    SourceAccountMatch {
+        source_account: String,
+    },
     /// Fires when more than `min_signers` signature entries are attached to the transaction envelope.
-    MultiSigThreshold { min_signers: u32 },
+    MultiSigThreshold {
+        min_signers: u32,
+    },
     /// Restricts alert firing to a specific time window and days of week (Issue #343).
     TimeWindow {
         hours_utc: String,
@@ -256,61 +273,65 @@ pub enum AlertRule {
         wrap_rule: Option<String>,
     },
     /// Fires when the transaction's ledger sequence is within `from..=to` (Issue #499).
-    LedgerSequenceRange { from: u32, to: u32 },
+    LedgerSequenceRange {
+        from: u32,
+        to: u32,
+    },
 }
 
 impl AlertRule {
     pub fn validate(&mut self, contract_label: &str) -> Result<()> {
         match self {
-            AlertRule::LargeTransfer { threshold_xlm, threshold_stroops } => {
-                match (*threshold_xlm, *threshold_stroops) {
-                    (Some(_), Some(_)) => bail!(contract_validation_message(
-                        contract_label,
-                        "rules.LargeTransfer",
-                        "specify either threshold_stroops or threshold_xlm, not both"
-                    )),
-                    (None, None) => bail!(contract_validation_message(
-                        contract_label,
-                        "rules.LargeTransfer",
-                        "requires threshold_xlm or threshold_stroops"
-                    )),
-                    (Some(xlm), None) => {
-                        if xlm == 0 {
-                            bail!(contract_validation_message(
-                                contract_label,
-                                "rules.LargeTransfer.threshold_xlm",
-                                "must be > 0"
-                            ));
-                        }
-                        if xlm > MAX_LARGE_TRANSFER_THRESHOLD_XLM {
-                            bail!(contract_validation_message(
-                                contract_label,
-                                "rules.LargeTransfer.threshold_xlm",
-                                format!("must be <= {}", MAX_LARGE_TRANSFER_THRESHOLD_XLM)
-                            ));
-                        }
+            AlertRule::LargeTransfer {
+                threshold_xlm,
+                threshold_stroops,
+            } => match (*threshold_xlm, *threshold_stroops) {
+                (Some(_), Some(_)) => bail!(contract_validation_message(
+                    contract_label,
+                    "rules.LargeTransfer",
+                    "specify either threshold_stroops or threshold_xlm, not both"
+                )),
+                (None, None) => bail!(contract_validation_message(
+                    contract_label,
+                    "rules.LargeTransfer",
+                    "requires threshold_xlm or threshold_stroops"
+                )),
+                (Some(xlm), None) => {
+                    if xlm == 0 {
+                        bail!(contract_validation_message(
+                            contract_label,
+                            "rules.LargeTransfer.threshold_xlm",
+                            "must be > 0"
+                        ));
                     }
-                    (None, Some(stroops)) => {
-                        if stroops == 0 {
-                            bail!(contract_validation_message(
-                                contract_label,
-                                "rules.LargeTransfer.threshold_stroops",
-                                "must be > 0"
-                            ));
-                        }
-                        if stroops > MAX_LARGE_TRANSFER_THRESHOLD_XLM * STROOPS_PER_XLM {
-                            bail!(contract_validation_message(
-                                contract_label,
-                                "rules.LargeTransfer.threshold_stroops",
-                                format!(
-                                    "must be <= {}",
-                                    MAX_LARGE_TRANSFER_THRESHOLD_XLM * STROOPS_PER_XLM
-                                )
-                            ));
-                        }
+                    if xlm > MAX_LARGE_TRANSFER_THRESHOLD_XLM {
+                        bail!(contract_validation_message(
+                            contract_label,
+                            "rules.LargeTransfer.threshold_xlm",
+                            format!("must be <= {}", MAX_LARGE_TRANSFER_THRESHOLD_XLM)
+                        ));
                     }
                 }
-            }
+                (None, Some(stroops)) => {
+                    if stroops == 0 {
+                        bail!(contract_validation_message(
+                            contract_label,
+                            "rules.LargeTransfer.threshold_stroops",
+                            "must be > 0"
+                        ));
+                    }
+                    if stroops > MAX_LARGE_TRANSFER_THRESHOLD_XLM * STROOPS_PER_XLM {
+                        bail!(contract_validation_message(
+                            contract_label,
+                            "rules.LargeTransfer.threshold_stroops",
+                            format!(
+                                "must be <= {}",
+                                MAX_LARGE_TRANSFER_THRESHOLD_XLM * STROOPS_PER_XLM
+                            )
+                        ));
+                    }
+                }
+            },
             AlertRule::FunctionCalled { function_name } => {
                 if function_name.trim().is_empty() {
                     bail!(contract_validation_message(
@@ -320,7 +341,10 @@ impl AlertRule {
                     ));
                 }
             }
-            AlertRule::FunctionCallCount { function_name, min_count } => {
+            AlertRule::FunctionCallCount {
+                function_name,
+                min_count,
+            } => {
                 if function_name.trim().is_empty() || *min_count == 0 {
                     bail!(contract_validation_message(
                         contract_label,
@@ -352,35 +376,36 @@ impl AlertRule {
             | AlertRule::TransactionFailed
             | AlertRule::InsufficientFunds
             | AlertRule::SorobanInvocation => {}
-            AlertRule::HighFee { threshold_stroops, threshold_xlm } => {
-                match (*threshold_xlm, *threshold_stroops) {
-                    (Some(_), s) if s > 0 => bail!(contract_validation_message(
-                        contract_label,
-                        "rules.HighFee",
-                        "specify either threshold_stroops or threshold_xlm, not both"
-                    )),
-                    (None, 0) => bail!(contract_validation_message(
-                        contract_label,
-                        "rules.HighFee.threshold_stroops",
-                        "must be > 0"
-                    )),
-                    (Some(0), _) => bail!(contract_validation_message(
-                        contract_label,
-                        "rules.HighFee.threshold_xlm",
-                        "must be > 0"
-                    )),
-                    (Some(xlm), 0) => {
-                        *threshold_stroops = xlm.checked_mul(10_000_000).with_context(|| {
-                            contract_validation_message(
-                                contract_label,
-                                "rules.HighFee.threshold_xlm",
-                                "overflow",
-                            )
-                        })?;
-                    }
-                    _ => {}
+            AlertRule::HighFee {
+                threshold_stroops,
+                threshold_xlm,
+            } => match (*threshold_xlm, *threshold_stroops) {
+                (Some(_), s) if s > 0 => bail!(contract_validation_message(
+                    contract_label,
+                    "rules.HighFee",
+                    "specify either threshold_stroops or threshold_xlm, not both"
+                )),
+                (None, 0) => bail!(contract_validation_message(
+                    contract_label,
+                    "rules.HighFee.threshold_stroops",
+                    "must be > 0"
+                )),
+                (Some(0), _) => bail!(contract_validation_message(
+                    contract_label,
+                    "rules.HighFee.threshold_xlm",
+                    "must be > 0"
+                )),
+                (Some(xlm), 0) => {
+                    *threshold_stroops = xlm.checked_mul(10_000_000).with_context(|| {
+                        contract_validation_message(
+                            contract_label,
+                            "rules.HighFee.threshold_xlm",
+                            "overflow",
+                        )
+                    })?;
                 }
-            }
+                _ => {}
+            },
             AlertRule::SourceAccountMatch { source_account } => {
                 if !is_valid_stellar_account_id(source_account) {
                     bail!(contract_validation_message(
@@ -393,7 +418,11 @@ impl AlertRule {
                     ));
                 }
             }
-            AlertRule::TimeWindow { hours_utc, weekdays, wrap_rule } => {
+            AlertRule::TimeWindow {
+                hours_utc,
+                weekdays,
+                wrap_rule,
+            } => {
                 if let Some(wrapped) = wrap_rule {
                     // Only rule types whose condition can be evaluated from the
                     // transaction alone are supported here. Types that require
@@ -501,19 +530,26 @@ impl AlertRule {
             AlertRule::TransactionFailed => "TransactionFailed".into(),
             AlertRule::InsufficientFunds => "InsufficientFunds".into(),
             AlertRule::SorobanInvocation => "SorobanInvocation".into(),
-            AlertRule::LargeTransfer { threshold_xlm, threshold_stroops } => {
-                large_transfer_label(*threshold_xlm, *threshold_stroops)
-            }
+            AlertRule::LargeTransfer {
+                threshold_xlm,
+                threshold_stroops,
+            } => large_transfer_label(*threshold_xlm, *threshold_stroops),
             AlertRule::FunctionCalled { function_name } => {
                 format!("FunctionCalled({})", function_name)
             }
-            AlertRule::FunctionCallCount { function_name, min_count } => {
+            AlertRule::FunctionCallCount {
+                function_name,
+                min_count,
+            } => {
                 format!("FunctionCallCount({}, >= {})", function_name, min_count)
             }
             AlertRule::AdminFunctionCalled { function_names } => {
                 format!("AdminFunctionCalled([{}])", function_names.join(", "))
             }
-            AlertRule::HighFee { threshold_stroops, threshold_xlm } => {
+            AlertRule::HighFee {
+                threshold_stroops,
+                threshold_xlm,
+            } => {
                 if let Some(xlm) = threshold_xlm {
                     format!("HighFee(>={} XLM)", xlm)
                 } else {
@@ -526,9 +562,18 @@ impl AlertRule {
             AlertRule::MultiSigThreshold { min_signers } => {
                 format!("MultiSigThreshold(>{} signers)", min_signers)
             }
-            AlertRule::TimeWindow { hours_utc, weekdays, wrap_rule } => {
+            AlertRule::TimeWindow {
+                hours_utc,
+                weekdays,
+                wrap_rule,
+            } => {
                 if let Some(wrapped) = wrap_rule {
-                    format!("TimeWindow({}, [{}], wrap={})", hours_utc, weekdays.join(", "), wrapped)
+                    format!(
+                        "TimeWindow({}, [{}], wrap={})",
+                        hours_utc,
+                        weekdays.join(", "),
+                        wrapped
+                    )
                 } else {
                     format!("TimeWindow({}, [{}])", hours_utc, weekdays.join(", "))
                 }
@@ -580,7 +625,10 @@ pub struct TlsConfig {
 
 impl TlsConfig {
     pub fn validate(&self, contract_label: &str) -> Result<()> {
-        let mut paths = vec![("client_cert", &self.client_cert), ("client_key", &self.client_key)];
+        let mut paths = vec![
+            ("client_cert", &self.client_cert),
+            ("client_key", &self.client_key),
+        ];
         if let Some(ca) = &self.ca_cert {
             paths.push(("ca_cert", ca));
         }
@@ -805,7 +853,8 @@ pub struct WatchedContract {
 
 impl std::fmt::Debug for WatchedContract {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.debug_struct("WatchedContract")
+        formatter
+            .debug_struct("WatchedContract")
             .field("label", &self.label)
             .field("contract_id", &self.contract_id)
             .field("network", &self.network)
@@ -829,20 +878,37 @@ fn validate_webhook_headers_for(
     for (name, value) in headers {
         let fail = |constraint: String| -> anyhow::Error {
             match contract_label {
-                Some(label) => {
-                    contract_validation_error(label, "webhook_headers", constraint)
-                }
+                Some(label) => contract_validation_error(label, "webhook_headers", constraint),
                 None => anyhow!(constraint),
             }
         };
-        if name.is_empty() || !name.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&b)) {
-            return Err(fail("webhook header names must be valid HTTP tokens".into()));
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^`_|~".contains(&b))
+        {
+            return Err(fail(
+                "webhook header names must be valid HTTP tokens".into(),
+            ));
         }
         let canonical = name.to_ascii_lowercase();
-        if canonical.starts_with("x-txwatch-") || matches!(canonical.as_str(),
-            "content-type" | "content-length" | "content-encoding" | "host" |
-            "connection" | "transfer-encoding" | "upgrade" | "trailer" | "te" |
-            "keep-alive" | "proxy-connection" | "proxy-authorization" | "expect")
+        if canonical.starts_with("x-txwatch-")
+            || matches!(
+                canonical.as_str(),
+                "content-type"
+                    | "content-length"
+                    | "content-encoding"
+                    | "host"
+                    | "connection"
+                    | "transfer-encoding"
+                    | "upgrade"
+                    | "trailer"
+                    | "te"
+                    | "keep-alive"
+                    | "proxy-connection"
+                    | "proxy-authorization"
+                    | "expect"
+            )
         {
             return Err(fail(format!("webhook header '{}' is reserved", name)));
         }
@@ -850,7 +916,10 @@ fn validate_webhook_headers_for(
             return Err(fail(format!("duplicate webhook header '{}'", name)));
         }
         if value.bytes().any(|b| b < 32 && b != b'\t' || b == 127) {
-            return Err(fail(format!("webhook header '{}' has an invalid value", name)));
+            return Err(fail(format!(
+                "webhook header '{}' has an invalid value",
+                name
+            )));
         }
     }
     Ok(())
@@ -1085,7 +1154,10 @@ impl WatchedContract {
 
         if let Some(pem) = &self.webhook_tls_cert_pem {
             if pem.trim().is_empty() {
-                bail!("contract '{}': webhook_tls_cert_pem must not be empty", self.label);
+                bail!(
+                    "contract '{}': webhook_tls_cert_pem must not be empty",
+                    self.label
+                );
             }
             // #458: actually parse the PEM/DER rather than only checking for the
             // BEGIN/END markers, so `validate` catches invalid certificates before
@@ -1265,7 +1337,11 @@ fn validate_cursor_file(path: &str) -> Result<()> {
 /// Probes writability by creating and removing a uniquely named file.
 fn check_dir_writable(dir: &Path) -> Result<()> {
     let probe = dir.join(format!(".txwatch-write-probe-{}", std::process::id()));
-    match fs::OpenOptions::new().write(true).create_new(true).open(&probe) {
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
         Ok(_) => {
             let _ = fs::remove_file(&probe);
             Ok(())
@@ -1286,7 +1362,9 @@ fn check_dir_writable(dir: &Path) -> Result<()> {
 fn resolve_env_interpolation(value: &str) -> Result<String> {
     if let Some(var_name) = value.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
         let valid = !var_name.is_empty()
-            && var_name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
+            && var_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_');
         if !valid {
             bail!(
                 "unsupported env var interpolation '{}': only '${{VAR_NAME}}' is supported",
@@ -1296,12 +1374,12 @@ fn resolve_env_interpolation(value: &str) -> Result<String> {
         return std::env::var(var_name)
             .with_context(|| format!("env var '{}' referenced in config is not set", var_name));
     }
-    let looks_like_reference = value
-        .match_indices('$')
-        .any(|(i, _)| matches!(
+    let looks_like_reference = value.match_indices('$').any(|(i, _)| {
+        matches!(
             value[i + 1..].chars().next(),
             Some(c) if c == '{' || c == '_' || c.is_ascii_alphabetic()
-        ));
+        )
+    });
     if looks_like_reference {
         bail!(
             "unsupported env var interpolation '{}': only a value of exactly '${{VAR_NAME}}' is supported",
@@ -1331,7 +1409,11 @@ impl AppConfig {
             }
             for (name, value) in &mut contract.webhook_headers {
                 *value = resolve_env_interpolation(value).map_err(|_| {
-                    anyhow::anyhow!("contract '{}': could not resolve webhook header '{}'", contract.label, name)
+                    anyhow::anyhow!(
+                        "contract '{}': could not resolve webhook header '{}'",
+                        contract.label,
+                        name
+                    )
                 })?;
             }
             contract.webhook_url = resolve_env_interpolation(&contract.webhook_url)?;
@@ -1365,11 +1447,7 @@ impl AppConfig {
             if name.trim().is_empty() {
                 bail!("rule_templates: template name must not be empty");
             }
-            let rules = self
-                .rule_templates
-                .get(name)
-                .cloned()
-                .unwrap_or_default();
+            let rules = self.rule_templates.get(name).cloned().unwrap_or_default();
             if rules.is_empty() {
                 bail!(
                     "rule_templates: template '{}' must define at least one rule",
@@ -1756,7 +1834,8 @@ impl AppConfig {
     /// Serialise the effective configuration to pretty JSON (#699).
     pub fn export_json(&self) -> Result<String> {
         let exported = self.exported();
-        serde_json::to_string_pretty(&exported).context("failed to serialise effective config to JSON")
+        serde_json::to_string_pretty(&exported)
+            .context("failed to serialise effective config to JSON")
     }
 
     fn exported(&self) -> ExportedConfig<'_> {
@@ -1833,7 +1912,6 @@ impl AppConfig {
     }
 }
 
-
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -1842,7 +1920,10 @@ mod tests {
 
     #[test]
     fn env_interpolation_passes_plain_values_through() {
-        assert_eq!(resolve_env_interpolation("plain-secret").unwrap(), "plain-secret");
+        assert_eq!(
+            resolve_env_interpolation("plain-secret").unwrap(),
+            "plain-secret"
+        );
         assert_eq!(resolve_env_interpolation("price$5").unwrap(), "price$5");
     }
 
@@ -1857,9 +1938,18 @@ mod tests {
 
     #[test]
     fn env_interpolation_rejects_unsupported_patterns() {
-        for bad in ["$VAR", "${VAR:-default}", "prefix-${VAR}", "${}", "${VAR}-suffix"] {
+        for bad in [
+            "$VAR",
+            "${VAR:-default}",
+            "prefix-${VAR}",
+            "${}",
+            "${VAR}-suffix",
+        ] {
             let err = resolve_env_interpolation(bad).unwrap_err().to_string();
-            assert!(err.contains("unsupported env var interpolation"), "{bad}: {err}");
+            assert!(
+                err.contains("unsupported env var interpolation"),
+                "{bad}: {err}"
+            );
         }
     }
 
@@ -1908,7 +1998,8 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn webhook_tls_cert_pem_validation() {
         let mut c = valid_contract();
-        c.webhook_tls_cert_pem = Some("-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----".into());
+        c.webhook_tls_cert_pem =
+            Some("-----BEGIN CERTIFICATE-----\nMIIB...\n-----END CERTIFICATE-----".into());
         assert!(c.validate().is_ok());
 
         let mut invalid_c = valid_contract();
@@ -1935,7 +2026,8 @@ webhook_url = "https://example.com/hook"
             c.webhook_url = url.into();
             let err = c.validate().unwrap_err();
             assert!(
-                err.to_string().contains("resolves to localhost or private IP range"),
+                err.to_string()
+                    .contains("resolves to localhost or private IP range"),
                 "expected rejection for {url}, got: {err}"
             );
         }
@@ -2154,7 +2246,12 @@ webhook_url = "https://example.com/hook"
         let mut c = valid_contract();
         c.max_alerts_per_cycle = Some(0);
         let err = c.validate().unwrap_err();
-        assert!(err.to_string().contains("max_alerts_per_cycle must be >= 1"), "got: {}", err);
+        assert!(
+            err.to_string()
+                .contains("max_alerts_per_cycle must be >= 1"),
+            "got: {}",
+            err
+        );
     }
 
     #[test]
@@ -2175,7 +2272,12 @@ webhook_url = "https://example.com/hook"
             include_xdr_refs: false,
         };
         let err = cfg.validate().unwrap_err();
-        assert!(err.to_string().contains("max_alerts_per_cycle must be >= 1"), "got: {}", err);
+        assert!(
+            err.to_string()
+                .contains("max_alerts_per_cycle must be >= 1"),
+            "got: {}",
+            err
+        );
     }
 
     // ── Issue #462: webhook_timeout_seconds ──────────────────────────────────
@@ -2234,7 +2336,12 @@ webhook_url = "https://example.com/hook"
             include_xdr_refs: false,
         };
         let err = cfg.validate().unwrap_err();
-        assert!(err.to_string().contains("webhook_timeout_seconds must be >= 1"), "got: {}", err);
+        assert!(
+            err.to_string()
+                .contains("webhook_timeout_seconds must be >= 1"),
+            "got: {}",
+            err
+        );
     }
 
     #[test]
@@ -2242,7 +2349,12 @@ webhook_url = "https://example.com/hook"
         let mut c = valid_contract();
         c.webhook_timeout_seconds = Some(0);
         let err = c.validate().unwrap_err();
-        assert!(err.to_string().contains("webhook_timeout_seconds must be >= 1"), "got: {}", err);
+        assert!(
+            err.to_string()
+                .contains("webhook_timeout_seconds must be >= 1"),
+            "got: {}",
+            err
+        );
     }
 
     // ── Issue #543: max_alerts_per_minute ────────────────────────────────────
@@ -2275,7 +2387,8 @@ webhook_url = "https://example.com/hook"
         c.max_alerts_per_minute = Some(0);
         let err = c.validate().unwrap_err();
         assert!(
-            err.to_string().contains("max_alerts_per_minute must be >= 1"),
+            err.to_string()
+                .contains("max_alerts_per_minute must be >= 1"),
             "got: {}",
             err
         );
@@ -2330,7 +2443,8 @@ webhook_url = "https://example.com/hook"
         c.cursor_alias = Some(c.label.clone());
         let err = c.validate().unwrap_err();
         assert!(
-            err.to_string().contains("cursor_alias must differ from the contract label"),
+            err.to_string()
+                .contains("cursor_alias must differ from the contract label"),
             "got: {}",
             err
         );
@@ -2418,8 +2532,14 @@ webhook_url = "https://example.com/hook"
     fn webhook_rule_filter_matches_rule_type_labels() {
         let mut c = valid_contract();
         c.rules = vec![
-            RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(100), threshold_stroops: None }),
-            RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: Some(100), threshold_xlm: None }),
+            RuleEntry::Inline(AlertRule::LargeTransfer {
+                threshold_xlm: Some(100),
+                threshold_stroops: None,
+            }),
+            RuleEntry::Inline(AlertRule::HighFee {
+                threshold_stroops: Some(100),
+                threshold_xlm: None,
+            }),
         ];
         let rule_types: Vec<String> = c
             .rules
@@ -2439,7 +2559,11 @@ webhook_url = "https://example.com/hook"
         let mut c = valid_contract();
         c.webhook_rule_filter = vec!["  ".into()];
         let err = c.validate().unwrap_err();
-        assert!(err.to_string().contains("webhook_rule_filter"), "got: {}", err);
+        assert!(
+            err.to_string().contains("webhook_rule_filter"),
+            "got: {}",
+            err
+        );
     }
 
     #[test]
@@ -2469,7 +2593,11 @@ webhook_url = "https://example.com/hook"
         let mut c = valid_contract();
         c.horizon_url = Some("ftp://horizon.example.com".into());
         let err = c.validate().unwrap_err();
-        assert!(err.to_string().contains("must use http or https"), "got: {}", err);
+        assert!(
+            err.to_string().contains("must use http or https"),
+            "got: {}",
+            err
+        );
     }
 
     // ── Issue #738: strict horizon_url override validation ───────────────────
@@ -2480,7 +2608,11 @@ webhook_url = "https://example.com/hook"
         c.horizon_url = Some("ws://horizon.example.com".into());
         let err = c.validate().unwrap_err();
         assert!(err.to_string().contains("horizon_url"), "got: {}", err);
-        assert!(err.to_string().contains("must use http or https"), "got: {}", err);
+        assert!(
+            err.to_string().contains("must use http or https"),
+            "got: {}",
+            err
+        );
     }
 
     #[test]
@@ -2489,7 +2621,11 @@ webhook_url = "https://example.com/hook"
         c.horizon_url = Some("https://horizon.example.com/api/v1".into());
         let err = c.validate().unwrap_err();
         assert!(err.to_string().contains("horizon_url"), "got: {}", err);
-        assert!(err.to_string().contains("must not include a path"), "got: {}", err);
+        assert!(
+            err.to_string().contains("must not include a path"),
+            "got: {}",
+            err
+        );
     }
 
     #[test]
@@ -2498,7 +2634,11 @@ webhook_url = "https://example.com/hook"
         c.horizon_url = Some("https://horizon.example.com?foo=bar".into());
         let err = c.validate().unwrap_err();
         assert!(err.to_string().contains("horizon_url"), "got: {}", err);
-        assert!(err.to_string().contains("must not include a query"), "got: {}", err);
+        assert!(
+            err.to_string().contains("must not include a query"),
+            "got: {}",
+            err
+        );
     }
 
     #[test]
@@ -2507,7 +2647,11 @@ webhook_url = "https://example.com/hook"
         c.horizon_url = Some("https://horizon.example.com#frag".into());
         let err = c.validate().unwrap_err();
         assert!(err.to_string().contains("horizon_url"), "got: {}", err);
-        assert!(err.to_string().contains("must not include a fragment"), "got: {}", err);
+        assert!(
+            err.to_string().contains("must not include a fragment"),
+            "got: {}",
+            err
+        );
     }
 
     #[test]
@@ -2537,7 +2681,10 @@ webhook_url = "https://example.com/hook"
         c.horizon_url = Some("https://my-private-horizon.example.com".into());
         tracing::subscriber::with_default(sub, || c.validate().unwrap());
         let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        assert!(out.contains("horizon_url override host differs"), "got: {out}");
+        assert!(
+            out.contains("horizon_url override host differs"),
+            "got: {out}"
+        );
         assert!(out.contains("my-private-horizon.example.com"), "got: {out}");
         assert!(out.contains("horizon-testnet.stellar.org"), "got: {out}");
     }
@@ -2554,7 +2701,10 @@ webhook_url = "https://example.com/hook"
         c.horizon_url = Some(Network::Testnet.horizon_base_url().into());
         tracing::subscriber::with_default(sub, || c.validate().unwrap());
         let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        assert!(!out.contains("horizon_url override host differs"), "got: {out}");
+        assert!(
+            !out.contains("horizon_url override host differs"),
+            "got: {out}"
+        );
     }
 
     #[test]
@@ -2570,7 +2720,11 @@ webhook_url = "https://example.com/hook"
         c.contract_id = format!("Ca{}", "A".repeat(54));
         assert_eq!(c.contract_id.len(), 56);
         let err = c.validate().unwrap_err();
-        assert!(err.to_string().contains("A-Z and 2-7"), "unexpected error: {}", err);
+        assert!(
+            err.to_string().contains("A-Z and 2-7"),
+            "unexpected error: {}",
+            err
+        );
     }
 
     #[test]
@@ -2701,7 +2855,11 @@ webhook_url = "https://example.com/hook"
             ca_cert: None,
         });
         let err = c.validate().unwrap_err().to_string();
-        assert!(err.contains("tls.client_key must not be empty"), "got: {}", err);
+        assert!(
+            err.contains("tls.client_key must not be empty"),
+            "got: {}",
+            err
+        );
     }
 
     #[test]
@@ -2760,11 +2918,8 @@ webhook_url = "https://example.com/hook"
     // ── Issue #279: cursor_file validation ───────────────────────────────────
 
     fn cursor_test_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "txwatch-cursor-{}-{}",
-            name,
-            std::process::id()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("txwatch-cursor-{}-{}", name, std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
     }
@@ -2874,7 +3029,10 @@ webhook_url = "https://example.com/hook"
     /// #572: XLM-configured thresholds keep the original label format.
     #[test]
     fn large_transfer_label_xlm_format_unchanged() {
-        assert_eq!(large_transfer_label(Some(10_000), None), "LargeTransfer(>=10000XLM)");
+        assert_eq!(
+            large_transfer_label(Some(10_000), None),
+            "LargeTransfer(>=10000XLM)"
+        );
         assert_eq!(large_transfer_label(None, None), "LargeTransfer");
     }
 
@@ -2887,11 +3045,12 @@ webhook_url = "https://example.com/hook"
 
     #[test]
     fn multi_sig_threshold_rule_parses_from_toml() {
-        let rule: AlertRule = toml::from_str(
-            "type = \"MultiSigThreshold\"\nmin_signers = 2",
-        )
-        .unwrap();
-        assert!(matches!(rule, AlertRule::MultiSigThreshold { min_signers: 2 }));
+        let rule: AlertRule =
+            toml::from_str("type = \"MultiSigThreshold\"\nmin_signers = 2").unwrap();
+        assert!(matches!(
+            rule,
+            AlertRule::MultiSigThreshold { min_signers: 2 }
+        ));
         assert_eq!(rule.label(), "MultiSigThreshold(>2 signers)");
         assert_eq!(rule.rule_type(), "MultiSigThreshold");
     }
@@ -2899,7 +3058,9 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn multi_sig_threshold_rejects_zero_min_signers() {
         let mut contract = valid_contract();
-        contract.rules = vec![RuleEntry::Inline(AlertRule::MultiSigThreshold { min_signers: 0 })];
+        contract.rules = vec![RuleEntry::Inline(AlertRule::MultiSigThreshold {
+            min_signers: 0,
+        })];
         let error = contract.validate().unwrap_err();
         assert!(error.to_string().contains("min_signers must be > 0"));
     }
@@ -2914,14 +3075,20 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn rejects_zero_threshold() {
         let mut c = valid_contract();
-        c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(0), threshold_stroops: None })];
+        c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer {
+            threshold_xlm: Some(0),
+            threshold_stroops: None,
+        })];
         assert!(c.validate().is_err());
     }
 
     #[test]
     fn rejects_too_large_large_transfer_threshold() {
         let mut c = valid_contract();
-        c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(MAX_LARGE_TRANSFER_THRESHOLD_XLM + 1), threshold_stroops: None })];
+        c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer {
+            threshold_xlm: Some(MAX_LARGE_TRANSFER_THRESHOLD_XLM + 1),
+            threshold_stroops: None,
+        })];
         let err = c.validate().unwrap_err();
         assert!(err
             .to_string()
@@ -2954,7 +3121,11 @@ webhook_url = "https://example.com/hook"
             function_names: vec!["set_admin".into(), " ".into()],
         })];
         let err = c.validate().unwrap_err();
-        assert!(err.to_string().contains("blank"), "expected 'blank' in error, got: {}", err);
+        assert!(
+            err.to_string().contains("blank"),
+            "expected 'blank' in error, got: {}",
+            err
+        );
     }
 
     /// Issue #18: single valid entry in function_names should pass validation.
@@ -2986,11 +3157,15 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn contract_type_derives_from_contract_id_prefix() {
         assert_eq!(
-            ContractType::from_contract_id("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            ContractType::from_contract_id(
+                "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ),
             Some(ContractType::Soroban)
         );
         assert_eq!(
-            ContractType::from_contract_id("GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            ContractType::from_contract_id(
+                "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+            ),
             Some(ContractType::Classic)
         );
         assert_eq!(ContractType::from_contract_id("XABC"), None);
@@ -2999,8 +3174,14 @@ webhook_url = "https://example.com/hook"
 
     #[test]
     fn contract_type_serializes_as_lowercase() {
-        assert_eq!(serde_json::to_string(&ContractType::Soroban).unwrap(), "\"soroban\"");
-        assert_eq!(serde_json::to_string(&ContractType::Classic).unwrap(), "\"classic\"");
+        assert_eq!(
+            serde_json::to_string(&ContractType::Soroban).unwrap(),
+            "\"soroban\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ContractType::Classic).unwrap(),
+            "\"classic\""
+        );
         assert_eq!(
             serde_json::from_str::<ContractType>("\"soroban\"").unwrap(),
             ContractType::Soroban
@@ -3023,7 +3204,9 @@ webhook_url = "https://example.com/hook"
 
     #[test]
     fn network_urls() {
-        assert!(Network::Mainnet.horizon_base_url().contains("horizon.stellar.org"));
+        assert!(Network::Mainnet
+            .horizon_base_url()
+            .contains("horizon.stellar.org"));
         assert!(Network::Testnet.horizon_base_url().contains("testnet"));
         assert!(Network::Futurenet.horizon_base_url().contains("futurenet"));
     }
@@ -3118,7 +3301,11 @@ webhook_url = "https://example.com/hook"
         let err = config_with(vec![first, second]).validate().unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("duplicate contract_id"), "got: {}", msg);
-        assert!(msg.contains("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"), "got: {}", msg);
+        assert!(
+            msg.contains("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+            "got: {}",
+            msg
+        );
         assert!(msg.contains("testnet"), "got: {}", msg);
     }
 
@@ -3150,10 +3337,20 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn high_fee_threshold_xlm_normalises_to_stroops() {
         let mut c = valid_contract();
-        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: Some(0), threshold_xlm: Some(1) })];
+        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee {
+            threshold_stroops: Some(0),
+            threshold_xlm: Some(1),
+        })];
         c.validate().unwrap();
-        if let RuleEntry::Inline(AlertRule::HighFee { threshold_stroops, .. }) = &c.rules[0] {
-            assert_eq!(threshold_stroops, &Some(10_000_000), "1 XLM should become 10_000_000 stroops");
+        if let RuleEntry::Inline(AlertRule::HighFee {
+            threshold_stroops, ..
+        }) = &c.rules[0]
+        {
+            assert_eq!(
+                threshold_stroops,
+                &Some(10_000_000),
+                "1 XLM should become 10_000_000 stroops"
+            );
         } else {
             panic!("expected HighFee");
         }
@@ -3162,14 +3359,20 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn high_fee_threshold_xlm_zero_is_rejected() {
         let mut c = valid_contract();
-        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: Some(0), threshold_xlm: Some(0) })];
+        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee {
+            threshold_stroops: Some(0),
+            threshold_xlm: Some(0),
+        })];
         assert!(c.validate().is_err());
     }
 
     #[test]
     fn high_fee_both_thresholds_is_rejected() {
         let mut c = valid_contract();
-        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: Some(100), threshold_xlm: Some(1) })];
+        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee {
+            threshold_stroops: Some(100),
+            threshold_xlm: Some(1),
+        })];
         let err = c.validate().unwrap_err();
         assert!(err.to_string().contains("not both"));
     }
@@ -3177,7 +3380,10 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn high_fee_neither_threshold_is_rejected() {
         let mut c = valid_contract();
-        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: Some(0), threshold_xlm: None })];
+        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee {
+            threshold_stroops: Some(0),
+            threshold_xlm: None,
+        })];
         assert!(c.validate().is_err());
     }
 
@@ -3309,8 +3515,11 @@ webhook_url = "https://example.com/hook"
             };
             let err = cfg.validate().unwrap_err();
             assert!(
-                err.to_string().contains("poll_interval_seconds must be >= 5"),
-                "val={} should be rejected: {}", val, err
+                err.to_string()
+                    .contains("poll_interval_seconds must be >= 5"),
+                "val={} should be rejected: {}",
+                val,
+                err
             );
         }
     }
@@ -3567,7 +3776,9 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn config_watcher_errors_on_missing_path() {
         let missing = std::env::temp_dir().join("txwatch-no-such-config-538.toml");
-        let err = ConfigWatcher::new(&missing).err().expect("missing config must fail");
+        let err = ConfigWatcher::new(&missing)
+            .err()
+            .expect("missing config must fail");
         assert!(
             format!("{:#}", err).contains("cannot resolve config path"),
             "got: {:#}",
@@ -3598,11 +3809,15 @@ webhook_url = "https://example.com/hook"
             self.0.lock().unwrap().extend_from_slice(b);
             Ok(b.len())
         }
-        fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
     }
     impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
         type Writer = BufWriter;
-        fn make_writer(&'a self) -> Self::Writer { self.clone() }
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
     }
 
     #[test]
@@ -3619,7 +3834,10 @@ webhook_url = "https://example.com/hook"
         let mut cfg = config_with(vec![c]);
         tracing::subscriber::with_default(sub, || cfg.resolve_env_vars().unwrap());
         let out = String::from_utf8(buf.0.lock().unwrap().clone()).unwrap();
-        assert!(out.contains("webhook secret loaded from env var TXWATCH_TEST_LOG_SECRET"), "got: {out}");
+        assert!(
+            out.contains("webhook secret loaded from env var TXWATCH_TEST_LOG_SECRET"),
+            "got: {out}"
+        );
         assert!(!out.contains("super-secret-value"), "secret leaked: {out}");
     }
 }
@@ -3632,12 +3850,18 @@ mod issue_regressions {
     fn function_call_count_rejects_invalid_configuration() {
         for (name, min_count) in [(" ", 1), ("transfer", 0)] {
             assert!(AlertRule::FunctionCallCount {
-                function_name: name.into(), min_count,
-            }.validate("example").is_err());
+                function_name: name.into(),
+                min_count,
+            }
+            .validate("example")
+            .is_err());
         }
         assert!(AlertRule::FunctionCallCount {
-            function_name: "transfer".into(), min_count: 2,
-        }.validate("example").is_ok());
+            function_name: "transfer".into(),
+            min_count: 2,
+        }
+        .validate("example")
+        .is_ok());
     }
 
     #[test]
@@ -3727,12 +3951,24 @@ mod issue_regressions {
 
     #[test]
     fn validates_header_names_values_and_transport_fields() {
-        for (name, value) in [("Bad Name", "x"), ("X-Api-Key", "x\r\ny"), ("X-TxWatch-Signature", "x"), ("Host", "x")] {
-            assert!(validate_webhook_headers(&HashMap::from([(name.into(), value.into())])).is_err());
+        for (name, value) in [
+            ("Bad Name", "x"),
+            ("X-Api-Key", "x\r\ny"),
+            ("X-TxWatch-Signature", "x"),
+            ("Host", "x"),
+        ] {
+            assert!(
+                validate_webhook_headers(&HashMap::from([(name.into(), value.into())])).is_err()
+            );
         }
-        assert!(validate_webhook_headers(&HashMap::from([("X-Api-Key".into(), "secret".into())])).is_ok());
+        assert!(
+            validate_webhook_headers(&HashMap::from([("X-Api-Key".into(), "secret".into())]))
+                .is_ok()
+        );
         assert!(validate_webhook_headers(&HashMap::from([
-            ("X-Api-Key".into(), "first".into()), ("x-api-key".into(), "second".into()),
-        ])).is_err());
+            ("X-Api-Key".into(), "first".into()),
+            ("x-api-key".into(), "second".into()),
+        ]))
+        .is_err());
     }
 }

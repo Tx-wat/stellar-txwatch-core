@@ -1,8 +1,4 @@
-use std::{
-    collections::HashMap,
-    sync::atomic::AtomicU64,
-    sync::Mutex,
-};
+use std::{collections::HashMap, sync::atomic::AtomicU64, sync::Mutex};
 
 #[derive(Default)]
 pub(crate) struct Counters {

@@ -9,18 +9,18 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use hex;
 use hmac::{Hmac, Mac};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Certificate, Client, Identity};
+use serde::Serialize;
 use sha2::Sha256;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(feature = "metrics")]
 use std::time::Instant;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 use tracing::{debug, error, info, span, warn, Level};
-use serde::Serialize;
-use std::collections::{BTreeMap, HashMap};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use txwatch_config::{ContractType, Network, TlsConfig};
 use txwatch_rules::AlertPayload;
 
@@ -101,12 +101,12 @@ pub fn group_by_transaction(payloads: &[AlertPayload]) -> Vec<BatchedAlertPayloa
 ///
 /// Returns one [`DeliveryResult`] per POST that was sent.
 pub async fn dispatch_alerts(
-    client:              &Client,
-    url:                 &str,
-    payloads:            &[AlertPayload],
-    secret:              Option<&str>,
+    client: &Client,
+    url: &str,
+    payloads: &[AlertPayload],
+    secret: Option<&str>,
     batch_alerts_per_tx: bool,
-    shutdown:            oneshot::Receiver<()>,
+    shutdown: oneshot::Receiver<()>,
 ) -> Vec<Result<DeliveryResult>> {
     if batch_alerts_per_tx {
         let batches = group_by_transaction(payloads);
@@ -120,9 +120,8 @@ pub async fn dispatch_alerts(
     } else {
         let mut results = Vec::with_capacity(payloads.len());
         for payload in payloads {
-            results.push(
-                send_webhook(client, url, payload, secret, shutdown_reset(&shutdown)).await,
-            );
+            results
+                .push(send_webhook(client, url, payload, secret, shutdown_reset(&shutdown)).await);
         }
         results
     }
@@ -486,11 +485,8 @@ pub fn rebuild_webhook_client(
         _ => None,
     };
 
-    let client = build_contract_webhook_client(
-        tls.as_ref(),
-        new.webhook_tls_cert_pem.as_deref(),
-        settings,
-    )?;
+    let client =
+        build_contract_webhook_client(tls.as_ref(), new.webhook_tls_cert_pem.as_deref(), settings)?;
 
     info!(
         contract = %contract_label,
@@ -551,8 +547,8 @@ pub fn build_pinned_cert_client_with_settings(
 /// Returns `sha256=<hex>` where `<hex>` is the HMAC-SHA256 of `body`. Shared by
 /// [`send_webhook`] and the CLI `test-webhook` path (Issue #554).
 pub fn sign_payload(secret: &str, body: &[u8]) -> String {
-    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
-        .expect("HMAC accepts any key length");
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
     mac.update(body);
     format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
 }
@@ -586,10 +582,10 @@ pub fn rule_matches_filter(rule_type: &str, filter: &[String]) -> bool {
 ///
 /// Returns a [`DeliveryResult`] describing how many attempts were needed.
 pub async fn send_webhook(
-    client:   &Client,
-    url:      &str,
-    payload:  &AlertPayload,
-    secret:   Option<&str>,
+    client: &Client,
+    url: &str,
+    payload: &AlertPayload,
+    secret: Option<&str>,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
     send_webhook_with_backoff(client, url, payload, secret, RETRY_BASE_DELAY, shutdown).await
@@ -609,11 +605,22 @@ pub async fn send_webhook_with_headers(
     let mut fields = HeaderMap::new();
     for (name, value) in headers {
         let name = HeaderName::from_bytes(name.as_bytes())?;
-        let mut value = HeaderValue::from_str(value).map_err(|_| anyhow!("invalid webhook header value"))?;
+        let mut value =
+            HeaderValue::from_str(value).map_err(|_| anyhow!("invalid webhook header value"))?;
         value.set_sensitive(true);
         fields.insert(name, value);
     }
-    send_webhook_with_backoff_opts(client, url, payload, secret, compress, fields, RETRY_BASE_DELAY, shutdown).await
+    send_webhook_with_backoff_opts(
+        client,
+        url,
+        payload,
+        secret,
+        compress,
+        fields,
+        RETRY_BASE_DELAY,
+        shutdown,
+    )
+    .await
 }
 
 /// Convenience wrapper around [`send_webhook`] for one-shot callers that have no
@@ -622,10 +629,10 @@ pub async fn send_webhook_with_headers(
 /// Creates a never-firing shutdown channel internally, so delivery always runs
 /// to completion (or permanent failure) without being aborted mid-backoff.
 pub async fn send_webhook_once(
-    client:  &Client,
-    url:     &str,
+    client: &Client,
+    url: &str,
     payload: &AlertPayload,
-    secret:  Option<&str>,
+    secret: Option<&str>,
 ) -> Result<DeliveryResult> {
     let (tx, rx) = oneshot::channel();
     // Keep the sender alive so the receiver never resolves.
@@ -636,15 +643,22 @@ pub async fn send_webhook_once(
 /// Internal variant of [`send_webhook`] that accepts a custom backoff base duration.
 /// Used by tests to speed up retry testing without changing retry count semantics.
 async fn send_webhook_with_backoff(
-    client:        &Client,
-    url:           &str,
-    payload:       &AlertPayload,
-    secret:        Option<&str>,
-    backoff_base:  Duration,
-    mut shutdown:  oneshot::Receiver<()>,
+    client: &Client,
+    url: &str,
+    payload: &AlertPayload,
+    secret: Option<&str>,
+    backoff_base: Duration,
+    mut shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
     send_webhook_with_backoff_opts(
-        client, url, payload, secret, false, HeaderMap::new(), backoff_base, shutdown,
+        client,
+        url,
+        payload,
+        secret,
+        false,
+        HeaderMap::new(),
+        backoff_base,
+        shutdown,
     )
     .await
 }
@@ -663,14 +677,14 @@ fn gzip_compress(data: &[u8]) -> Result<Vec<u8>> {
 /// Core delivery loop. When `compress` is `true` the serialized payload is
 /// gzip-compressed and sent with `Content-Encoding: gzip` (Issue #540).
 async fn send_webhook_with_backoff_opts(
-    client:        &Client,
-    url:           &str,
-    payload:       &AlertPayload,
-    secret:        Option<&str>,
-    compress:      bool,
-    headers:       HeaderMap,
-    backoff_base:  Duration,
-    mut shutdown:  oneshot::Receiver<()>,
+    client: &Client,
+    url: &str,
+    payload: &AlertPayload,
+    secret: Option<&str>,
+    compress: bool,
+    headers: HeaderMap,
+    backoff_base: Duration,
+    mut shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
     let span = span!(
         Level::INFO,
@@ -768,7 +782,11 @@ async fn send_webhook_with_backoff_opts(
                         "webhook delivered"
                     );
                 }
-                return Ok(DeliveryResult { attempts: attempt, final_status, receiver_id });
+                return Ok(DeliveryResult {
+                    attempts: attempt,
+                    final_status,
+                    receiver_id,
+                });
             }
             Ok(resp) => {
                 let status = resp.status();
@@ -885,10 +903,10 @@ mod webhook_metrics_tests {
 /// body is logged at debug level and otherwise ignored, and shutdown during a
 /// backoff wait aborts the delivery.
 pub async fn send_batched_webhook(
-    client:   &Client,
-    url:      &str,
-    batch:    &BatchedAlertPayload,
-    secret:   Option<&str>,
+    client: &Client,
+    url: &str,
+    batch: &BatchedAlertPayload,
+    secret: Option<&str>,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
     send_batched_webhook_with_backoff(client, url, batch, secret, RETRY_BASE_DELAY, shutdown).await
@@ -896,10 +914,10 @@ pub async fn send_batched_webhook(
 
 /// Internal variant of [`send_batched_webhook`] accepting a custom backoff base.
 async fn send_batched_webhook_with_backoff(
-    client:       &Client,
-    url:          &str,
-    batch:        &BatchedAlertPayload,
-    secret:       Option<&str>,
+    client: &Client,
+    url: &str,
+    batch: &BatchedAlertPayload,
+    secret: Option<&str>,
     backoff_base: Duration,
     mut shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
@@ -933,8 +951,8 @@ async fn send_batched_webhook_with_backoff(
             .body(body.clone());
 
         if let Some(s) = secret {
-            let mut mac = Hmac::<Sha256>::new_from_slice(s.as_bytes())
-                .expect("HMAC accepts any key length");
+            let mut mac =
+                Hmac::<Sha256>::new_from_slice(s.as_bytes()).expect("HMAC accepts any key length");
             mac.update(body.as_bytes());
             let sig = hex::encode(mac.finalize().into_bytes());
             req = req.header("X-TxWatch-Signature", format!("sha256={}", sig));
@@ -985,7 +1003,11 @@ async fn send_batched_webhook_with_backoff(
                         "batched webhook delivered"
                     );
                 }
-                return Ok(DeliveryResult { attempts: attempt, final_status, receiver_id });
+                return Ok(DeliveryResult {
+                    attempts: attempt,
+                    final_status,
+                    receiver_id,
+                });
             }
             Ok(resp) => {
                 let status = resp.status();
@@ -1057,7 +1079,9 @@ async fn send_batched_webhook_with_backoff(
 /// Constant-time verification helper for webhook receivers to verify `X-TxWatch-Signature`
 /// without vulnerability to timing attacks (Issue #354).
 pub fn verify_signature_constant_time(secret: &[u8], body: &[u8], signature_header: &str) -> bool {
-    let expected_hex = signature_header.strip_prefix("sha256=").unwrap_or(signature_header);
+    let expected_hex = signature_header
+        .strip_prefix("sha256=")
+        .unwrap_or(signature_header);
     let expected_bytes = match hex::decode(expected_hex.trim()) {
         Ok(b) => b,
         Err(_) => return false,
@@ -1080,50 +1104,62 @@ pub fn verify_signature_constant_time(secret: &[u8], body: &[u8], signature_head
 
 /// Build a synthetic `AlertPayload` suitable for `test-webhook`.
 pub fn test_payload(label: &str, webhook_url: &str) -> AlertPayload {
-    test_payload_with_network(label, webhook_url, &Network::Testnet, "https://horizon-testnet.stellar.org")
+    test_payload_with_network(
+        label,
+        webhook_url,
+        &Network::Testnet,
+        "https://horizon-testnet.stellar.org",
+    )
 }
 
 /// Build a synthetic `AlertPayload` with an explicit network name and Horizon base URL.
 pub fn test_payload_with_network(
-    label:            &str,
-    webhook_url:      &str,
-    network:          &txwatch_config::Network,
+    label: &str,
+    webhook_url: &str,
+    network: &txwatch_config::Network,
     horizon_base_url: &str,
 ) -> AlertPayload {
-    let now     = Utc::now();
+    let now = Utc::now();
     let tx_hash = "0000000000000000000000000000000000000000000000000000000000000000";
     // Stellar Expert names the mainnet explorer path "public".
-    let explorer_network = if network.as_str() == "mainnet" { "public" } else { network.as_str() };
+    let explorer_network = if network.as_str() == "mainnet" {
+        "public"
+    } else {
+        network.as_str()
+    };
     let contract_id = "CTEST000000000000000000000000000000000000000000000000000";
     AlertPayload {
-        label:               format!("{} (test-webhook to {})", label, webhook_url),
-        contract_id:         contract_id.into(),
-        contract_type:       ContractType::from_contract_id(contract_id)
-                                 .map(|t| t.as_str().to_string())
-                                 .unwrap_or_else(|| "soroban".to_string()),
-        network:             network.as_str().to_string(),
-        network_passphrase:  network.passphrase().to_string(),
-        rule_type:           "TestWebhook".into(),
-        rule_triggered:      "TestWebhook".into(),
-        transaction_hash:    tx_hash.into(),
-        function_name:       Some("test".into()),
-        function_names:      vec!["test".into()],
-        amount_xlm:          None,
-        amount_stroops:      None,
+        label: format!("{} (test-webhook to {})", label, webhook_url),
+        contract_id: contract_id.into(),
+        contract_type: ContractType::from_contract_id(contract_id)
+            .map(|t| t.as_str().to_string())
+            .unwrap_or_else(|| "soroban".to_string()),
+        network: network.as_str().to_string(),
+        network_passphrase: network.passphrase().to_string(),
+        rule_type: "TestWebhook".into(),
+        rule_triggered: "TestWebhook".into(),
+        transaction_hash: tx_hash.into(),
+        function_name: Some("test".into()),
+        function_names: vec!["test".into()],
+        amount_xlm: None,
+        amount_stroops: None,
         fee_charged_stroops: None,
-        operation_count:     None,
-        memo_type:           None,
-        memo:                None,
-        timestamp:           now.timestamp(),
-        timestamp_iso:       now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        horizon_link:        format!("{}/transactions/{}", horizon_base_url, tx_hash),
-        explorer_link:       format!("https://stellar.expert/explorer/{}/tx/{}", explorer_network, tx_hash),
-        ledger_sequence:     None,
-        source_account:      None,
-        result_code:         None,
-        envelope_xdr_ref:    None,
-        result_xdr_ref:      None,
-        tags:                None,
+        operation_count: None,
+        memo_type: None,
+        memo: None,
+        timestamp: now.timestamp(),
+        timestamp_iso: now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        horizon_link: format!("{}/transactions/{}", horizon_base_url, tx_hash),
+        explorer_link: format!(
+            "https://stellar.expert/explorer/{}/tx/{}",
+            explorer_network, tx_hash
+        ),
+        ledger_sequence: None,
+        source_account: None,
+        result_code: None,
+        envelope_xdr_ref: None,
+        result_xdr_ref: None,
+        tags: None,
     }
 }
 
@@ -1147,10 +1183,10 @@ pub(crate) fn dummy_shutdown() -> oneshot::Receiver<()> {
 /// bypassing the public `send_webhook` wrapper.
 #[cfg(test)]
 pub(crate) async fn send_webhook_with_backoff_test(
-    client:       &Client,
-    url:          &str,
-    payload:      &AlertPayload,
-    secret:       Option<&str>,
+    client: &Client,
+    url: &str,
+    payload: &AlertPayload,
+    secret: Option<&str>,
     backoff_base: Duration,
 ) -> Result<DeliveryResult> {
     let (_tx, rx) = oneshot::channel();
@@ -1161,16 +1197,26 @@ pub(crate) async fn send_webhook_with_backoff_test(
 /// Test-only: call the compression-aware delivery loop with a custom backoff base.
 #[cfg(test)]
 pub(crate) async fn send_webhook_with_compression_test(
-    client:       &Client,
-    url:          &str,
-    payload:      &AlertPayload,
-    secret:       Option<&str>,
-    compress:     bool,
+    client: &Client,
+    url: &str,
+    payload: &AlertPayload,
+    secret: Option<&str>,
+    compress: bool,
     backoff_base: Duration,
 ) -> Result<DeliveryResult> {
     let (_tx, rx) = oneshot::channel();
     std::mem::forget(_tx);
-    send_webhook_with_backoff_opts(client, url, payload, secret, compress, HeaderMap::new(), backoff_base, rx).await
+    send_webhook_with_backoff_opts(
+        client,
+        url,
+        payload,
+        secret,
+        compress,
+        HeaderMap::new(),
+        backoff_base,
+        rx,
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1192,9 +1238,17 @@ mod tests {
 
         let headers = HashMap::from([("X-Api-Key".into(), "test-key".into())]);
         let client = build_client().unwrap();
-        send_webhook_with_headers(&client, &server.uri(), &sample_payload(), None, &headers, false, dummy_shutdown())
-            .await
-            .unwrap();
+        send_webhook_with_headers(
+            &client,
+            &server.uri(),
+            &sample_payload(),
+            None,
+            &headers,
+            false,
+            dummy_shutdown(),
+        )
+        .await
+        .unwrap();
     }
 
     // ── TLS integration test helpers (Issues #278, #362, #466) ────────────────
@@ -1217,18 +1271,17 @@ mod tests {
 
     /// A generated PKI bundle: PEM-encoded CA, server cert/key and client cert/key.
     struct TestPki {
-        ca_pem:        String,
-        server_cert:   String,
-        server_key:    String,
-        client_cert:   String,
-        client_key:    String,
+        ca_pem: String,
+        server_cert: String,
+        server_key: String,
+        client_cert: String,
+        client_key: String,
     }
 
     /// Generate a throwaway CA plus a server and client certificate signed by it.
     fn generate_pki() -> TestPki {
         use rcgen::{
-            BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose,
-            SanType,
+            BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose, SanType,
         };
 
         // CA
@@ -1259,7 +1312,9 @@ mod tests {
             KeyUsagePurpose::KeyEncipherment,
         ];
         let server_key = KeyPair::generate().unwrap();
-        let server_cert = server_params.signed_by(&server_key, &ca_cert, &ca_key).unwrap();
+        let server_cert = server_params
+            .signed_by(&server_key, &ca_cert, &ca_key)
+            .unwrap();
 
         // Client cert signed by CA.
         let mut client_params = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -1271,14 +1326,16 @@ mod tests {
             KeyUsagePurpose::KeyEncipherment,
         ];
         let client_key = KeyPair::generate().unwrap();
-        let client_cert = client_params.signed_by(&client_key, &ca_cert, &ca_key).unwrap();
+        let client_cert = client_params
+            .signed_by(&client_key, &ca_cert, &ca_key)
+            .unwrap();
 
         TestPki {
-            ca_pem:      ca_cert.pem(),
+            ca_pem: ca_cert.pem(),
             server_cert: server_cert.pem(),
-            server_key:  server_key.serialize_pem(),
+            server_key: server_key.serialize_pem(),
             client_cert: client_cert.pem(),
-            client_key:  client_key.serialize_pem(),
+            client_key: client_key.serialize_pem(),
         }
     }
 
@@ -1304,7 +1361,9 @@ mod tests {
             KeyUsagePurpose::KeyEncipherment,
         ];
         let client_key = KeyPair::generate().unwrap();
-        let client_cert = client_params.signed_by(&client_key, &ca_cert, &ca_key).unwrap();
+        let client_cert = client_params
+            .signed_by(&client_key, &ca_cert, &ca_key)
+            .unwrap();
 
         (client_cert.pem(), client_key.serialize_pem())
     }
@@ -1313,9 +1372,9 @@ mod tests {
     /// and responds `200 OK` to any request. Returns the bound address and a
     /// shutdown handle.
     struct TlsMockServer {
-        addr:     SocketAddr,
+        addr: SocketAddr,
         shutdown: Option<oneshot::Sender<()>>,
-        handle:   Option<tokio::task::JoinHandle<()>>,
+        handle: Option<tokio::task::JoinHandle<()>>,
     }
 
     impl TlsMockServer {
@@ -1445,34 +1504,34 @@ mod tests {
     fn sample_payload() -> AlertPayload {
         let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
         AlertPayload {
-            label:               "Test Contract".into(),
-            contract_id:         contract_id.into(),
-            contract_type:       ContractType::from_contract_id(contract_id)
-                                     .map(|t| t.as_str().to_string())
-                                     .unwrap_or_else(|| "soroban".to_string()),
-            network:             Network::Testnet.as_str().into(),
-            network_passphrase:  Network::Testnet.passphrase().into(),
-            rule_type:           "AnyTransaction".into(),
-            rule_triggered:      "AnyTransaction".into(),
-            transaction_hash:    "abc123".into(),
-            function_name:       None,
-            function_names:      vec![],
-            amount_xlm:          None,
-            amount_stroops:      None,
+            label: "Test Contract".into(),
+            contract_id: contract_id.into(),
+            contract_type: ContractType::from_contract_id(contract_id)
+                .map(|t| t.as_str().to_string())
+                .unwrap_or_else(|| "soroban".to_string()),
+            network: Network::Testnet.as_str().into(),
+            network_passphrase: Network::Testnet.passphrase().into(),
+            rule_type: "AnyTransaction".into(),
+            rule_triggered: "AnyTransaction".into(),
+            transaction_hash: "abc123".into(),
+            function_name: None,
+            function_names: vec![],
+            amount_xlm: None,
+            amount_stroops: None,
             fee_charged_stroops: None,
-            operation_count:     None,
-            memo_type:           None,
-            memo:                None,
-            timestamp:           1_700_000_000,
-            timestamp_iso:       "2023-11-15T03:13:20Z".into(),
-            horizon_link:        "https://horizon-testnet.stellar.org/transactions/abc123".into(),
-            explorer_link:       "https://stellar.expert/explorer/testnet/tx/abc123".into(),
-            ledger_sequence:     None,
-            source_account:      None,
-            result_code:         None,
-            envelope_xdr_ref:    None,
-            result_xdr_ref:     None,
-            tags:                None,
+            operation_count: None,
+            memo_type: None,
+            memo: None,
+            timestamp: 1_700_000_000,
+            timestamp_iso: "2023-11-15T03:13:20Z".into(),
+            horizon_link: "https://horizon-testnet.stellar.org/transactions/abc123".into(),
+            explorer_link: "https://stellar.expert/explorer/testnet/tx/abc123".into(),
+            ledger_sequence: None,
+            source_account: None,
+            result_code: None,
+            envelope_xdr_ref: None,
+            result_xdr_ref: None,
+            tags: None,
         }
     }
 
@@ -1487,7 +1546,7 @@ mod tests {
             .await;
 
         let client = build_client().unwrap();
-        let url    = format!("{}/hook", server.uri());
+        let url = format!("{}/hook", server.uri());
         let result = send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown()).await;
         assert!(result.is_ok());
         let delivery = result.unwrap();
@@ -1511,7 +1570,7 @@ mod tests {
             .await;
 
         let client = build_client().unwrap();
-        let url    = format!("{}/hook", server.uri());
+        let url = format!("{}/hook", server.uri());
         let result = send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown()).await;
         assert!(result.is_ok());
     }
@@ -1531,8 +1590,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client   = Client::new();
-        let url      = format!("{}/hook", server.uri());
+        let client = Client::new();
+        let url = format!("{}/hook", server.uri());
         let delivery = send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown())
             .await
             .expect("should succeed on second attempt");
@@ -1547,15 +1606,14 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/hook"))
             .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_string(r#"{"error":"something went wrong"}"#),
+                ResponseTemplate::new(200).set_body_string(r#"{"error":"something went wrong"}"#),
             )
             .expect(1)
             .mount(&server)
             .await;
 
-        let client   = build_client().unwrap();
-        let url      = format!("{}/hook", server.uri());
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
         let delivery = send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown())
             .await
             .expect("200 with error body should be treated as success");
@@ -1573,16 +1631,18 @@ mod tests {
             .await;
 
         let payload = sample_payload();
-        let body    = serde_json::to_string(&payload).unwrap();
-        let secret  = "test-secret";
+        let body = serde_json::to_string(&payload).unwrap();
+        let secret = "test-secret";
 
         let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
         mac.update(body.as_bytes());
         let expected = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
 
         let client = build_client().unwrap();
-        let url    = format!("{}/hook", server.uri());
-        send_webhook(&client, &url, &payload, Some(secret), dummy_shutdown()).await.unwrap();
+        let url = format!("{}/hook", server.uri());
+        send_webhook(&client, &url, &payload, Some(secret), dummy_shutdown())
+            .await
+            .unwrap();
 
         // The raw secret is never sent; only the HMAC signature header is.
         let requests = server.received_requests().await.unwrap();
@@ -1590,10 +1650,22 @@ mod tests {
         assert_eq!(sig, &expected);
 
         // Constant time verification succeeds
-        assert!(verify_signature_constant_time(secret.as_bytes(), body.as_bytes(), sig.as_str()));
+        assert!(verify_signature_constant_time(
+            secret.as_bytes(),
+            body.as_bytes(),
+            sig.as_str()
+        ));
         // Rejects mismatched signature
-        assert!(!verify_signature_constant_time(secret.as_bytes(), b"tampered body", sig.as_str()));
-        assert!(!verify_signature_constant_time(b"wrong-secret", body.as_bytes(), sig.as_str()));
+        assert!(!verify_signature_constant_time(
+            secret.as_bytes(),
+            b"tampered body",
+            sig.as_str()
+        ));
+        assert!(!verify_signature_constant_time(
+            b"wrong-secret",
+            body.as_bytes(),
+            sig.as_str()
+        ));
     }
 
     #[tokio::test]
@@ -1606,8 +1678,10 @@ mod tests {
             .await;
 
         let client = build_client().unwrap();
-        let url    = format!("{}/hook", server.uri());
-        send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown()).await.unwrap();
+        let url = format!("{}/hook", server.uri());
+        send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown())
+            .await
+            .unwrap();
 
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1);
@@ -1627,10 +1701,10 @@ mod tests {
             .await;
 
         let client = build_client().unwrap();
-        let url    = format!("{}/hook", server.uri());
-        let result = send_webhook_with_backoff_test(
-            &client, &url, &sample_payload(), None, Duration::ZERO,
-        ).await;
+        let url = format!("{}/hook", server.uri());
+        let result =
+            send_webhook_with_backoff_test(&client, &url, &sample_payload(), None, Duration::ZERO)
+                .await;
         assert!(result.is_err());
     }
 
@@ -1645,19 +1719,28 @@ mod tests {
             .await;
 
         let client = build_client().unwrap();
-        let url    = format!("{}/hook", server.uri());
+        let url = format!("{}/hook", server.uri());
 
         let (tx, rx) = oneshot::channel::<()>();
         // Trigger shutdown immediately.
         let _ = tx.send(());
 
         let result = send_webhook_with_backoff(
-            &client, &url, &sample_payload(), None, Duration::from_secs(60), rx,
-        ).await;
+            &client,
+            &url,
+            &sample_payload(),
+            None,
+            Duration::from_secs(60),
+            rx,
+        )
+        .await;
         assert!(result.is_err());
         let msg = result.unwrap_err().to_string();
-        assert!(msg.contains("shutdown") || msg.contains("aborted") || msg.contains("retry"),
-            "expected shutdown-related error, got: {}", msg);
+        assert!(
+            msg.contains("shutdown") || msg.contains("aborted") || msg.contains("retry"),
+            "expected shutdown-related error, got: {}",
+            msg
+        );
     }
 
     /// Issue #553: an empty filter delivers every rule type.
@@ -1692,7 +1775,11 @@ mod tests {
         let body = b"{\"hello\":\"world\"}";
         let sig = sign_payload(secret, body);
         assert!(sig.starts_with("sha256="));
-        assert!(verify_signature_constant_time(secret.as_bytes(), body, &sig));
+        assert!(verify_signature_constant_time(
+            secret.as_bytes(),
+            body,
+            &sig
+        ));
         assert!(!verify_signature_constant_time(b"wrong", body, &sig));
     }
 
@@ -1703,7 +1790,10 @@ mod tests {
         assert!(p.label.contains("My Contract"));
         assert_eq!(p.rule_triggered, "TestWebhook");
         assert_eq!(p.contract_id.len(), 56, "contract_id must be 56 characters");
-        assert!(p.contract_id.starts_with('C'), "contract_id must start with 'C'");
+        assert!(
+            p.contract_id.starts_with('C'),
+            "contract_id must start with 'C'"
+        );
         assert!(p.horizon_link.contains("/transactions/"));
         assert!(p.explorer_link.contains("stellar.expert"));
         assert!(p.contract_type == *"soroban");
@@ -1723,10 +1813,14 @@ mod tests {
         use txwatch_config::Network;
 
         let p = test_payload_with_network(
-            "Label", "https://example.com/hook",
-            &Network::Mainnet, "https://horizon.stellar.org",
+            "Label",
+            "https://example.com/hook",
+            &Network::Mainnet,
+            "https://horizon.stellar.org",
         );
-        assert!(p.horizon_link.starts_with("https://horizon.stellar.org/transactions/"));
+        assert!(p
+            .horizon_link
+            .starts_with("https://horizon.stellar.org/transactions/"));
         assert!(p.explorer_link.contains("/explorer/public/"));
         assert!(!p.explorer_link.contains("/explorer/mainnet/"));
         assert!(p.explorer_link.contains(&p.transaction_hash));
@@ -1753,15 +1847,15 @@ mod tests {
             .await;
 
         let client = build_client().unwrap();
-        let url    = format!("{}/hook", server.uri());
+        let url = format!("{}/hook", server.uri());
         let result = send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown()).await;
         assert!(result.is_ok());
     }
 
     #[tokio::test]
     async fn content_length_header_is_present_and_correct() {
-        let server  = MockServer::start().await;
-        let body    = serde_json::to_string(&sample_payload()).unwrap();
+        let server = MockServer::start().await;
+        let body = serde_json::to_string(&sample_payload()).unwrap();
 
         Mock::given(method("POST"))
             .and(path("/hook"))
@@ -1772,7 +1866,7 @@ mod tests {
             .await;
 
         let client = Client::new();
-        let url    = format!("{}/hook", server.uri());
+        let url = format!("{}/hook", server.uri());
         let result = send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown()).await;
         assert!(result.is_ok());
     }
@@ -1800,7 +1894,12 @@ mod tests {
         let client = build_client().unwrap();
         let url = format!("{}/hook", server.uri());
         let delivery = send_webhook_with_compression_test(
-            &client, &url, &payload, Some(secret), true, Duration::ZERO,
+            &client,
+            &url,
+            &payload,
+            Some(secret),
+            true,
+            Duration::ZERO,
         )
         .await
         .expect("compressed delivery should succeed");
@@ -1822,7 +1921,12 @@ mod tests {
         assert_eq!(decompressed, json_body);
 
         // Signature is computed over the uncompressed JSON body.
-        let sig = req.headers.get("x-txwatch-signature").unwrap().to_str().unwrap();
+        let sig = req
+            .headers
+            .get("x-txwatch-signature")
+            .unwrap()
+            .to_str()
+            .unwrap();
         assert!(verify_signature_constant_time(
             secret.as_bytes(),
             json_body.as_bytes(),
@@ -1847,11 +1951,9 @@ mod tests {
 
         let client = build_client().unwrap();
         let url = format!("{}/hook", server.uri());
-        send_webhook_with_compression_test(
-            &client, &url, &payload, None, false, Duration::ZERO,
-        )
-        .await
-        .expect("uncompressed delivery should succeed");
+        send_webhook_with_compression_test(&client, &url, &payload, None, false, Duration::ZERO)
+            .await
+            .expect("uncompressed delivery should succeed");
 
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1);
@@ -1932,14 +2034,9 @@ mod tests {
         let client = build_tls_client(&tls).expect("build_tls_client should succeed");
         let url = server.url("/hook");
         // Zero backoff keeps the test fast; the handshake must still fail.
-        let result = send_webhook_with_backoff_test(
-            &client,
-            &url,
-            &sample_payload(),
-            None,
-            Duration::ZERO,
-        )
-        .await;
+        let result =
+            send_webhook_with_backoff_test(&client, &url, &sample_payload(), None, Duration::ZERO)
+                .await;
         assert!(
             result.is_err(),
             "delivery with an untrusted client cert must fail, got: {:?}",
@@ -1957,18 +2054,15 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/hook"))
-            .respond_with(
-                ResponseTemplate::new(429).insert_header("Retry-After", "2"),
-            )
+            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "2"))
             .mount(&server)
             .await;
 
         let client = build_client().unwrap();
         let url = format!("{}/hook", server.uri());
-        let result = send_webhook_with_backoff_test(
-            &client, &url, &sample_payload(), None, Duration::ZERO,
-        )
-        .await;
+        let result =
+            send_webhook_with_backoff_test(&client, &url, &sample_payload(), None, Duration::ZERO)
+                .await;
         assert!(result.is_err());
 
         // Reconstruct the schedule the same way the terminal log does.
@@ -2003,8 +2097,8 @@ mod tests {
         let pki = generate_pki();
         let server = TlsMockServer::start(&pki).await;
 
-        let client = build_pinned_cert_client(&pki.ca_pem)
-            .expect("build_pinned_cert_client should succeed");
+        let client =
+            build_pinned_cert_client(&pki.ca_pem).expect("build_pinned_cert_client should succeed");
         let url = server.url("/hook");
         let delivery = send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown())
             .await
@@ -2088,7 +2182,8 @@ mod tests {
             payload_with_rule("tx1", "RuleA"),
             payload_with_rule("tx1", "RuleB"),
         ];
-        let results = dispatch_alerts(&client, &url, &payloads, None, false, dummy_shutdown()).await;
+        let results =
+            dispatch_alerts(&client, &url, &payloads, None, false, dummy_shutdown()).await;
         assert_eq!(results.len(), 2);
         assert!(results.iter().all(|r| r.is_ok()));
 
@@ -2105,26 +2200,11 @@ mod tests {
 
     #[test]
     fn delivery_config_changed_detects_url_and_tls_changes() {
-        let base = DeliveryConfigSnapshot::new(
-            "https://a.example/hook",
-            None,
-            None,
-            None,
-        );
-        let same = DeliveryConfigSnapshot::new(
-            "https://a.example/hook",
-            None,
-            None,
-            None,
-        );
+        let base = DeliveryConfigSnapshot::new("https://a.example/hook", None, None, None);
+        let same = DeliveryConfigSnapshot::new("https://a.example/hook", None, None, None);
         assert!(!delivery_config_changed(&base, &same));
 
-        let url_changed = DeliveryConfigSnapshot::new(
-            "https://b.example/hook",
-            None,
-            None,
-            None,
-        );
+        let url_changed = DeliveryConfigSnapshot::new("https://b.example/hook", None, None, None);
         assert!(delivery_config_changed(&base, &url_changed));
 
         let tls = TlsConfig {
@@ -2132,12 +2212,8 @@ mod tests {
             client_key: "/tmp/c.key".into(),
             ca_cert: None,
         };
-        let tls_changed = DeliveryConfigSnapshot::new(
-            "https://a.example/hook",
-            None,
-            Some(&tls),
-            None,
-        );
+        let tls_changed =
+            DeliveryConfigSnapshot::new("https://a.example/hook", None, Some(&tls), None);
         assert!(delivery_config_changed(&base, &tls_changed));
     }
 
@@ -2146,7 +2222,10 @@ mod tests {
         let settings = HttpClientSettings::default();
         let snap = DeliveryConfigSnapshot::new("https://a.example/hook", None, None, None);
         let rebuilt = rebuild_webhook_client("ContractA", &snap, &snap, &settings).unwrap();
-        assert!(rebuilt.is_none(), "unchanged delivery config must not rebuild");
+        assert!(
+            rebuilt.is_none(),
+            "unchanged delivery config must not rebuild"
+        );
     }
 
     #[tokio::test]
@@ -2161,26 +2240,24 @@ mod tests {
             .await;
 
         let settings = HttpClientSettings::default();
-        let old_snap = DeliveryConfigSnapshot::new(
-            &format!("{}/hook", old_server.uri()),
-            None,
-            None,
-            None,
-        );
-        let new_snap = DeliveryConfigSnapshot::new(
-            &format!("{}/hook", new_server.uri()),
-            None,
-            None,
-            None,
-        );
+        let old_snap =
+            DeliveryConfigSnapshot::new(&format!("{}/hook", old_server.uri()), None, None, None);
+        let new_snap =
+            DeliveryConfigSnapshot::new(&format!("{}/hook", new_server.uri()), None, None, None);
 
         let client = rebuild_webhook_client("ContractA", &old_snap, &new_snap, &settings)
             .unwrap()
             .expect("URL change must trigger rebuild");
 
-        send_webhook(&client, &new_snap.webhook_url, &sample_payload(), None, dummy_shutdown())
-            .await
-            .expect("delivery to new receiver should succeed");
+        send_webhook(
+            &client,
+            &new_snap.webhook_url,
+            &sample_payload(),
+            None,
+            dummy_shutdown(),
+        )
+        .await
+        .expect("delivery to new receiver should succeed");
 
         assert!(old_server.received_requests().await.unwrap().is_empty());
         assert_eq!(new_server.received_requests().await.unwrap().len(), 1);

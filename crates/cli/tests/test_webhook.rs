@@ -1,7 +1,6 @@
 use std::{
     collections::HashMap,
-    env,
-    fs,
+    env, fs,
     io::{BufRead, BufReader, Read, Write},
     net::TcpListener,
     path::PathBuf,
@@ -71,10 +70,7 @@ fn spawn_status_receiver(
         let mut body = vec![0u8; content_length];
         reader.read_exact(&mut body).unwrap();
         let response = format!("{status_line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-        reader
-            .get_mut()
-            .write_all(response.as_bytes())
-            .unwrap();
+        reader.get_mut().write_all(response.as_bytes()).unwrap();
 
         (headers, body)
     });
@@ -201,9 +197,7 @@ fn test_webhook_hmac_signature_empty_body() {
     let signature = expected_signature(b"mysecret", b"");
     assert!(signature.starts_with("sha256="));
     assert_eq!(signature["sha256=".len()..].len(), 64);
-    assert!(
-        signature["sha256=".len()..]
-            .chars()
-            .all(|c| c.is_ascii_hexdigit())
-    );
+    assert!(signature["sha256=".len()..]
+        .chars()
+        .all(|c| c.is_ascii_hexdigit()));
 }

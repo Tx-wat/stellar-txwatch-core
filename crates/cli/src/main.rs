@@ -113,7 +113,12 @@ struct Cli {
     version: Option<bool>,
 
     /// Path to the TOML config file [env: TXWATCH_CONFIG]
-    #[arg(short, long, env = "TXWATCH_CONFIG", default_value = "config/example.toml")]
+    #[arg(
+        short,
+        long,
+        env = "TXWATCH_CONFIG",
+        default_value = "config/example.toml"
+    )]
     config: PathBuf,
 
     #[command(subcommand)]
@@ -580,32 +585,162 @@ struct PayloadField {
 /// contract fixture `tests/contracts/payload-v1.json`.
 fn payload_fields() -> Vec<PayloadField> {
     vec![
-        PayloadField { name: "label",               kind: "string",   always_present: true,  note: "Contract label from config." },
-        PayloadField { name: "contract_id",         kind: "string",   always_present: true,  note: "Watched contract address." },
-        PayloadField { name: "contract_type",       kind: "string",   always_present: true,  note: "`soroban` or `classic`." },
-        PayloadField { name: "network",             kind: "string",   always_present: true,  note: "`mainnet` / `testnet` / `futurenet`." },
-        PayloadField { name: "network_passphrase",  kind: "string",   always_present: true,  note: "Canonical Stellar network passphrase." },
-        PayloadField { name: "rule_type",           kind: "string",   always_present: true,  note: "Stable machine-readable rule name." },
-        PayloadField { name: "rule_triggered",      kind: "string",   always_present: true,  note: "Human-readable rule description." },
-        PayloadField { name: "transaction_hash",    kind: "string",   always_present: true,  note: "Horizon transaction hash." },
-        PayloadField { name: "function_name",       kind: "string?",  always_present: true,  note: "First invoked function, when any." },
-        PayloadField { name: "function_names",      kind: "string[]", always_present: true,  note: "All invoked functions." },
-        PayloadField { name: "amount_xlm",          kind: "integer?", always_present: true,  note: "Transferred amount in whole XLM." },
-        PayloadField { name: "amount_stroops",      kind: "integer?", always_present: true,  note: "Transferred amount in stroops." },
-        PayloadField { name: "fee_charged_stroops", kind: "integer?", always_present: true,  note: "Fee charged, in stroops." },
-        PayloadField { name: "operation_count",     kind: "integer?", always_present: true,  note: "Operations in the transaction." },
-        PayloadField { name: "memo_type",           kind: "string?",  always_present: true,  note: "Memo type, when present." },
-        PayloadField { name: "memo",                kind: "string?",  always_present: true,  note: "Memo value, when present." },
-        PayloadField { name: "timestamp",           kind: "integer",  always_present: true,  note: "Creation time, unix seconds." },
-        PayloadField { name: "timestamp_iso",       kind: "string",   always_present: true,  note: "Creation time, RFC 3339." },
-        PayloadField { name: "horizon_link",       kind: "string",   always_present: true,  note: "Canonical Horizon transaction URL." },
-        PayloadField { name: "explorer_link",      kind: "string",   always_present: true,  note: "Stellar Expert transaction URL." },
-        PayloadField { name: "ledger_sequence",     kind: "integer?", always_present: true,  note: "Ledger sequence, when known." },
-        PayloadField { name: "source_account",      kind: "string?",  always_present: true,  note: "Transaction source account." },
-        PayloadField { name: "result_code",         kind: "integer?", always_present: true,  note: "#703: decoded Horizon result code (nullable)." },
-        PayloadField { name: "envelope_xdr_ref",    kind: "string",   always_present: false, note: "#703: raw envelope XDR; only with `include_xdr_refs`." },
-        PayloadField { name: "result_xdr_ref",      kind: "string",   always_present: false, note: "#703: raw result XDR; only with `include_xdr_refs`." },
-        PayloadField { name: "tags",                kind: "object?",  always_present: false, note: "Contract tags, when configured." },
+        PayloadField {
+            name: "label",
+            kind: "string",
+            always_present: true,
+            note: "Contract label from config.",
+        },
+        PayloadField {
+            name: "contract_id",
+            kind: "string",
+            always_present: true,
+            note: "Watched contract address.",
+        },
+        PayloadField {
+            name: "contract_type",
+            kind: "string",
+            always_present: true,
+            note: "`soroban` or `classic`.",
+        },
+        PayloadField {
+            name: "network",
+            kind: "string",
+            always_present: true,
+            note: "`mainnet` / `testnet` / `futurenet`.",
+        },
+        PayloadField {
+            name: "network_passphrase",
+            kind: "string",
+            always_present: true,
+            note: "Canonical Stellar network passphrase.",
+        },
+        PayloadField {
+            name: "rule_type",
+            kind: "string",
+            always_present: true,
+            note: "Stable machine-readable rule name.",
+        },
+        PayloadField {
+            name: "rule_triggered",
+            kind: "string",
+            always_present: true,
+            note: "Human-readable rule description.",
+        },
+        PayloadField {
+            name: "transaction_hash",
+            kind: "string",
+            always_present: true,
+            note: "Horizon transaction hash.",
+        },
+        PayloadField {
+            name: "function_name",
+            kind: "string?",
+            always_present: true,
+            note: "First invoked function, when any.",
+        },
+        PayloadField {
+            name: "function_names",
+            kind: "string[]",
+            always_present: true,
+            note: "All invoked functions.",
+        },
+        PayloadField {
+            name: "amount_xlm",
+            kind: "integer?",
+            always_present: true,
+            note: "Transferred amount in whole XLM.",
+        },
+        PayloadField {
+            name: "amount_stroops",
+            kind: "integer?",
+            always_present: true,
+            note: "Transferred amount in stroops.",
+        },
+        PayloadField {
+            name: "fee_charged_stroops",
+            kind: "integer?",
+            always_present: true,
+            note: "Fee charged, in stroops.",
+        },
+        PayloadField {
+            name: "operation_count",
+            kind: "integer?",
+            always_present: true,
+            note: "Operations in the transaction.",
+        },
+        PayloadField {
+            name: "memo_type",
+            kind: "string?",
+            always_present: true,
+            note: "Memo type, when present.",
+        },
+        PayloadField {
+            name: "memo",
+            kind: "string?",
+            always_present: true,
+            note: "Memo value, when present.",
+        },
+        PayloadField {
+            name: "timestamp",
+            kind: "integer",
+            always_present: true,
+            note: "Creation time, unix seconds.",
+        },
+        PayloadField {
+            name: "timestamp_iso",
+            kind: "string",
+            always_present: true,
+            note: "Creation time, RFC 3339.",
+        },
+        PayloadField {
+            name: "horizon_link",
+            kind: "string",
+            always_present: true,
+            note: "Canonical Horizon transaction URL.",
+        },
+        PayloadField {
+            name: "explorer_link",
+            kind: "string",
+            always_present: true,
+            note: "Stellar Expert transaction URL.",
+        },
+        PayloadField {
+            name: "ledger_sequence",
+            kind: "integer?",
+            always_present: true,
+            note: "Ledger sequence, when known.",
+        },
+        PayloadField {
+            name: "source_account",
+            kind: "string?",
+            always_present: true,
+            note: "Transaction source account.",
+        },
+        PayloadField {
+            name: "result_code",
+            kind: "integer?",
+            always_present: true,
+            note: "#703: decoded Horizon result code (nullable).",
+        },
+        PayloadField {
+            name: "envelope_xdr_ref",
+            kind: "string",
+            always_present: false,
+            note: "#703: raw envelope XDR; only with `include_xdr_refs`.",
+        },
+        PayloadField {
+            name: "result_xdr_ref",
+            kind: "string",
+            always_present: false,
+            note: "#703: raw result XDR; only with `include_xdr_refs`.",
+        },
+        PayloadField {
+            name: "tags",
+            kind: "object?",
+            always_present: false,
+            note: "Contract tags, when configured.",
+        },
     ]
 }
 
@@ -619,17 +754,61 @@ struct ConfigDefault {
 /// Documented configuration defaults table.
 fn config_defaults() -> Vec<ConfigDefault> {
     vec![
-        ConfigDefault { key: "poll_interval_seconds",           default: "(required)", note: "Seconds between poll cycles; must be >= 5." },
-        ConfigDefault { key: "webhook_timeout_seconds",          default: "15",        note: "Per-request webhook delivery timeout." },
-        ConfigDefault { key: "http_pool_max_idle_per_host",      default: "10",        note: "Idle connections per host." },
-        ConfigDefault { key: "http_tcp_keepalive_secs",           default: "30",       note: "TCP keepalive; 0 disables." },
-        ConfigDefault { key: "max_alerts_per_cycle",             default: "(none)",    note: "Unlimited when unset." },
-        ConfigDefault { key: "include_xdr_refs",                  default: "false",     note: "#703: append raw XDR reference fields to payloads." },
-        ConfigDefault { key: "horizon_startup_check",             default: "false",     note: "Warn-only Horizon startup probe." },
-        ConfigDefault { key: "contracts.enabled",                default: "true",      note: "Set false to pause a contract." },
-        ConfigDefault { key: "contracts.webhook_compress",       default: "false",     note: "Gzip webhook bodies." },
-        ConfigDefault { key: "contracts.webhook_rule_filter",    default: "[]",        note: "Empty list delivers all rule types." },
-        ConfigDefault { key: "contracts.include_xdr_refs",       default: "false",     note: "#703 per-contract XDR knob; enables the fields when true." },
+        ConfigDefault {
+            key: "poll_interval_seconds",
+            default: "(required)",
+            note: "Seconds between poll cycles; must be >= 5.",
+        },
+        ConfigDefault {
+            key: "webhook_timeout_seconds",
+            default: "15",
+            note: "Per-request webhook delivery timeout.",
+        },
+        ConfigDefault {
+            key: "http_pool_max_idle_per_host",
+            default: "10",
+            note: "Idle connections per host.",
+        },
+        ConfigDefault {
+            key: "http_tcp_keepalive_secs",
+            default: "30",
+            note: "TCP keepalive; 0 disables.",
+        },
+        ConfigDefault {
+            key: "max_alerts_per_cycle",
+            default: "(none)",
+            note: "Unlimited when unset.",
+        },
+        ConfigDefault {
+            key: "include_xdr_refs",
+            default: "false",
+            note: "#703: append raw XDR reference fields to payloads.",
+        },
+        ConfigDefault {
+            key: "horizon_startup_check",
+            default: "false",
+            note: "Warn-only Horizon startup probe.",
+        },
+        ConfigDefault {
+            key: "contracts.enabled",
+            default: "true",
+            note: "Set false to pause a contract.",
+        },
+        ConfigDefault {
+            key: "contracts.webhook_compress",
+            default: "false",
+            note: "Gzip webhook bodies.",
+        },
+        ConfigDefault {
+            key: "contracts.webhook_rule_filter",
+            default: "[]",
+            note: "Empty list delivers all rule types.",
+        },
+        ConfigDefault {
+            key: "contracts.include_xdr_refs",
+            default: "false",
+            note: "#703 per-contract XDR knob; enables the fields when true.",
+        },
     ]
 }
 
@@ -641,7 +820,11 @@ fn render_payload_fields_markdown() -> String {
             "| `{}` | `{}` | {} | {} |\n",
             field.name,
             field.kind,
-            if field.always_present { "yes" } else { "optional" },
+            if field.always_present {
+                "yes"
+            } else {
+                "optional"
+            },
             field.note
         ));
     }
@@ -673,15 +856,11 @@ fn documented_rule_variants(markdown: &str) -> Vec<String> {
         .filter_map(|line| {
             let rest = line.strip_prefix("### ")?;
             let name = rest.trim().trim_matches('`').trim();
-            let looks_like_variant =
-                !name.is_empty()
-                    && name
-                        .chars()
-                        .enumerate()
-                        .all(|(i, c)| {
-                            c.is_ascii_alphanumeric()
-                                && (i != 0 || c.is_ascii_uppercase())
-                        });
+            let looks_like_variant = !name.is_empty()
+                && name
+                    .chars()
+                    .enumerate()
+                    .all(|(i, c)| c.is_ascii_alphanumeric() && (i != 0 || c.is_ascii_uppercase()));
             looks_like_variant.then(|| name.to_string())
         })
         .collect()
@@ -889,7 +1068,11 @@ async fn main() -> Result<()> {
             Ok(())
         }
 
-        Command::Validate { check_webhooks, check_contracts, output } => {
+        Command::Validate {
+            check_webhooks,
+            check_contracts,
+            output,
+        } => {
             let cfg = AppConfig::from_file(&cli.config)
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
             match output {
@@ -953,7 +1136,12 @@ async fn main() -> Result<()> {
             Ok(())
         }
 
-        Command::TestWebhook { url, label, secret, timeout } => {
+        Command::TestWebhook {
+            url,
+            label,
+            secret,
+            timeout,
+        } => {
             let cfg = AppConfig::from_file(&cli.config)
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
             let first_contract = cfg.contracts.first().ok_or_else(|| {
@@ -1002,7 +1190,11 @@ async fn main() -> Result<()> {
             Ok(())
         }
 
-        Command::ListRules { output, check_docs, docs } => {
+        Command::ListRules {
+            output,
+            check_docs,
+            docs,
+        } => {
             match output {
                 OutputFormat::Text => print!("{}", render_rules_table()),
                 OutputFormat::Json => {
@@ -1039,18 +1231,24 @@ async fn main() -> Result<()> {
             Ok(())
         }
 
-        Command::ConfigExport { output: output_path, json } => {
+        Command::ConfigExport {
+            output: output_path,
+            json,
+        } => {
             let cfg = AppConfig::from_file(&cli.config)
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
             let content = if json {
-                cfg.export_json().context("failed to export config as JSON")?
+                cfg.export_json()
+                    .context("failed to export config as JSON")?
             } else {
-                cfg.export_toml().context("failed to export config as TOML")?
+                cfg.export_toml()
+                    .context("failed to export config as TOML")?
             };
             match output_path {
                 Some(path) => {
-                    std::fs::write(&path, &content)
-                        .with_context(|| format!("failed to write export to '{}'", path.display()))?;
+                    std::fs::write(&path, &content).with_context(|| {
+                        format!("failed to write export to '{}'", path.display())
+                    })?;
                     eprintln!("config exported to {}", path.display());
                 }
                 None => print!("{}", content),
@@ -1061,8 +1259,9 @@ async fn main() -> Result<()> {
         Command::Import { from, output } => {
             let raw = std::fs::read_to_string(&from)
                 .with_context(|| format!("failed to read import file '{}'", from.display()))?;
-            let doc: ImportDocument = serde_json::from_str(&raw)
-                .with_context(|| format!("failed to parse JSON import file '{}'", from.display()))?;
+            let doc: ImportDocument = serde_json::from_str(&raw).with_context(|| {
+                format!("failed to parse JSON import file '{}'", from.display())
+            })?;
 
             let errors = validate_import(&doc);
             if !errors.is_empty() {
@@ -1101,7 +1300,8 @@ async fn main() -> Result<()> {
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
 
             if let Some(labels) = &contracts {
-                cfg.contracts.retain(|c| labels.iter().any(|l| l == &c.label));
+                cfg.contracts
+                    .retain(|c| labels.iter().any(|l| l == &c.label));
             }
 
             if poll_once {
@@ -1113,7 +1313,15 @@ async fn main() -> Result<()> {
                 return Ok(());
             }
 
-            run_watch(cli.config, cfg, dry_run, from_beginning, stream_addr, stream_token).await
+            run_watch(
+                cli.config,
+                cfg,
+                dry_run,
+                from_beginning,
+                stream_addr,
+                stream_token,
+            )
+            .await
         }
     }
 }

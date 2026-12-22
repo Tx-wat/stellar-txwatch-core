@@ -29,11 +29,14 @@ fn write_temp_config(name: &str, contents: &str) -> PathBuf {
 #[test]
 fn example_toml_parses_and_validates_successfully() {
     let path = project_root().join("config").join("example.toml");
-    let cfg = AppConfig::from_file(&path)
-        .expect("example.toml should parse and validate successfully");
+    let cfg =
+        AppConfig::from_file(&path).expect("example.toml should parse and validate successfully");
 
     assert_eq!(cfg.poll_interval_seconds, 10);
-    assert!(!cfg.contracts.is_empty(), "example config should define contracts");
+    assert!(
+        !cfg.contracts.is_empty(),
+        "example config should define contracts"
+    );
     // Template expansion must have produced concrete inline rules.
     for contract in &cfg.contracts {
         assert!(
@@ -101,16 +104,15 @@ admin-watch = [{ type = "AdminFunctionCalled", function_names = ["set_admin"] }]
         .contracts
         .iter()
         .flat_map(|contract| {
-            contract
-                .rules
-                .iter()
-                .map(|entry| match entry {
-                    txwatch_config::RuleEntry::Inline(rule) => rule.label(),
-                    txwatch_config::RuleEntry::Template(name) => name.clone(),
-                })
+            contract.rules.iter().map(|entry| match entry {
+                txwatch_config::RuleEntry::Inline(rule) => rule.label(),
+                txwatch_config::RuleEntry::Template(name) => name.clone(),
+            })
         })
         .collect();
-    assert!(labels.iter().all(|label| label.starts_with("AdminFunctionCalled")));
+    assert!(labels
+        .iter()
+        .all(|label| label.starts_with("AdminFunctionCalled")));
 }
 
 #[test]
@@ -126,8 +128,8 @@ webhook_url = "https://example.com/hook"
 rules = ["does-not-exist"]
 "#;
     let path = write_temp_config("unknown-template.toml", toml);
-    let err = AppConfig::from_file(&path)
-        .expect_err("unknown template reference should fail validation");
+    let err =
+        AppConfig::from_file(&path).expect_err("unknown template reference should fail validation");
     let _ = std::fs::remove_file(&path);
     let msg = err.to_string();
     assert!(msg.contains("MyContract"), "got: {msg}");
@@ -154,8 +156,7 @@ webhook_url = "https://example.com/hook"
 rules = [{ type = "AnyTransaction" }]
 "#;
     let path = write_temp_config("duplicate-labels.toml", toml);
-    let err = AppConfig::from_file(&path)
-        .expect_err("duplicate labels should fail validation");
+    let err = AppConfig::from_file(&path).expect_err("duplicate labels should fail validation");
     let _ = std::fs::remove_file(&path);
     assert!(
         err.to_string().contains("duplicate contract label"),
@@ -201,8 +202,8 @@ fn accepts_exactly_max_contracts() {
 fn rejects_more_than_max_contracts() {
     let toml = config_with_n_contracts(101);
     let path = write_temp_config("over-max-contracts.toml", &toml);
-    let err = AppConfig::from_file(&path)
-        .expect_err("exceeding MAX_CONTRACTS must fail validation");
+    let err =
+        AppConfig::from_file(&path).expect_err("exceeding MAX_CONTRACTS must fail validation");
     let _ = std::fs::remove_file(&path);
     let msg = err.to_string();
     assert!(msg.contains("too many contracts"), "got: {msg}");
@@ -215,8 +216,9 @@ fn watcher_emits_reload_on_write() {
     let path = dir.join("config.toml");
     std::fs::write(&path, "poll_interval_seconds = 10\n").expect("seed config");
 
-    let watcher = txwatch_config::ConfigWatcher::with_debounce(&path, std::time::Duration::from_millis(50))
-        .expect("watcher starts");
+    let watcher =
+        txwatch_config::ConfigWatcher::with_debounce(&path, std::time::Duration::from_millis(50))
+            .expect("watcher starts");
 
     std::fs::write(&path, "poll_interval_seconds = 20\n").expect("rewrite config");
     assert!(

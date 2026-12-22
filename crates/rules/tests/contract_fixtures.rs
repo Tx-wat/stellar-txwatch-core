@@ -66,7 +66,11 @@ fn generate_payload_fixture() -> String {
         ctx.include_xdr_refs,
         &tx,
     );
-    assert_eq!(payloads.len(), 1, "golden LargeTransfer rule must fire once");
+    assert_eq!(
+        payloads.len(),
+        1,
+        "golden LargeTransfer rule must fire once"
+    );
 
     serde_json::to_string_pretty(&payloads).expect("golden payloads serialize")
 }
