@@ -283,7 +283,6 @@ fn extract_receiver_id(headers: &HeaderMap, body_text: &str) -> Option<String> {
     }
     None
 }
-=======
 
 /// Default webhook delivery timeout, used when no override is configured (Issue #462).
 pub const DEFAULT_WEBHOOK_TIMEOUT_SECS: u64 = 15;
@@ -1097,10 +1096,13 @@ pub fn test_payload_with_network(
     let explorer_network = if network.as_str() == "mainnet" { "public" } else { network.as_str() };
     let contract_id = "CTEST000000000000000000000000000000000000000000000000000";
     AlertPayload {
-        label:               label.to_string(),
+        label:               format!("{} (test-webhook to {})", label, webhook_url),
         contract_id:         contract_id.into(),
-        contract_type:       ContractType::from_contract_id(contract_id).unwrap_or(ContractType::Soroban),
-        network:             network.clone(),
+        contract_type:       ContractType::from_contract_id(contract_id)
+                                 .map(|t| t.as_str().to_string())
+                                 .unwrap_or_else(|| "soroban".to_string()),
+        network:             network.as_str().to_string(),
+        network_passphrase:  network.passphrase().to_string(),
         rule_type:           "TestWebhook".into(),
         rule_triggered:      "TestWebhook".into(),
         transaction_hash:    tx_hash.into(),
@@ -1118,9 +1120,11 @@ pub fn test_payload_with_network(
         explorer_link:       format!("https://stellar.expert/explorer/{}/tx/{}", explorer_network, tx_hash),
         ledger_sequence:     None,
         source_account:      None,
+        result_code:         None,
+        envelope_xdr_ref:    None,
+        result_xdr_ref:      None,
         tags:                None,
     }
-    .with_label(format!("{} (test-webhook to {})", label, webhook_url))
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -1443,8 +1447,11 @@ mod tests {
         AlertPayload {
             label:               "Test Contract".into(),
             contract_id:         contract_id.into(),
-            contract_type:       ContractType::from_contract_id(contract_id),
-            network:             Network::Testnet,
+            contract_type:       ContractType::from_contract_id(contract_id)
+                                     .map(|t| t.as_str().to_string())
+                                     .unwrap_or_else(|| "soroban".to_string()),
+            network:             Network::Testnet.as_str().into(),
+            network_passphrase:  Network::Testnet.passphrase().into(),
             rule_type:           "AnyTransaction".into(),
             rule_triggered:      "AnyTransaction".into(),
             transaction_hash:    "abc123".into(),
@@ -1462,6 +1469,10 @@ mod tests {
             explorer_link:       "https://stellar.expert/explorer/testnet/tx/abc123".into(),
             ledger_sequence:     None,
             source_account:      None,
+            result_code:         None,
+            envelope_xdr_ref:    None,
+            result_xdr_ref:     None,
+            tags:                None,
         }
     }
 
@@ -1695,7 +1706,7 @@ mod tests {
         assert!(p.contract_id.starts_with('C'), "contract_id must start with 'C'");
         assert!(p.horizon_link.contains("/transactions/"));
         assert!(p.explorer_link.contains("stellar.expert"));
-        assert_eq!(p.contract_type, ContractType::Soroban);
+        assert!(p.contract_type == *"soroban");
     }
 
     /// Issue #351: test_payload serializes contract_type as "soroban".

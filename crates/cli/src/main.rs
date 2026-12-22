@@ -5,11 +5,11 @@ use clap::{Parser, Subcommand};
 use reqwest::Client;
 use tokio::sync::{watch, RwLock};
 use tracing::{info, warn};
-use txwatch_config::AppConfig;
-use serde::Deserialize;
-use txwatch_notifier::{build_client, send_webhook_once, test_payload_with_network};
+use txwatch_config::{AppConfig, RuleEntry};
 
 mod stream;
+
+use txwatch_notifier::{send_webhook_once, test_payload_with_network};
 
 /// Debounce window for config file change events.
 const CONFIG_WATCH_DEBOUNCE: Duration = Duration::from_millis(250);
@@ -125,19 +125,12 @@ enum Command {
     /// Print JSON Schema for AppConfig (no config file is required)
     Schema,
 
-    /// Print the rule catalogue (rule type, label, required fields, description) as JSON
-    ListRules,
-
-    /// Print generated documentation snippets (rule table, payload fields, config defaults)
-    /// as JSON. Used by `make docs` to keep README and docs/alert-rules.md in sync.
-    DocsSnippets,
-
     /// Start the polling engine (watches all contracts in the config)
     Watch {
         /// Do not actually send webhooks; only log matched rules.
         /// Dry-run guarantee: Horizon reads are allowed, but all outbound
-        /// webhook sends (including batched, signed, and compressed payloads)
-        /// are prohibited.
+        /// webhook sends (including signed and compressed payloads) are
+        /// prohibited.
         #[arg(long)]
         dry_run: bool,
 
@@ -227,7 +220,7 @@ enum Command {
     ///
     /// Exit codes: 0 = success, 1 = docs cross-check mismatch
     ListRules {
-        /// Output format: human-readable `text` table (default) or `json`.
+        /// Output format: human-readable `text` table (default), `json`, or `markdown`.
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
         output: OutputFormat,
 
@@ -241,10 +234,15 @@ enum Command {
         docs: PathBuf,
     },
 
-    /// Export the effective (post-validation, post-env-resolution) configuration as TOML or JSON.
-    ///
-    /// All resolved secret material is replaced with env-var placeholders so the
-    /// exported document is safe to share in support bundles.
+    /// Print a generated documentation snippet section as markdown (used by `make docs`)
+    DocsSnippets {
+        /// Snippet section to print
+        #[arg(long)]
+        section: DocsSection,
+    },
+
+    /// Export the effective (post-validation, post-env-resolution) configuration
+    /// as TOML or JSON with all secrets replaced by env-var placeholders (#699)
     ///
     /// Exit codes: 0 = success, 1 = config invalid or export failed
     ConfigExport {
@@ -258,11 +256,31 @@ enum Command {
     },
 }
 
-/// Output format for the `validate` subcommand.
+/// Output format for the `validate` and `list-rules` subcommands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
 enum OutputFormat {
     Text,
     Json,
+    Markdown,
+}
+
+/// Documentation snippet sections emitted by `docs-snippets`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+enum DocsSection {
+    PayloadFields,
+    ConfigDefaults,
+}
+
+/// Labels for a contract's effective rules (templates are already expanded).
+fn rule_labels(contract: &txwatch_config::WatchedContract) -> Vec<String> {
+    contract
+        .rules
+        .iter()
+        .map(|entry| match entry {
+            RuleEntry::Inline(rule) => rule.label(),
+            RuleEntry::Template(name) => format!("{name} (template)"),
+        })
+        .collect()
 }
 
 /// Builds the machine-readable `validate --output json` document.
@@ -276,7 +294,7 @@ fn validate_json(cfg: &AppConfig) -> serde_json::Value {
                 "contract_id": c.contract_id,
                 "network": c.network.as_str(),
                 "webhook_url": c.webhook_url,
-                "rules": c.rules,
+                "rules": rule_labels(c),
             })
         })
         .collect();
@@ -302,82 +320,169 @@ struct RuleMeta {
     variant: &'static str,
     summary: &'static str,
     params: &'static [RuleParam],
-    payload_fields: &'static [&'static str],
 }
 
 /// Authoritative catalogue of alert rule variants, sourced from the
-/// `AlertRule` enum and the validation constants in `txwatch_config`.
+/// `AlertRule` enum and validation bounds in `txwatch_config`.
 fn rule_catalogue() -> Vec<RuleMeta> {
     vec![
         RuleMeta {
-            variant: "Transfer",
-            summary: "Fires on token transfer events matching the configured asset.",
+            variant: "AnyTransaction",
+            summary: "Fires for every transaction involving the contract.",
+            params: &[],
+        },
+        RuleMeta {
+            variant: "TransactionFailed",
+            summary: "Fires when a transaction fails (successful = false).",
+            params: &[],
+        },
+        RuleMeta {
+            variant: "InsufficientFunds",
+            summary: "Fires on failures decoded as txINSUFFICIENT_BALANCE (result code -7).",
+            params: &[],
+        },
+        RuleMeta {
+            variant: "SorobanInvocation",
+            summary: "Fires when a Soroban host function is invoked, regardless of name.",
+            params: &[],
+        },
+        RuleMeta {
+            variant: "LargeTransfer",
+            summary: "Fires when the payment amount is at least the threshold.",
             params: &[
                 RuleParam {
-                    name: "asset",
-                    kind: "string",
+                    name: "threshold_xlm",
+                    kind: "integer",
                     required: true,
-                    bounds: None,
+                    bounds: Some("> 0; one of threshold_xlm/threshold_stroops; <= 1000000000 XLM"),
                 },
                 RuleParam {
-                    name: "min_amount",
+                    name: "threshold_stroops",
                     kind: "integer",
                     required: false,
-                    bounds: Some(">= 0"),
+                    bounds: Some("> 0; 1 XLM = 10000000 stroops"),
                 },
             ],
-            payload_fields: &["rule", "contract_id", "asset", "amount", "from", "to"],
         },
         RuleMeta {
-            variant: "ContractCall",
-            summary: "Fires when a contract function is invoked.",
-            params: &[
-                RuleParam {
-                    name: "function",
-                    kind: "string",
-                    required: true,
-                    bounds: None,
-                },
-            ],
-            payload_fields: &["rule", "contract_id", "function", "args"],
+            variant: "FunctionCalled",
+            summary: "Fires when exactly `function_name` is invoked (case-sensitive).",
+            params: &[RuleParam {
+                name: "function_name",
+                kind: "string",
+                required: true,
+                bounds: Some("non-blank"),
+            }],
         },
         RuleMeta {
-            variant: "Threshold",
-            summary: "Fires when an observed numeric value crosses a threshold.",
+            variant: "FunctionCallCount",
+            summary: "Fires when `function_name` is invoked at least `min_count` times.",
             params: &[
                 RuleParam {
-                    name: "metric",
+                    name: "function_name",
                     kind: "string",
                     required: true,
-                    bounds: None,
+                    bounds: Some("non-blank"),
                 },
                 RuleParam {
-                    name: "threshold",
-                    kind: "number",
-                    required: true,
-                    bounds: None,
-                },
-            ],
-            payload_fields: &["rule", "contract_id", "metric", "value", "threshold"],
-        },
-        RuleMeta {
-            variant: "BalanceChange",
-            summary: "Fires when an account balance changes by more than a bound.",
-            params: &[
-                RuleParam {
-                    name: "account",
-                    kind: "string",
-                    required: true,
-                    bounds: None,
-                },
-                RuleParam {
-                    name: "delta",
+                    name: "min_count",
                     kind: "integer",
                     required: true,
-                    bounds: None,
+                    bounds: Some("> 0"),
                 },
             ],
-            payload_fields: &["rule", "contract_id", "account", "delta"],
+        },
+        RuleMeta {
+            variant: "AdminFunctionCalled",
+            summary: "Fires when any listed function is invoked (case-insensitive).",
+            params: &[RuleParam {
+                name: "function_names",
+                kind: "string[]",
+                required: true,
+                bounds: Some("non-empty; entries non-blank"),
+            }],
+        },
+        RuleMeta {
+            variant: "HighFee",
+            summary: "Fires when the fee charged is at least the threshold.",
+            params: &[
+                RuleParam {
+                    name: "threshold_stroops",
+                    kind: "integer",
+                    required: true,
+                    bounds: Some("> 0; one of threshold_stroops/threshold_xlm"),
+                },
+                RuleParam {
+                    name: "threshold_xlm",
+                    kind: "integer",
+                    required: false,
+                    bounds: Some("> 0; converted to stroops at validation time"),
+                },
+            ],
+        },
+        RuleMeta {
+            variant: "SourceAccountMatch",
+            summary: "Fires when the transaction source account equals the configured G-address.",
+            params: &[RuleParam {
+                name: "source_account",
+                kind: "string",
+                required: true,
+                bounds: Some("56-char G... account ID"),
+            }],
+        },
+        RuleMeta {
+            variant: "MultiSigThreshold",
+            summary: "Fires when the envelope carries more than `min_signers` signatures.",
+            params: &[RuleParam {
+                name: "min_signers",
+                kind: "integer",
+                required: true,
+                bounds: Some("> 0"),
+            }],
+        },
+        RuleMeta {
+            variant: "TimeWindow",
+            summary: "Restricts firing to UTC hours/weekdays; optionally wraps a parameterless rule.",
+            params: &[
+                RuleParam {
+                    name: "hours_utc",
+                    kind: "string",
+                    required: true,
+                    bounds: Some("HH:MM-HH:MM"),
+                },
+                RuleParam {
+                    name: "weekdays",
+                    kind: "string[]",
+                    required: false,
+                    bounds: Some("Mon..Sun; empty means every day"),
+                },
+                RuleParam {
+                    name: "wrap_rule",
+                    kind: "string",
+                    required: false,
+                    bounds: Some(
+                        "AnyTransaction | TransactionFailed | InsufficientFunds | SorobanInvocation | LargeTransfer",
+                    ),
+                },
+            ],
+        },
+        RuleMeta {
+            variant: "LedgerSequenceRange",
+            summary: "Fires when the transaction ledger sequence lies within [from, to].",
+            params: &[
+                RuleParam {
+                    name: "from",
+                    kind: "integer",
+                    required: true,
+                    bounds: Some(">= 0"),
+                },
+                RuleParam {
+                    name: "to",
+                    kind: "integer",
+                    required: true,
+                    bounds: Some(">= from"),
+                },
+            ],
         },
     ]
 }
@@ -403,7 +508,6 @@ fn list_rules_json() -> serde_json::Value {
                 "variant": r.variant,
                 "summary": r.summary,
                 "parameters": params,
-                "payload_fields": r.payload_fields,
             })
         })
         .collect();
@@ -414,19 +518,19 @@ fn list_rules_json() -> serde_json::Value {
 fn render_rules_table() -> String {
     let mut out = String::new();
     out.push_str(&format!(
-        "{:<16} {:<24} {:<10} {:<8} {}\n",
+        "{:<22} {:<20} {:<10} {:<8} {}\n",
         "VARIANT", "PARAMETER", "TYPE", "REQUIRED", "BOUNDS"
     ));
-    out.push_str(&format!("{}\n", "-".repeat(78)));
+    out.push_str(&format!("{}\n", "-".repeat(88)));
     for rule in rule_catalogue() {
         if rule.params.is_empty() {
-            out.push_str(&format!("{:<16} {:<24}\n", rule.variant, "-"));
+            out.push_str(&format!("{:<22} {:<20}\n", rule.variant, "-"));
             continue;
         }
         for (i, p) in rule.params.iter().enumerate() {
             let variant = if i == 0 { rule.variant } else { "" };
             out.push_str(&format!(
-                "{:<16} {:<24} {:<10} {:<8} {}\n",
+                "{:<22} {:<20} {:<10} {:<8} {}\n",
                 variant,
                 p.name,
                 p.kind,
@@ -438,6 +542,124 @@ fn render_rules_table() -> String {
     out
 }
 
+/// Renders the markdown rule-type table used by `make docs`.
+fn render_rules_markdown() -> String {
+    let mut out = String::from("| Rule type | Parameters |\n|---|---|\n");
+    for rule in rule_catalogue() {
+        if rule.params.is_empty() {
+            out.push_str(&format!("| `{}` | (none) |\n", rule.variant));
+        } else {
+            let params: Vec<String> = rule
+                .params
+                .iter()
+                .map(|p| {
+                    format!(
+                        "`{}` ({})",
+                        p.name,
+                        if p.required { "required" } else { "optional" }
+                    )
+                })
+                .collect();
+            out.push_str(&format!("| `{}` | {} |\n", rule.variant, params.join(", ")));
+        }
+    }
+    out
+}
+
+// ── Generated documentation snippets (`docs-snippets`) ───────────────────────
+
+/// Static description of one payload field, mirroring `AlertPayload`.
+struct PayloadField {
+    name: &'static str,
+    kind: &'static str,
+    always_present: bool,
+    note: &'static str,
+}
+
+/// The documented payload field list; kept in lock-step with the committed
+/// contract fixture `tests/contracts/payload-v1.json`.
+fn payload_fields() -> Vec<PayloadField> {
+    vec![
+        PayloadField { name: "label",               kind: "string",   always_present: true,  note: "Contract label from config." },
+        PayloadField { name: "contract_id",         kind: "string",   always_present: true,  note: "Watched contract address." },
+        PayloadField { name: "contract_type",       kind: "string",   always_present: true,  note: "`soroban` or `classic`." },
+        PayloadField { name: "network",             kind: "string",   always_present: true,  note: "`mainnet` / `testnet` / `futurenet`." },
+        PayloadField { name: "network_passphrase",  kind: "string",   always_present: true,  note: "Canonical Stellar network passphrase." },
+        PayloadField { name: "rule_type",           kind: "string",   always_present: true,  note: "Stable machine-readable rule name." },
+        PayloadField { name: "rule_triggered",      kind: "string",   always_present: true,  note: "Human-readable rule description." },
+        PayloadField { name: "transaction_hash",    kind: "string",   always_present: true,  note: "Horizon transaction hash." },
+        PayloadField { name: "function_name",       kind: "string?",  always_present: true,  note: "First invoked function, when any." },
+        PayloadField { name: "function_names",      kind: "string[]", always_present: true,  note: "All invoked functions." },
+        PayloadField { name: "amount_xlm",          kind: "integer?", always_present: true,  note: "Transferred amount in whole XLM." },
+        PayloadField { name: "amount_stroops",      kind: "integer?", always_present: true,  note: "Transferred amount in stroops." },
+        PayloadField { name: "fee_charged_stroops", kind: "integer?", always_present: true,  note: "Fee charged, in stroops." },
+        PayloadField { name: "operation_count",     kind: "integer?", always_present: true,  note: "Operations in the transaction." },
+        PayloadField { name: "memo_type",           kind: "string?",  always_present: true,  note: "Memo type, when present." },
+        PayloadField { name: "memo",                kind: "string?",  always_present: true,  note: "Memo value, when present." },
+        PayloadField { name: "timestamp",           kind: "integer",  always_present: true,  note: "Creation time, unix seconds." },
+        PayloadField { name: "timestamp_iso",       kind: "string",   always_present: true,  note: "Creation time, RFC 3339." },
+        PayloadField { name: "horizon_link",       kind: "string",   always_present: true,  note: "Canonical Horizon transaction URL." },
+        PayloadField { name: "explorer_link",      kind: "string",   always_present: true,  note: "Stellar Expert transaction URL." },
+        PayloadField { name: "ledger_sequence",     kind: "integer?", always_present: true,  note: "Ledger sequence, when known." },
+        PayloadField { name: "source_account",      kind: "string?",  always_present: true,  note: "Transaction source account." },
+        PayloadField { name: "result_code",         kind: "integer?", always_present: true,  note: "#703: decoded Horizon result code (nullable)." },
+        PayloadField { name: "envelope_xdr_ref",    kind: "string",   always_present: false, note: "#703: raw envelope XDR; only with `include_xdr_refs`." },
+        PayloadField { name: "result_xdr_ref",      kind: "string",   always_present: false, note: "#703: raw result XDR; only with `include_xdr_refs`." },
+        PayloadField { name: "tags",                kind: "object?",  always_present: false, note: "Contract tags, when configured." },
+    ]
+}
+
+/// Static description of one config default, mirroring `AppConfig`.
+struct ConfigDefault {
+    key: &'static str,
+    default: &'static str,
+    note: &'static str,
+}
+
+/// Documented configuration defaults table.
+fn config_defaults() -> Vec<ConfigDefault> {
+    vec![
+        ConfigDefault { key: "poll_interval_seconds",           default: "(required)", note: "Seconds between poll cycles; must be >= 5." },
+        ConfigDefault { key: "webhook_timeout_seconds",          default: "15",        note: "Per-request webhook delivery timeout." },
+        ConfigDefault { key: "http_pool_max_idle_per_host",      default: "10",        note: "Idle connections per host." },
+        ConfigDefault { key: "http_tcp_keepalive_secs",           default: "30",       note: "TCP keepalive; 0 disables." },
+        ConfigDefault { key: "max_alerts_per_cycle",             default: "(none)",    note: "Unlimited when unset." },
+        ConfigDefault { key: "include_xdr_refs",                  default: "false",     note: "#703: append raw XDR reference fields to payloads." },
+        ConfigDefault { key: "horizon_startup_check",             default: "false",     note: "Warn-only Horizon startup probe." },
+        ConfigDefault { key: "contracts.enabled",                default: "true",      note: "Set false to pause a contract." },
+        ConfigDefault { key: "contracts.webhook_compress",       default: "false",     note: "Gzip webhook bodies." },
+        ConfigDefault { key: "contracts.webhook_rule_filter",    default: "[]",        note: "Empty list delivers all rule types." },
+        ConfigDefault { key: "contracts.include_xdr_refs",       default: "false",     note: "#703 per-contract XDR knob; enables the fields when true." },
+    ]
+}
+
+/// Renders the payload-fields markdown table.
+fn render_payload_fields_markdown() -> String {
+    let mut out = String::from("| Field | Type | Always present | Notes |\n|---|---|---|---|\n");
+    for field in payload_fields() {
+        out.push_str(&format!(
+            "| `{}` | `{}` | {} | {} |\n",
+            field.name,
+            field.kind,
+            if field.always_present { "yes" } else { "optional" },
+            field.note
+        ));
+    }
+    out
+}
+
+/// Renders the config-defaults markdown table.
+fn render_config_defaults_markdown() -> String {
+    let mut out = String::from("| Key | Default | Notes |\n|---|---|---|\n");
+    for entry in config_defaults() {
+        out.push_str(&format!(
+            "| `{}` | `{}` | {} |\n",
+            entry.key, entry.default, entry.note
+        ));
+    }
+    out
+}
+
 /// Extracts rule variant names documented as `### <Variant>` headings in the
 /// alert rules markdown file.
 fn documented_rule_variants(markdown: &str) -> Vec<String> {
@@ -445,7 +667,7 @@ fn documented_rule_variants(markdown: &str) -> Vec<String> {
         .lines()
         .filter_map(|line| {
             let rest = line.strip_prefix("### ")?;
-            let name = rest.trim().trim_end_matches(':').trim();
+            let name = rest.trim().trim_matches('`').trim();
             if name.is_empty() {
                 None
             } else {
@@ -468,16 +690,14 @@ fn diff_rules_against_docs(markdown: &str) -> Vec<String> {
     for variant in &catalogue {
         if !documented.iter().any(|d| d == variant) {
             mismatches.push(format!(
-                "rule variant '{}' is in the catalogue but missing from docs",
-                variant
+                "rule variant '{variant}' is in the catalogue but missing from docs"
             ));
         }
     }
     for doc in &documented {
         if !catalogue.iter().any(|c| c == doc) {
             mismatches.push(format!(
-                "rule variant '{}' is documented but missing from the catalogue",
-                doc
+                "rule variant '{doc}' is documented but missing from the catalogue"
             ));
         }
     }
@@ -487,13 +707,13 @@ fn diff_rules_against_docs(markdown: &str) -> Vec<String> {
 // ── JSON import schema ────────────────────────────────────────────────────────
 
 /// Top-level JSON import document.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, serde::Deserialize)]
 struct ImportDocument {
     contracts: Vec<ImportContract>,
 }
 
 /// A single contract entry in the JSON import document.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, serde::Deserialize)]
 struct ImportContract {
     contract_id: String,
     label: String,
@@ -545,6 +765,7 @@ fn validate_import(doc: &ImportDocument) -> Vec<String> {
 /// Renders validated import contracts into the TOML config format.
 fn render_import_toml(doc: &ImportDocument) -> String {
     let mut out = String::new();
+    out.push_str("poll_interval_seconds = 10\n\n");
     for c in &doc.contracts {
         out.push_str("[[contracts]]\n");
         out.push_str(&format!("contract_id = {:?}\n", c.contract_id));
@@ -552,9 +773,11 @@ fn render_import_toml(doc: &ImportDocument) -> String {
         out.push_str(&format!("network = {:?}\n", c.network));
         out.push_str(&format!("webhook_url = {:?}\n", c.webhook_url));
         if let Some(secret) = &c.webhook_secret {
-            out.push_str(&format!("webhook_secret = {:?}\n", secret));
+            // Never write resolved secret material; emit the env placeholder (#699).
+            out.push_str("webhook_secret = \"${TXWATCH_WEBHOOK_SECRET}\"\n");
+            let _ = secret;
         }
-        out.push('\n');
+        out.push_str("\n  [[contracts.rules]]\n  type = \"AnyTransaction\"\n\n");
     }
     out
 }
@@ -591,9 +814,10 @@ impl fmt::Display for ValidateSummary<'_> {
                     "none"
                 }
             )?;
-            writeln!(f, "    rules        : {}", c.rules.len())?;
-            for rule in &c.rules {
-                writeln!(f, "      - {}", rule.label())?;
+            let labels = rule_labels(c);
+            writeln!(f, "    rules        : {}", labels.len())?;
+            for label in &labels {
+                writeln!(f, "      - {label}")?;
             }
             writeln!(f, "    horizon      : {}", c.network.horizon_base_url())?;
             writeln!(
@@ -628,8 +852,15 @@ fn check_container_process() -> Result<()> {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    // Schema, list-rules, and config-export output are machine-readable: do not initialize stdout logging.
-    if !matches!(&cli.command, Command::Schema | Command::ListRules { .. } | Command::ConfigExport { .. }) {
+    // Machine-readable stdout commands: never initialise tracing so their output
+    // stays parseable (schema, list-rules, docs-snippets, config export).
+    if !matches!(
+        &cli.command,
+        Command::Schema
+            | Command::ListRules { .. }
+            | Command::DocsSnippets { .. }
+            | Command::ConfigExport { .. }
+    ) {
         tracing_subscriber::fmt()
             .with_env_filter(
                 tracing_subscriber::EnvFilter::try_from_default_env()
@@ -647,6 +878,7 @@ async fn main() -> Result<()> {
             println!("{}", serde_json::to_string_pretty(&schema)?);
             Ok(())
         }
+
         Command::Validate { check_webhooks, check_contracts, output } => {
             let cfg = AppConfig::from_file(&cli.config)
                 .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
@@ -655,6 +887,7 @@ async fn main() -> Result<()> {
                 OutputFormat::Json => {
                     println!("{}", serde_json::to_string_pretty(&validate_json(&cfg))?)
                 }
+                OutputFormat::Markdown => print!("{}", ValidateSummary { config: &cfg }),
             }
 
             if check_webhooks {
@@ -765,6 +998,7 @@ async fn main() -> Result<()> {
                 OutputFormat::Json => {
                     println!("{}", serde_json::to_string_pretty(&list_rules_json())?)
                 }
+                OutputFormat::Markdown => print!("{}", render_rules_markdown()),
             }
 
             if check_docs {
@@ -783,6 +1017,33 @@ async fn main() -> Result<()> {
                     ));
                 }
                 info!(docs = %docs.display(), "rule catalogue matches documentation");
+            }
+            Ok(())
+        }
+
+        Command::DocsSnippets { section } => {
+            match section {
+                DocsSection::PayloadFields => print!("{}", render_payload_fields_markdown()),
+                DocsSection::ConfigDefaults => print!("{}", render_config_defaults_markdown()),
+            }
+            Ok(())
+        }
+
+        Command::ConfigExport { output: output_path, json } => {
+            let cfg = AppConfig::from_file(&cli.config)
+                .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
+            let content = if json {
+                cfg.export_json().context("failed to export config as JSON")?
+            } else {
+                cfg.export_toml().context("failed to export config as TOML")?
+            };
+            match output_path {
+                Some(path) => {
+                    std::fs::write(&path, &content)
+                        .with_context(|| format!("failed to write export to '{}'", path.display()))?;
+                    eprintln!("config exported to {}", path.display());
+                }
+                None => print!("{}", content),
             }
             Ok(())
         }
@@ -816,24 +1077,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
 
-        Command::ConfigExport { output: output_path, json } => {
-            let cfg = AppConfig::from_file(&cli.config)
-                .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
-            let content = if json {
-                cfg.export_json().context("failed to export config as JSON")?
-            } else {
-                cfg.export_toml().context("failed to export config as TOML")?
-            };
-            match output_path {
-                Some(path) => {
-                    std::fs::write(&path, &content)
-                        .with_context(|| format!("failed to write export to '{}'", path.display()))?;
-                    eprintln!("config exported to {}", path.display());
-                }
-                None => print!("{}", content),
-            }
-            Ok(())
-        }
+        Command::Healthcheck => check_container_process(),
 
         Command::Watch {
             dry_run,
@@ -852,7 +1096,10 @@ async fn main() -> Result<()> {
 
             if poll_once {
                 let failed = txwatch_poller::run_once(cfg, dry_run).await?;
-                info!(failed, "poll-once: single cycle complete");
+                if failed > 0 {
+                    anyhow::bail!("{failed} contract poll(s) failed");
+                }
+                info!("poll-once: single cycle complete with no contract failures");
                 return Ok(());
             }
 
@@ -872,7 +1119,8 @@ async fn check_webhook_reachable(client: &Client, url: &str) -> Result<bool> {
 /// Queries `GET {horizon}/accounts/{contract_id}`. Returns `Ok(false)` on 404
 /// (contract not present on that network) and `Ok(true)` on any success status.
 async fn check_contract_exists(client: &Client, horizon: &str, contract_id: &str) -> Result<bool> {
-    let url = format!("{}/accounts/{}", horizon.trim_end_matches('/'), contract_id);
+    let horizon = horizon.trim_end_matches('/');
+    let url = format!("{horizon}/accounts/{contract_id}");
     let resp = client.get(&url).send().await?;
     if resp.status() == reqwest::StatusCode::NOT_FOUND {
         return Ok(false);

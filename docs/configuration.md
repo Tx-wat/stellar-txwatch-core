@@ -16,6 +16,28 @@ from the installed binary:
 txwatch schema > txwatch.schema.json
 ```
 
+## Exporting the effective configuration (#699)
+
+`txwatch config export` serialises the **post-validation, post-env-resolution**
+configuration so support bundles are reproducible without leaking secrets:
+
+```bash
+# TOML to stdout
+txwatch --config config/my-config.toml config export
+
+# TOML to a file
+txwatch --config config/my-config.toml config export --output effective-config.toml
+
+# JSON instead of TOML
+txwatch --config config/my-config.toml config export --json
+```
+
+Every resolved `webhook_secret` is replaced with `${TXWATCH_WEBHOOK_SECRET}` and
+every interpolated webhook header value with `${TXWATCH_WEBHOOK_HEADER_VALUE}`;
+no resolved secret material is ever written. Loading an exported file with the
+original environment variables set reproduces an equivalent configuration
+(secrets aside), which the config crate's export round-trip tests assert.
+
 The command prints a JSON Schema draft-07 document to stdout. It does not read
 a configuration file, resolve environment variables, or contact the network.
 The `--config` flag and `TXWATCH_CONFIG` variable do not affect the output.

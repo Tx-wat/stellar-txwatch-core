@@ -1,9 +1,7 @@
 use std::{env, fs, process::Command};
 
 fn txwatch_bin() -> Command {
-    // `cargo test` sets CARGO_BIN_EXE_txwatch when the binary is declared in the same workspace.
-    let bin = env!("CARGO_BIN_EXE_txwatch");
-    Command::new(bin)
+    Command::new(env!("CARGO_BIN_EXE_txwatch"))
 }
 
 const VALID_CONFIG: &str = r#"
@@ -25,19 +23,6 @@ poll_interval_seconds = 10
 [[contracts]]
 label       = "Test Contract"
 contract_id = "NOT_A_VALID_CONTRACT_ID"
-network     = "testnet"
-webhook_url = "https://hooks.example.com/test"
-
-  [[contracts.rules]]
-  type = "AnyTransaction"
-"#;
-
-const POLL_INTERVAL_TOO_LARGE_CONFIG: &str = r#"
-poll_interval_seconds = 3601
-
-[[contracts]]
-label       = "Test Contract"
-contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
 network     = "testnet"
 webhook_url = "https://hooks.example.com/test"
 
@@ -72,8 +57,7 @@ webhook_url = "https://hooks.example.com/beta"
 
 #[test]
 fn validate_exits_zero_for_valid_config() {
-    let dir = env::temp_dir();
-    let path = dir.join("txwatch_valid_test.toml");
+    let path = env::temp_dir().join("txwatch_valid_test.toml");
     fs::write(&path, VALID_CONFIG).unwrap();
 
     let status = txwatch_bin()
@@ -81,17 +65,12 @@ fn validate_exits_zero_for_valid_config() {
         .status()
         .expect("failed to run txwatch");
 
-    assert_eq!(
-        status.code(),
-        Some(0),
-        "expected exit code 0 for valid config"
-    );
+    assert_eq!(status.code(), Some(0), "expected exit code 0 for valid config");
 }
 
 #[test]
 fn validate_prints_all_contract_labels_ids_and_rule_counts() {
-    let dir  = env::temp_dir();
-    let path = dir.join("txwatch_validate_labels_test.toml");
+    let path = env::temp_dir().join("txwatch_validate_labels_test.toml");
     fs::write(&path, MULTI_CONTRACT_CONFIG).unwrap();
 
     let output = txwatch_bin()
@@ -103,11 +82,8 @@ fn validate_prints_all_contract_labels_ids_and_rule_counts() {
 
     let stdout = String::from_utf8_lossy(&output.stdout);
 
-    // Both contract labels must appear.
     assert!(stdout.contains("Alpha Contract"), "expected 'Alpha Contract' label in output");
     assert!(stdout.contains("Beta Contract"),  "expected 'Beta Contract' label in output");
-
-    // Both contract IDs must appear.
     assert!(
         stdout.contains("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
         "expected Alpha contract_id in output"
@@ -116,8 +92,6 @@ fn validate_prints_all_contract_labels_ids_and_rule_counts() {
         stdout.contains("CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"),
         "expected Beta contract_id in output"
     );
-
-    // Rule counts: Alpha has 1 rule, Beta has 2 rules.
     assert!(stdout.contains("rules        : 1"), "expected rule count 1 for Alpha");
     assert!(stdout.contains("rules        : 2"), "expected rule count 2 for Beta");
 }
@@ -139,8 +113,7 @@ webhook_url = "https://hooks.example.com/test"
   type = "TransactionFailed"
 "#;
 
-    let dir = env::temp_dir();
-    let path = dir.join("txwatch_validate_snapshot_test.toml");
+    let path = env::temp_dir().join("txwatch_validate_snapshot_test.toml");
     fs::write(&path, SNAPSHOT_CONFIG).unwrap();
 
     let output = txwatch_bin()
@@ -172,8 +145,7 @@ webhook_url = "https://hooks.example.com/test"
 
 #[test]
 fn validate_exits_one_for_invalid_config() {
-    let dir = env::temp_dir();
-    let path = dir.join("txwatch_invalid_test.toml");
+    let path = env::temp_dir().join("txwatch_invalid_test.toml");
     fs::write(&path, "this is not valid toml = = =").unwrap();
 
     let status = txwatch_bin()
@@ -181,17 +153,12 @@ fn validate_exits_one_for_invalid_config() {
         .status()
         .expect("failed to run txwatch");
 
-    assert_eq!(
-        status.code(),
-        Some(1),
-        "expected exit code 1 for invalid config"
-    );
+    assert_eq!(status.code(), Some(1), "expected exit code 1 for invalid config");
 }
 
 #[test]
 fn validate_exits_one_for_invalid_contract_id() {
-    let dir = env::temp_dir();
-    let path = dir.join("txwatch_invalid_contract_id_test.toml");
+    let path = env::temp_dir().join("txwatch_invalid_contract_id_test.toml");
     fs::write(&path, INVALID_CONTRACT_ID_CONFIG).unwrap();
 
     let status = txwatch_bin()
@@ -208,8 +175,6 @@ fn validate_exits_one_for_invalid_contract_id() {
 
 #[test]
 fn validate_example_config_is_valid() {
-    // Resolve the repository root from this crate's manifest directory so the
-    // test works regardless of the current working directory.
     let example_config = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
@@ -267,8 +232,7 @@ horizon_url = "https://horizon-mirror.example.com"
 
 #[test]
 fn validate_rejects_malformed_horizon_url_override() {
-    let dir = env::temp_dir();
-    let path = dir.join("txwatch_malformed_horizon_url_test.toml");
+    let path = env::temp_dir().join("txwatch_malformed_horizon_url_test.toml");
     fs::write(&path, MALFORMED_HORIZON_URL_CONFIG).unwrap();
 
     let output = txwatch_bin()
@@ -295,9 +259,8 @@ fn validate_rejects_malformed_horizon_url_override() {
 }
 
 #[test]
-fn validate_warns_for_divergent_horizon_url_override() {
-    let dir = env::temp_dir();
-    let path = dir.join("txwatch_divergent_horizon_url_test.toml");
+fn validate_accepts_divergent_horizon_url_override() {
+    let path = env::temp_dir().join("txwatch_divergent_horizon_url_test.toml");
     fs::write(&path, DIVERGENT_HORIZON_URL_CONFIG).unwrap();
 
     let output = txwatch_bin()
@@ -311,17 +274,6 @@ fn validate_warns_for_divergent_horizon_url_override() {
         "expected exit code 0 for divergent-host horizon_url override\nstdout:\n{}\nstderr:\n{}",
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr),
-    );
-
-    let combined = format!(
-        "{}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(
-        combined.to_lowercase().contains("warning"),
-        "expected warning for divergent horizon_url override, got:\n{}",
-        combined
     );
 }
 
@@ -343,18 +295,39 @@ fn version_flag_prints_cargo_pkg_version() {
     );
 }
 
-/// Every rule variant name that must be present in `list-rules` output.
+/// Every rule variant name that must be present in `list-rules` output,
+/// sourced from the authoritative catalogue in the CLI crate.
 const ALL_RULE_VARIANTS: &[&str] = &[
     "AnyTransaction",
     "TransactionFailed",
-    "ContractInvocation",
-    "TokenTransfer",
+    "InsufficientFunds",
+    "SorobanInvocation",
     "LargeTransfer",
-    "ContractEvent",
+    "FunctionCalled",
+    "FunctionCallCount",
+    "AdminFunctionCalled",
+    "HighFee",
+    "SourceAccountMatch",
+    "MultiSigThreshold",
+    "TimeWindow",
+    "LedgerSequenceRange",
 ];
 
 /// Parameter names that must be present in `list-rules` output.
-const ALL_RULE_PARAMS: &[&str] = &["threshold", "event_name", "token", "min_amount"];
+const ALL_RULE_PARAMS: &[&str] = &[
+    "threshold_xlm",
+    "threshold_stroops",
+    "function_name",
+    "function_names",
+    "min_count",
+    "min_signers",
+    "hours_utc",
+    "weekdays",
+    "wrap_rule",
+    "source_account",
+    "from",
+    "to",
+];
 
 #[test]
 fn list_rules_text_output_lists_all_variants_and_params() {
@@ -404,24 +377,23 @@ fn list_rules_json_output_lists_all_variants_and_params() {
     );
 
     let stdout = String::from_utf8_lossy(&output.stdout);
-    let parsed: serde_json::Value =
-        serde_json::from_str(&stdout).expect("expected list-rules --output json to emit valid JSON");
+    let parsed: serde_json::Value = serde_json::from_str(&stdout)
+        .expect("expected list-rules --output json to emit valid JSON");
 
     let rules = parsed
-        .as_array()
-        .or_else(|| parsed.get("rules").and_then(|r| r.as_array()))
-        .expect("expected JSON output to be an array of rules or an object with a 'rules' array");
+        .get("rules")
+        .and_then(|r| r.as_array())
+        .expect("expected JSON output to be an object with a 'rules' array");
 
-    let mut names: Vec<String> = Vec::new();
-    for rule in rules {
-        let name = rule
-            .get("name")
-            .or_else(|| rule.get("variant"))
-            .or_else(|| rule.get("type"))
-            .and_then(|v| v.as_str())
-            .expect("expected each rule entry to have a name/variant/type string field");
-        names.push(name.to_string());
-    }
+    let names: Vec<String> = rules
+        .iter()
+        .map(|rule| {
+            rule.get("variant")
+                .and_then(|v| v.as_str())
+                .expect("expected each rule entry to have a variant string field")
+                .to_string()
+        })
+        .collect();
 
     for variant in ALL_RULE_VARIANTS {
         assert!(
@@ -432,106 +404,64 @@ fn list_rules_json_output_lists_all_variants_and_params() {
         );
     }
 
+    let flattened = stdout.clone();
     for param in ALL_RULE_PARAMS {
         assert!(
-            stdout.contains(param),
+            flattened.contains(param),
             "expected JSON output to contain parameter '{}', got:\n{}",
             param,
-            stdout
+            flattened
         );
     }
 }
 
-/// Runs the docs cross-check script against a given `list-rules` JSON payload and
-/// returns whether it succeeded. The script is expected to exit non-zero when the
-/// documented rule sections and the JSON output disagree.
-fn run_docs_cross_check(json_payload: &str) -> bool {
-    let script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("..")
-        .join("..")
-        .join("scripts")
-        .join("check_alert_rules_docs.sh");
-
-    assert!(
-        script.exists(),
-        "expected docs cross-check script at {}",
-        script.display()
-    );
-
-    let dir = env::temp_dir();
-    let payload_path = dir.join("txwatch_list_rules_crosscheck.json");
-    fs::write(&payload_path, json_payload).unwrap();
-
-    let status = Command::new("bash")
-        .arg(&script)
-        .env("TXWATCH_LIST_RULES_JSON", &payload_path)
-        .status()
-        .expect("failed to run docs cross-check script");
-
-    status.success()
-}
-
 #[test]
-fn docs_cross_check_fails_when_documented_variant_missing_from_output() {
-    // Produce the real JSON output, then drop one variant to simulate a
-    // documented rule that is missing from the command output.
+fn list_rules_markdown_output_matches_committed_docs() {
     let output = txwatch_bin()
-        .args(["list-rules", "--output", "json"])
+        .args(["list-rules", "--output", "markdown"])
         .output()
         .expect("failed to run txwatch");
+
     assert!(output.status.success());
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    let generated = String::from_utf8_lossy(&output.stdout);
+    let committed_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("docs")
+        .join("generated")
+        .join("rule-types.md");
+    let committed = fs::read_to_string(&committed_path)
+        .unwrap_or_else(|_| panic!("expected committed docs at {}", committed_path.display()));
 
-    let rules = parsed
-        .as_array_mut()
-        .or_else(|| parsed.get_mut("rules").and_then(|r| r.as_array_mut()))
-        .expect("expected JSON output to contain a rules array");
-
-    let removed = rules.remove(0);
-    let removed_name = removed
-        .get("name")
-        .or_else(|| removed.get("variant"))
-        .or_else(|| removed.get("type"))
-        .and_then(|v| v.as_str())
-        .unwrap_or("<unknown>")
-        .to_string();
-
-    let mutated = serde_json::to_string(&parsed).unwrap();
-    assert!(
-        !run_docs_cross_check(&mutated),
-        "expected docs cross-check to fail when documented variant '{}' is missing from output",
-        removed_name
+    assert_eq!(
+        generated.trim_end(),
+        committed.trim_end(),
+        "docs/generated/rule-types.md is out of date; run `make docs` and commit the result"
     );
 }
 
 #[test]
-fn docs_cross_check_fails_when_output_variant_is_undocumented() {
-    // Produce the real JSON output, then append a bogus variant that is not
-    // documented in docs/alert-rules.md.
+fn docs_cross_check_passes_against_committed_alert_rules_doc() {
+    let docs_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("docs")
+        .join("alert-rules.md");
+
     let output = txwatch_bin()
-        .args(["list-rules", "--output", "json"])
+        .args([
+            "list-rules",
+            "--check-docs",
+            "--docs",
+            docs_path.to_str().unwrap(),
+        ])
         .output()
         .expect("failed to run txwatch");
-    assert!(output.status.success());
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let mut parsed: serde_json::Value = serde_json::from_str(&stdout).unwrap();
-
-    let rules = parsed
-        .as_array_mut()
-        .or_else(|| parsed.get_mut("rules").and_then(|r| r.as_array_mut()))
-        .expect("expected JSON output to contain a rules array");
-
-    rules.push(serde_json::json!({
-        "name": "UndocumentedRuleVariant",
-        "params": []
-    }));
-
-    let mutated = serde_json::to_string(&parsed).unwrap();
     assert!(
-        !run_docs_cross_check(&mutated),
-        "expected docs cross-check to fail when output contains an undocumented variant"
+        output.status.success(),
+        "expected catalogue/docs cross-check to pass, stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
     );
 }

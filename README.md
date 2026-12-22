@@ -257,9 +257,14 @@ txwatch [--config <path>] <command>
 
 Commands:
   schema                              Print JSON Schema for AppConfig
+  list-rules [--output json|markdown] Enumerate alert rule variants and parameters
+  docs-snippets --section <section>   Print a generated docs snippet (payload-fields, config-defaults)
   watch [--dry-run] [--from-beginning]  Start the polling engine
   validate [--check-webhooks]           Validate the config file and print a summary
+  config export [--output FILE] [--json] Export the effective config with secrets redacted (#699)
   test-webhook --url <URL>              Send a test payload to a webhook URL and exit
+  import --from <JSON> --output <TOML>  Import a JSON watchlist as TOML config
+  healthcheck                           Verify the container's PID 1 is alive
 ```
 
 `--config` defaults to `config/example.toml`. It can also be set with the

@@ -35,7 +35,7 @@ use tokio::sync::{oneshot, watch};
 use tracing::{debug, error, info, warn};
 use txwatch_config::{AlertRule, AppConfig, RuleEntry, WatchedContract};
 use txwatch_rules::{evaluate, extract_soroban_details, EnrichedTransaction, HorizonOperation, HorizonTransaction};
-use txwatch_notifier::send_webhook;
+use txwatch_notifier::{send_webhook, send_webhook_with_headers};
 
 // ── Horizon wire types ────────────────────────────────────────────────────────
 
@@ -819,7 +819,7 @@ async fn poll_contract(
     dry_run: bool,
     cooldown_secs: Option<u64>,
     suppressor: &mut AlertSuppressor,
-    remaining_cap: &mut u32,
+    remaining_cap: &mut u64,
     counters: &counters::Counters,
     include_xdr_refs: bool,
 ) -> Result<(u64, u64)> {
@@ -1041,17 +1041,28 @@ async fn poll_contract(
                     .as_ref()
                     .map(|s| s.expose_secret().to_string());
                 let (_tx, shutdown_rx) = oneshot::channel();
-                match send_webhook(
-                    client,
-                    &contract.webhook_url,
-                    &payload,
-                    secret.as_deref(),
-                    contract.webhook_headers.as_ref(),
-                    contract.webhook_compress,
-                    shutdown_rx,
-                )
-                .await
-                {
+                let delivery_result = if contract.webhook_headers.is_empty() && !contract.webhook_compress {
+                    send_webhook(
+                        client,
+                        &contract.webhook_url,
+                        &payload,
+                        secret.as_deref(),
+                        shutdown_rx,
+                    )
+                    .await
+                } else {
+                    send_webhook_with_headers(
+                        client,
+                        &contract.webhook_url,
+                        &payload,
+                        secret.as_deref(),
+                        &contract.webhook_headers,
+                        contract.webhook_compress,
+                        shutdown_rx,
+                    )
+                    .await
+                };
+                match delivery_result {
                     Ok(_) => {
                         alerts_fired += 1;
                         counters.record_contract(&contract.label, 0, 1);

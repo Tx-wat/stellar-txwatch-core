@@ -36,32 +36,37 @@ fn fixtures_dir() -> PathBuf {
 // ── Payload fixture ───────────────────────────────────────────────────────────
 
 /// Produce the canonical `payload-v1.json` content deterministically.
+///
+/// Serialises the payload produced by the golden `LargeTransfer` rule against
+/// the golden transaction, so the fixture is exactly one canonical payload
+/// covering every documented field (including the #703 `result_code` and the
+/// opt-in XDR reference fields).
 fn generate_payload_fixture() -> String {
     let network = Network::Testnet;
+    // A single-key tags map keeps payload serialization deterministic.
     let mut tags = HashMap::new();
     tags.insert("env".to_string(), "fixture".to_string());
-    tags.insert("repo".to_string(), "stellar-txwatch-core".to_string());
 
     let ctx = golden_payload_context_fixture(&network, &tags);
     let tx = golden_transaction_fixture();
 
-    let rules = golden_rules_fixture();
-    let payloads: Vec<AlertPayload> = rules
-        .iter()
-        .flat_map(|rule| {
-            evaluate(
-                ctx.contract_label,
-                ctx.contract_id,
-                ctx.network,
-                ctx.horizon_base,
-                ctx.explorer_base,
-                &[rule.clone()],
-                ctx.tags,
-                ctx.include_xdr_refs,
-                &tx,
-            )
-        })
-        .collect();
+    let rule = golden_rules_fixture()
+        .into_iter()
+        .find(|rule| rule.rule_type() == "LargeTransfer")
+        .expect("golden rules include LargeTransfer");
+
+    let payloads = evaluate(
+        ctx.contract_label,
+        ctx.contract_id,
+        ctx.network,
+        ctx.horizon_base,
+        ctx.explorer_base,
+        &[rule],
+        ctx.tags,
+        ctx.include_xdr_refs,
+        &tx,
+    );
+    assert_eq!(payloads.len(), 1, "golden LargeTransfer rule must fire once");
 
     serde_json::to_string_pretty(&payloads).expect("golden payloads serialize")
 }
@@ -76,7 +81,7 @@ fn generate_rules_fixture() -> String {
     toml::to_string(&RulesFixture { rules }).expect("golden rules serialize")
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 struct RulesFixture {
     rules: Vec<AlertRule>,
 }

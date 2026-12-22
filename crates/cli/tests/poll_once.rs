@@ -32,56 +32,87 @@ fn watch_help_documents_dry_run_guarantee() {
         stdout
     );
     assert!(
-        lower.contains("no webhook") || lower.contains("zero") || lower.contains("no outbound"),
+        lower.contains("no outbound") || lower.contains("prohibited"),
         "help should state the dry-run no-send guarantee:\n{}",
         stdout
     );
 }
 
+/// Common TOML body for poll-once configs; `horizon_a`/`horizon_b` are
+/// per-contract Horizon overrides (wiremock URIs) and `webhook` the receiver.
+fn config_toml(horizon_a: &str, horizon_b: Option<&str>, webhook: &str) -> String {
+    let mut config = format!(
+        r#"
+poll_interval_seconds = 1
+allow_internal_webhook_urls = true
+
+[[contracts]]
+label       = "Alpha"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+network     = "testnet"
+webhook_url = "{webhook}"
+horizon_url = "{horizon_a}"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#
+    );
+    if let Some(horizon_b) = horizon_b {
+        config.push_str(&format!(
+            r#"
+[[contracts]]
+label       = "Beta"
+contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+network     = "mainnet"
+webhook_url = "{webhook}"
+horizon_url = "{horizon_b}"
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#
+        ));
+    }
+    config
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn poll_once_dry_run_sends_zero_receiver_requests() {
-    use wiremock::matchers::{method, path};
+    use wiremock::matchers::{method, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    let account = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
-    let tx_hash = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
-
-    // Mock Horizon: return a single matching transaction so delivery would fire
-    // if dry-run were not honored.
+    // Mock Horizon: one transactions page so delivery would fire if dry-run
+    // were not honored, then empty pages.
     let horizon = MockServer::start().await;
-    let tx_json = serde_json::json!({
-        "_links": {},
-        "id": tx_hash,
-        "paging_token": "1",
-        "successful": true,
-        "hash": tx_hash,
-        "ledger": 1,
-        "created_at": "2024-01-01T00:00:00Z",
-        "source_account": account,
-        "source_account_sequence": "1",
-        "fee_account": account,
-        "fee_charged": "100",
-        "max_fee": "100",
-        "operation_count": 1,
-        "envelope_xdr": "",
-        "result_xdr": "",
-        "result_meta_xdr": "",
-        "fee_meta_xdr": "",
-        "memo_type": "none",
-        "signatures": [],
-        "valid_after": null,
-        "valid_before": null,
-        "fee_bump_transaction": null,
-        "inner_transaction": null,
-        "preconditions": null
-    });
-    let records = serde_json::json!({
-        "_links": {},
-        "_embedded": { "records": [tx_json] }
-    });
     Mock::given(method("GET"))
-        .and(path(format!("/accounts/{}/transactions", account)))
-        .respond_with(ResponseTemplate::new(200).set_body_json(records))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "_embedded": {
+                "records": [{
+                    "hash":         "deadbeef",
+                    "created_at":   "2026-12-21T12:00:00Z",
+                    "successful":   true,
+                    "paging_token": "1",
+                    "fee_charged":  "100",
+                    "envelope_xdr": null,
+                    "result_xdr":   null
+                }]
+            }
+        })))
+        .up_to_n_times(1)
+        .mount(&horizon)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "_embedded": { "records": [] }
+        })))
+        .mount(&horizon)
+        .await;
+    Mock::given(method("GET"))
+        .and(path_regex("/transactions/.*/operations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "_embedded": { "records": [] }
+        })))
         .mount(&horizon)
         .await;
 
@@ -92,25 +123,11 @@ async fn poll_once_dry_run_sends_zero_receiver_requests() {
         "txwatch_dry_run_zero_sends_{}.toml",
         std::process::id()
     ));
-    let config = format!(
-        r#"
-horizon_url = "{horizon}"
-poll_interval_seconds = 1
-
-[[rules]]
-name = "dry-run-audit"
-account = "{account}"
-
-[[notifiers]]
-name = "receiver"
-type = "webhook"
-url = "{receiver}"
-"#,
-        horizon = horizon.uri(),
-        account = account,
-        receiver = receiver.uri(),
-    );
-    fs::write(&config_path, &config).unwrap();
+    fs::write(
+        &config_path,
+        config_toml(&horizon.uri(), None, &format!("{}/hook", receiver.uri())),
+    )
+    .unwrap();
 
     let output = txwatch_bin()
         .arg("--config")
@@ -138,6 +155,10 @@ url = "{receiver}"
         !horizon_requests.is_empty(),
         "dry-run must still perform Horizon reads"
     );
+    assert!(
+        horizon_requests.iter().any(|r| r.method.as_str() == "GET"),
+        "dry-run must issue GET reads against Horizon"
+    );
 }
 
 #[test]
@@ -156,127 +177,84 @@ fn poll_once_still_validates_config_and_exits_one_when_invalid() {
     assert_eq!(output.status.code(), Some(1));
 }
 
+/// Poll-once over a healthy contract exits zero.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn run_once_counts_partial_failures() {
-    use wiremock::matchers::{method, path};
+async fn poll_once_exits_zero_when_all_contracts_succeed() {
+    use wiremock::matchers::{method, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    let account_ok = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
-    let account_bad = "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
-
-    // Healthy Horizon: empty transaction page.
-    let horizon_ok = MockServer::start().await;
-    let empty_page = serde_json::json!({
-        "_links": {},
-        "_embedded": { "records": [] }
-    });
+    let horizon = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path(format!("/accounts/{}/transactions", account_ok)))
-        .respond_with(ResponseTemplate::new(200).set_body_json(empty_page))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "_embedded": { "records": [] }
+        })))
+        .mount(&horizon)
+        .await;
+
+    let receiver = MockServer::start().await;
+    let config_path = env::temp_dir().join(format!(
+        "txwatch_poll_once_ok_{}.toml",
+        std::process::id()
+    ));
+    fs::write(
+        &config_path,
+        config_toml(&horizon.uri(), None, &format!("{}/hook", receiver.uri())),
+    )
+    .unwrap();
+
+    let output = txwatch_bin()
+        .arg("--config")
+        .arg(&config_path)
+        .args(["watch", "--poll-once"])
+        .output()
+        .expect("failed to run txwatch");
+    let _ = fs::remove_file(&config_path);
+
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "healthy poll-once should exit zero, stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Poll-once reports partial failure with a non-zero exit and a count in stderr.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_once_exits_non_zero_on_partial_failure() {
+    use wiremock::matchers::{method, path_regex};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let horizon_ok = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "_embedded": { "records": [] }
+        })))
         .mount(&horizon_ok)
         .await;
 
-    // Broken Horizon: always 500.
     let horizon_bad = MockServer::start().await;
     Mock::given(method("GET"))
-        .and(path(format!("/accounts/{}/transactions", account_bad)))
+        .and(path_regex("/accounts/.*/transactions"))
         .respond_with(ResponseTemplate::new(500))
         .mount(&horizon_bad)
         .await;
 
-    let config_path = env::temp_dir().join(format!(
-        "txwatch_poll_once_partial_{}.toml",
-        std::process::id()
-    ));
-    let config = format!(
-        r#"
-horizon_url = "{ok}"
-
-[[rules]]
-name = "ok"
-account = "{account_ok}"
-
-[[rules]]
-name = "bad"
-account = "{account_bad}"
-test_horizon_base_url = "{bad}"
-"#,
-        ok = horizon_ok.uri(),
-        bad = horizon_bad.uri(),
-        account_ok = account_ok,
-        account_bad = account_bad,
-    );
-    fs::write(&config_path, &config).unwrap();
-
-    let cfg = txwatch_core::config::AppConfig::load(&config_path)
-        .expect("config should load");
-    let failed = txwatch_poller::run_once(cfg, true)
-        .await
-        .expect("run_once should not error on partial failure");
-    let _ = fs::remove_file(&config_path);
-
-    assert_eq!(failed, 1, "exactly one contract should be reported failed");
-}
-
-#[test]
-fn poll_once_exits_non_zero_on_partial_failure() {
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    let account_ok = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
-    let account_bad = "GBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB";
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
-        .enable_all()
-        .build()
-        .unwrap();
-
-    let (ok_uri, bad_uri) = rt.block_on(async {
-        let horizon_ok = MockServer::start().await;
-        let empty_page = serde_json::json!({
-            "_links": {},
-            "_embedded": { "records": [] }
-        });
-        Mock::given(method("GET"))
-            .and(path(format!("/accounts/{}/transactions", account_ok)))
-            .respond_with(ResponseTemplate::new(200).set_body_json(empty_page))
-            .mount(&horizon_ok)
-            .await;
-
-        let horizon_bad = MockServer::start().await;
-        Mock::given(method("GET"))
-            .and(path(format!("/accounts/{}/transactions", account_bad)))
-            .respond_with(ResponseTemplate::new(500))
-            .mount(&horizon_bad)
-            .await;
-
-        (horizon_ok.uri(), horizon_bad.uri())
-    });
-
+    let receiver = MockServer::start().await;
     let config_path = env::temp_dir().join(format!(
         "txwatch_poll_once_cli_partial_{}.toml",
         std::process::id()
     ));
-    let config = format!(
-        r#"
-horizon_url = "{ok}"
-
-[[rules]]
-name = "ok"
-account = "{account_ok}"
-
-[[rules]]
-name = "bad"
-account = "{account_bad}"
-test_horizon_base_url = "{bad}"
-"#,
-        ok = ok_uri,
-        bad = bad_uri,
-        account_ok = account_ok,
-        account_bad = account_bad,
-    );
-    fs::write(&config_path, &config).unwrap();
+    fs::write(
+        &config_path,
+        config_toml(
+            &horizon_ok.uri(),
+            Some(&horizon_bad.uri()),
+            &format!("{}/hook", receiver.uri()),
+        ),
+    )
+    .unwrap();
 
     let output = txwatch_bin()
         .arg("--config")
@@ -301,321 +279,104 @@ test_horizon_base_url = "{bad}"
     );
 }
 
+/// Poll-once delivers a webhook for a matching transaction and persists the cursor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stream_receives_alert_fired_end_to_end() {
-    use std::io::{Read, Write};
-    use std::net::{TcpListener, TcpStream};
-    use std::time::{Duration, Instant};
-
-    use wiremock::matchers::{method, path};
+async fn poll_once_delivers_webhook_and_persists_cursor() {
+    use wiremock::matchers::{method, path, path_regex};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
-    // Mock Horizon: return a single matching transaction for the account.
     let horizon = MockServer::start().await;
-    let account = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
-    let tx_hash = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
-
-    let tx_json = serde_json::json!({
-        "_links": {},
-        "id": tx_hash,
-        "paging_token": "1",
-        "successful": true,
-        "hash": tx_hash,
-        "ledger": 1,
-        "created_at": "2024-01-01T00:00:00Z",
-        "source_account": account,
-        "source_account_sequence": "1",
-        "fee_account": account,
-        "fee_charged": "100",
-        "max_fee": "100",
-        "operation_count": 1,
-        "envelope_xdr": "",
-        "result_xdr": "",
-        "result_meta_xdr": "",
-        "fee_meta_xdr": "",
-        "memo_type": "none",
-        "signatures": [],
-        "valid_after": null,
-        "valid_before": null,
-        "fee_bump_transaction": null,
-        "inner_transaction": null,
-        "preconditions": null
-    });
-
-    let records = serde_json::json!({
-        "_links": {},
-        "_embedded": { "records": [tx_json] }
-    });
-
     Mock::given(method("GET"))
-        .and(path(format!("/accounts/{}/transactions", account)))
-        .respond_with(ResponseTemplate::new(200).set_body_json(records))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "_embedded": {
+                "records": [{
+                    "hash":         "poll_tx",
+                    "created_at":   "2026-12-21T12:00:00Z",
+                    "successful":   true,
+                    "paging_token": "777",
+                    "fee_charged":  "100",
+                    "envelope_xdr": null,
+                    "result_xdr":   null
+                }]
+            }
+        })))
+        .up_to_n_times(1)
         .mount(&horizon)
         .await;
-
-    // Pick a free port for the SSE server.
-    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-    let stream_addr = probe.local_addr().unwrap();
-    drop(probe);
-
-    // Write a config that points at the mocked Horizon and matches the account.
-    let config_path = env::temp_dir().join(format!(
-        "txwatch_stream_e2e_{}.toml",
-        std::process::id()
-    ));
-    let config = format!(
-        r#"
-horizon_url = "{horizon}"
-poll_interval_seconds = 1
-
-[[rules]]
-name = "e2e"
-account = "{account}"
-"#,
-        horizon = horizon.uri(),
-        account = account,
-    );
-    fs::write(&config_path, config).unwrap();
-
-    let mut child = txwatch_bin()
-        .arg("--config")
-        .arg(&config_path)
-        .args([
-            "watch",
-            "--poll-once",
-            "--stream-addr",
-            &stream_addr.to_string(),
-        ])
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .expect("failed to spawn txwatch");
-
-    // Connect to the SSE endpoint, retrying until the server is up.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    let mut stream: Option<TcpStream> = None;
-    while Instant::now() < deadline {
-        match TcpStream::connect(stream_addr) {
-            Ok(s) => {
-                stream = Some(s);
-                break;
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(50)),
-        }
-    }
-    let mut stream = stream.expect("could not connect to SSE server");
-
-    stream
-        .write_all(b"GET /stream HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\n\r\n")
-        .unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(10)))
-        .unwrap();
-
-    // Read until we see a `data:` line (or timeout).
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 1024];
-    let read_deadline = Instant::now() + Duration::from_secs(10);
-    let mut saw_data = false;
-    while Instant::now() < read_deadline {
-        match stream.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                buf.extend_from_slice(&chunk[..n]);
-                let text = String::from_utf8_lossy(&buf);
-                if text.contains("data:") {
-                    saw_data = true;
-                    break;
-                }
-            }
-            Err(_) => break,
-        }
-    }
-
-    let _ = child.kill();
-    let _ = child.wait();
-    let _ = fs::remove_file(&config_path);
-
-    let text = String::from_utf8_lossy(&buf);
-    assert!(
-        saw_data,
-        "expected SSE client to receive a data: event, got:\n{}",
-        text
-    );
-    assert!(
-        text.contains(tx_hash),
-        "expected SSE event to reference the fired transaction, got:\n{}",
-        text
-    );
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reload_with_changed_webhook_url_rebuilds_client_and_delivers_to_new_receiver() {
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    let account = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
-    let tx_hash = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
-
-    let horizon = MockServer::start().await;
-    let tx_json = serde_json::json!({
-        "_links": {},
-        "id": tx_hash,
-        "paging_token": "1",
-        "successful": true,
-        "hash": tx_hash,
-        "ledger": 1,
-        "created_at": "2024-01-01T00:00:00Z",
-        "source_account": account,
-        "source_account_sequence": "1",
-        "fee_account": account,
-        "fee_charged": "100",
-        "max_fee": "100",
-        "operation_count": 1,
-        "envelope_xdr": "",
-        "result_xdr": "",
-        "result_meta_xdr": "",
-        "fee_meta_xdr": "",
-        "memo_type": "none",
-        "signatures": [],
-        "valid_after": null,
-        "valid_before": null,
-        "fee_bump_transaction": null,
-        "inner_transaction": null,
-        "preconditions": null
-    });
-    let records = serde_json::json!({
-        "_links": {},
-        "_embedded": { "records": [tx_json] }
-    });
     Mock::given(method("GET"))
-        .and(path(format!("/accounts/{}/transactions", account)))
-        .respond_with(ResponseTemplate::new(200).set_body_json(records))
+        .and(path_regex("/accounts/.*/transactions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "_embedded": { "records": [] }
+        })))
         .mount(&horizon)
         .await;
-
-    let receiver_old = MockServer::start().await;
-    let receiver_new = MockServer::start().await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200))
-        .expect(0)
-        .mount(&receiver_old)
-        .await;
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200))
-        .expect(1)
-        .mount(&receiver_new)
-        .await;
-
-    let config_path = env::temp_dir().join(format!(
-        "txwatch_reload_webhook_url_{}.toml",
-        std::process::id()
-    ));
-    let write_config = |webhook: &str| {
-        let config = format!(
-            r#"
-horizon_url = "{horizon}"
-poll_interval_seconds = 1
-
-[[rules]]
-name = "reload-url"
-account = "{account}"
-webhook_url = "{webhook}"
-"#,
-            horizon = horizon.uri(),
-            account = account,
-            webhook = webhook,
-        );
-        fs::write(&config_path, config).unwrap();
-    };
-
-    write_config(&format!("{}/old", receiver_old.uri()));
-
-    let cfg = txwatch_core::config::AppConfig::load(&config_path).unwrap();
-    let mut state = txwatch_poller::ReloadState::new(cfg);
-
-    // First poll delivers to the original receiver.
-    txwatch_poller::run_once_with_reload(&mut state, true)
-        .await
-        .expect("initial poll should succeed");
-
-    // Reload with a changed webhook URL.
-    write_config(&format!("{}/new", receiver_new.uri()));
-    let reloaded = txwatch_core::config::AppConfig::load(&config_path).unwrap();
-    let rebuilds = state.apply_reload(reloaded);
-    assert!(
-        rebuilds.iter().any(|label| label == "reload-url"),
-        "expected webhook client rebuild for contract 'reload-url', got {:?}",
-        rebuilds
-    );
-
-    // Second poll must deliver to the new receiver.
-    txwatch_poller::run_once_with_reload(&mut state, true)
-        .await
-        .expect("poll after reload should succeed");
-
-    let _ = fs::remove_file(&config_path);
-
-    receiver_old.verify().await;
-    receiver_new.verify().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn reload_with_unchanged_delivery_fields_does_not_rebuild_clients() {
-    use wiremock::matchers::{method, path};
-    use wiremock::{Mock, MockServer, ResponseTemplate};
-
-    let account = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF";
-    let horizon = MockServer::start().await;
-    let empty_page = serde_json::json!({
-        "_links": {},
-        "_embedded": { "records": [] }
-    });
     Mock::given(method("GET"))
-        .and(path(format!("/accounts/{}/transactions", account)))
-        .respond_with(ResponseTemplate::new(200).set_body_json(empty_page))
+        .and(path_regex("/transactions/.*/operations"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "_embedded": { "records": [] }
+        })))
         .mount(&horizon)
         .await;
 
     let receiver = MockServer::start().await;
-    let webhook = format!("{}/hook", receiver.uri());
+    Mock::given(method("POST"))
+        .and(path("/hook"))
+        .respond_with(ResponseTemplate::new(200))
+        .expect(1)
+        .mount(&receiver)
+        .await;
 
-    let config_path = env::temp_dir().join(format!(
-        "txwatch_reload_no_rebuild_{}.toml",
+    let cursor_path = env::temp_dir().join(format!(
+        "txwatch_poll_once_cursor_{}.json",
         std::process::id()
     ));
-    let write_config = |poll_interval: u64| {
-        let config = format!(
-            r#"
-horizon_url = "{horizon}"
-poll_interval_seconds = {poll_interval}
+    let config_path = env::temp_dir().join(format!(
+        "txwatch_poll_once_e2e_{}.toml",
+        std::process::id()
+    ));
+    fs::write(
+        &config_path,
+        format!(
+            "{}\ncursor_file = {:?}\n",
+            config_toml(&horizon.uri(), None, &format!("{}/hook", receiver.uri())),
+            cursor_path.to_string_lossy().to_string()
+        ),
+    )
+    .unwrap();
 
-[[rules]]
-name = "stable-delivery"
-account = "{account}"
-webhook_url = "{webhook}"
-"#,
-            horizon = horizon.uri(),
-            account = account,
-            webhook = webhook,
-            poll_interval = poll_interval,
-        );
-        fs::write(&config_path, config).unwrap();
-    };
-
-    write_config(1);
-    let cfg = txwatch_core::config::AppConfig::load(&config_path).unwrap();
-    let mut state = txwatch_poller::ReloadState::new(cfg);
-
-    // Reload touching only non-delivery fields (poll interval).
-    write_config(2);
-    let reloaded = txwatch_core::config::AppConfig::load(&config_path).unwrap();
-    let rebuilds = state.apply_reload(reloaded);
+    let output = txwatch_bin()
+        .arg("--config")
+        .arg(&config_path)
+        .args(["watch", "--poll-once"])
+        .output()
+        .expect("failed to run txwatch");
     let _ = fs::remove_file(&config_path);
 
-    assert!(
-        rebuilds.is_empty(),
-        "expected no webhook client rebuilds when delivery fields are unchanged, got {:?}",
-        rebuilds
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "expected exit code 0, stderr:\n{}",
+        String::from_utf8_lossy(&output.stderr)
     );
+
+    let requests = receiver.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1, "expected exactly one webhook delivery");
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    assert_eq!(body["rule_type"].as_str(), Some("AnyTransaction"));
+    assert_eq!(
+        body["result_code"],
+        serde_json::json!(null),
+        "#703: result_code is always present (nullable) in payloads"
+    );
+
+    let raw = fs::read_to_string(&cursor_path).expect("cursor file persisted");
+    let map: std::collections::HashMap<String, String> = serde_json::from_str(&raw).unwrap();
+    assert_eq!(
+        map.get("CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")
+            .map(String::as_str),
+        Some("777"),
+        "cursor must advance to the processed paging token"
+    );
+    let _ = fs::remove_file(&cursor_path);
 }

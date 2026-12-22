@@ -16,22 +16,21 @@ docker:
 	docker build -t txwatch .
 
 DOCS_GEN_DIR := docs/generated
-DOCS_GEN_TMP := $(shell mktemp -d)
 
 docs:
 	@mkdir -p $(DOCS_GEN_DIR)
-	cargo run --quiet -- list-rules --format markdown > $(DOCS_GEN_DIR)/rule-types.md
-	cargo run --quiet -- schema export --format markdown > $(DOCS_GEN_DIR)/payload-fields.md
-	cargo run --quiet -- config defaults --format markdown > $(DOCS_GEN_DIR)/config-defaults.md
+	cargo run --quiet -- list-rules --output markdown > $(DOCS_GEN_DIR)/rule-types.md
+	cargo run --quiet -- docs-snippets --section payload-fields > $(DOCS_GEN_DIR)/payload-fields.md
+	cargo run --quiet -- docs-snippets --section config-defaults > $(DOCS_GEN_DIR)/config-defaults.md
 
 docs-check:
 	@set -e; \
 	tmp="$$(mktemp -d)"; \
 	trap 'rm -rf "$$tmp"' EXIT; \
 	mkdir -p "$$tmp"; \
-	cargo run --quiet -- list-rules --format markdown > "$$tmp/rule-types.md"; \
-	cargo run --quiet -- schema export --format markdown > "$$tmp/payload-fields.md"; \
-	cargo run --quiet -- config defaults --format markdown > "$$tmp/config-defaults.md"; \
+	cargo run --quiet -- list-rules --output markdown > "$$tmp/rule-types.md"; \
+	cargo run --quiet -- docs-snippets --section payload-fields > "$$tmp/payload-fields.md"; \
+	cargo run --quiet -- docs-snippets --section config-defaults > "$$tmp/config-defaults.md"; \
 	status=0; \
 	for f in rule-types.md payload-fields.md config-defaults.md; do \
 		if ! diff -u "$(DOCS_GEN_DIR)/$$f" "$$tmp/$$f"; then \

@@ -15,6 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Optional `include_xdr_refs` knob (per contract or global) appending raw `envelope_xdr_ref` / `result_xdr_ref` payload fields for forensic receivers, with a documented payload-size caution (#703)
 - `txwatch config export` subcommand: serialises the post-validation, post-env-resolution config to TOML or JSON with all secrets replaced by env-var placeholders; supports `--output FILE` and `--json` (#699)
 - Cross-repo contract fixtures: committed `tests/contracts/payload-v1.json` and `tests/contracts/rules-v1.toml`, CI determinism enforcement via the `contract-fixtures` job, and documented cross-repo consumption path for `stellar-txwatch-web` (#702)
+- CLI docs pipeline rebuilt on real commands: `list-rules --output markdown`, `docs-snippets --section payload-fields|config-defaults`, with committed `docs/generated/` snippets and a drift-checked `make docs-check`; the rule catalogue now lists the thirteen real AlertRule variants (#702/#703 follow-ups)
 - Four additional alert rule types: `InsufficientFunds`, `SorobanInvocation`, `SourceAccountMatch`, `TimeWindow`
 - mTLS support for webhook delivery, including pinned-certificate verification
 - SSRF guard for webhook URLs, rejecting requests to private/internal addresses

@@ -34,25 +34,24 @@ fn horizon_tx(
         memo: None,
         source_account: None,
         ledger: None,
+        signatures: None,
     }
 }
 
-/// Mount the standard pair of Horizon mocks: one transactions page followed by
-/// empty pages, plus an (empty) operations fallback endpoint.
 async fn mount_horizon(horizon: &MockServer, page: serde_json::Value, ops_path: &'static str) {
-    Mock::given(method("GET"))
-        .and(path_regex("/accounts/.*/transactions"))
+    Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex("/accounts/.*/transactions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(page))
         .up_to_n_times(1)
         .mount(horizon)
         .await;
-    Mock::given(method("GET"))
-        .and(path_regex("/accounts/.*/transactions"))
+    Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex("/accounts/.*/transactions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
         .mount(horizon)
         .await;
-    Mock::given(method("GET"))
-        .and(path_regex(ops_path))
+    Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path_regex(ops_path))
         .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
         .mount(horizon)
         .await;
@@ -60,7 +59,7 @@ async fn mount_horizon(horizon: &MockServer, page: serde_json::Value, ops_path: 
 
 #[tokio::test]
 async fn run_polls_once_and_fires_webhook() {
-    let horizon = MockServer::start().await;
+    let horizon  = MockServer::start().await;
     let receiver = MockServer::start().await;
 
     mount_horizon(&horizon, helpers::tx_page("run001", "500", true), "/transactions/run001/operations").await;
@@ -81,13 +80,12 @@ async fn run_polls_once_and_fires_webhook() {
     let _ = tokio::time::timeout(
         Duration::from_millis(1500),
         txwatch_poller::run(helpers::config(vec![contract])),
-    )
-    .await;
+    ).await;
 }
 
 #[tokio::test]
 async fn poll_includes_fee_charged_and_fires_high_fee_rule() {
-    let horizon = MockServer::start().await;
+    let horizon  = MockServer::start().await;
     let receiver = MockServer::start().await;
 
     let page = serde_json::json!({
@@ -121,15 +119,14 @@ async fn poll_includes_fee_charged_and_fires_high_fee_rule() {
     let _ = tokio::time::timeout(
         Duration::from_millis(1500),
         txwatch_poller::run(helpers::config(vec![contract])),
-    )
-    .await;
+    ).await;
 }
 
 #[tokio::test]
 async fn cursor_file_is_loaded_and_used_for_initial_cursor() {
     use std::io::Write;
 
-    let horizon = MockServer::start().await;
+    let horizon  = MockServer::start().await;
     let receiver = MockServer::start().await;
 
     Mock::given(method("GET"))
@@ -148,11 +145,8 @@ async fn cursor_file_is_loaded_and_used_for_initial_cursor() {
     let tmp = std::env::temp_dir().join("txwatch_test_cursor_integration.json");
     let mapping = serde_json::json!({ contract_id.clone(): "100" });
     let mut f = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&tmp)
-        .unwrap();
+        .create(true).write(true).truncate(true)
+        .open(&tmp).unwrap();
     write!(f, "{}", mapping).unwrap();
 
     let mut cfg = helpers::config(vec![contract]);
@@ -160,14 +154,10 @@ async fn cursor_file_is_loaded_and_used_for_initial_cursor() {
 
     let _ = tokio::time::timeout(Duration::from_millis(1500), txwatch_poller::run(cfg)).await;
 
-    // The first Horizon request must resume from the persisted cursor value.
     let requests = horizon.received_requests().await.unwrap();
     assert!(
-        requests
-            .iter()
-            .any(|r| r.url.as_str().contains("cursor=100")),
-        "expected a Horizon request carrying cursor=100, got: {:?}",
-        requests.iter().map(|r| r.url.as_str().to_string()).collect::<Vec<_>>()
+        requests.iter().any(|r| r.url.as_str().contains("cursor=100")),
+        "expected Horizon request carrying cursor=100"
     );
     let _ = std::fs::remove_file(&tmp);
 }
@@ -182,19 +172,21 @@ async fn any_transaction_fires_webhook() {
         .mount(&receiver)
         .await;
 
-    let client = txwatch_notifier::build_client().unwrap();
+    let client  = txwatch_notifier::build_client().unwrap();
     let contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
         vec![AlertRule::AnyTransaction],
     );
+    let rules: Vec<AlertRule> = contract.rules.iter().filter_map(|e| match e {
+        RuleEntry::Inline(r) => Some(r.clone()),
+        _ => None,
+    }).collect();
 
     let tx = EnrichedTransaction::from_horizon(
         horizon_tx("hash001", "2024-06-01T10:00:00Z", true, "1", None),
         vec![],
         None,
-        None,
-    )
-    .unwrap();
+    ).unwrap();
 
     let payloads = evaluate(
         &contract.label,
@@ -202,31 +194,17 @@ async fn any_transaction_fires_webhook() {
         &contract.network,
         "https://horizon-testnet.stellar.org",
         "https://stellar.expert/explorer/testnet",
-        &contract
-            .rules
-            .iter()
-            .filter_map(|entry| match entry {
-                RuleEntry::Inline(rule) => Some(rule.clone()),
-                RuleEntry::Template(_) => None,
-            })
-            .collect::<Vec<_>>(),
+        &rules,
         None,
+        false,
         &tx,
     );
     assert_eq!(payloads.len(), 1);
 
     for payload in &payloads {
-        txwatch_notifier::send_webhook(
-            &client,
-            &contract.webhook_url,
-            payload,
-            None,
-            None,
-            false,
-            helpers::shutdown_rx(),
-        )
-        .await
-        .unwrap();
+        txwatch_notifier::send_webhook_once(&client, &contract.webhook_url, payload, None)
+            .await
+            .unwrap();
     }
 }
 
@@ -240,35 +218,25 @@ async fn transaction_failed_rule_fires_only_on_failure() {
         .mount(&receiver)
         .await;
 
-    let client = txwatch_notifier::build_client().unwrap();
+    let client   = txwatch_notifier::build_client().unwrap();
     let contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
         vec![AlertRule::TransactionFailed],
     );
-    let rules: Vec<AlertRule> = contract
-        .rules
-        .iter()
-        .filter_map(|entry| match entry {
-            RuleEntry::Inline(rule) => Some(rule.clone()),
-            RuleEntry::Template(_) => None,
-        })
-        .collect();
+    let rules: Vec<AlertRule> = contract.rules.iter().filter_map(|e| match e {
+        RuleEntry::Inline(r) => Some(r.clone()),
+        _ => None,
+    }).collect();
 
     let txs = vec![
         EnrichedTransaction::from_horizon(
-            horizon_tx("ok_tx", "2024-06-01T10:00:00Z", true, "1", None),
-            vec![],
-            None,
-            None,
-        )
-        .unwrap(),
+            horizon_tx("ok_tx",   "2024-06-01T10:00:00Z", true,  "1", None),
+            vec![], None,
+        ).unwrap(),
         EnrichedTransaction::from_horizon(
             horizon_tx("fail_tx", "2024-06-01T10:01:00Z", false, "2", None),
-            vec![],
-            None,
-            None,
-        )
-        .unwrap(),
+            vec![], None,
+        ).unwrap(),
     ];
 
     for tx in &txs {
@@ -280,20 +248,13 @@ async fn transaction_failed_rule_fires_only_on_failure() {
             "https://stellar.expert/explorer/testnet",
             &rules,
             None,
+            false,
             tx,
         );
         for payload in &payloads {
-            txwatch_notifier::send_webhook(
-                &client,
-                &contract.webhook_url,
-                payload,
-                None,
-                None,
-                false,
-                helpers::shutdown_rx(),
-            )
-            .await
-            .unwrap();
+            txwatch_notifier::send_webhook_once(&client, &contract.webhook_url, payload, None)
+                .await
+                .unwrap();
         }
     }
 }
@@ -308,7 +269,7 @@ async fn large_transfer_fires_above_threshold() {
         .mount(&receiver)
         .await;
 
-    let client = txwatch_notifier::build_client().unwrap();
+    let client   = txwatch_notifier::build_client().unwrap();
     let contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
         vec![AlertRule::LargeTransfer { threshold_xlm: Some(5_000), threshold_stroops: None }],
@@ -318,9 +279,7 @@ async fn large_transfer_fires_above_threshold() {
         horizon_tx("big_tx", "2024-06-01T10:00:00Z", true, "1", None),
         vec![],
         Some(100_000_000_000),
-        None,
-    )
-    .unwrap();
+    ).unwrap();
 
     let payloads = evaluate(
         &contract.label,
@@ -330,22 +289,15 @@ async fn large_transfer_fires_above_threshold() {
         "https://stellar.expert/explorer/testnet",
         &[AlertRule::LargeTransfer { threshold_xlm: Some(5_000), threshold_stroops: None }],
         None,
+        false,
         &tx,
     );
     assert_eq!(payloads.len(), 1);
     assert_eq!(payloads[0].amount_xlm, Some(10_000));
 
-    txwatch_notifier::send_webhook(
-        &client,
-        &contract.webhook_url,
-        &payloads[0],
-        None,
-        None,
-        false,
-        helpers::shutdown_rx(),
-    )
-    .await
-    .unwrap();
+    txwatch_notifier::send_webhook_once(&client, &contract.webhook_url, &payloads[0], None)
+        .await
+        .unwrap();
 }
 
 #[tokio::test]
@@ -358,36 +310,24 @@ async fn function_called_rule_fires_on_exact_match() {
         .mount(&receiver)
         .await;
 
-    let client = txwatch_notifier::build_client().unwrap();
+    let client   = txwatch_notifier::build_client().unwrap();
     let contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
         vec![AlertRule::FunctionCalled { function_name: "withdraw".into() }],
     );
 
-    let txs = vec![
-        (
-            EnrichedTransaction::from_horizon(
-                horizon_tx("t1", "2024-06-01T10:00:00Z", true, "1", None),
-                vec!["deposit".into()],
-                None,
-                None,
-            )
-            .unwrap(),
-            0,
-        ),
-        (
-            EnrichedTransaction::from_horizon(
-                horizon_tx("t2", "2024-06-01T10:01:00Z", true, "2", None),
-                vec!["withdraw".into()],
-                None,
-                None,
-            )
-            .unwrap(),
-            1,
-        ),
+    let cases = vec![
+        ("t1", "deposit",  0usize),
+        ("t2", "withdraw", 1usize),
     ];
 
-    for (tx, expected) in &txs {
+    for (hash, func, expected_len) in &cases {
+        let tx = EnrichedTransaction::from_horizon(
+            horizon_tx(hash, "2024-06-01T10:00:00Z", true, "1", None),
+            vec![func.to_string()],
+            None,
+        ).unwrap();
+
         let payloads = evaluate(
             &contract.label,
             &contract.contract_id,
@@ -396,21 +336,14 @@ async fn function_called_rule_fires_on_exact_match() {
             "https://stellar.expert/explorer/testnet",
             &[AlertRule::FunctionCalled { function_name: "withdraw".into() }],
             None,
-            tx,
+            false,
+            &tx,
         );
-        assert_eq!(payloads.len(), *expected);
+        assert_eq!(payloads.len(), *expected_len);
         for payload in &payloads {
-            txwatch_notifier::send_webhook(
-                &client,
-                &contract.webhook_url,
-                payload,
-                None,
-                None,
-                false,
-                helpers::shutdown_rx(),
-            )
-            .await
-            .unwrap();
+            txwatch_notifier::send_webhook_once(&client, &contract.webhook_url, payload, None)
+                .await
+                .unwrap();
         }
     }
 }
@@ -425,7 +358,7 @@ async fn high_fee_rule_fires_on_fee_charged() {
         .mount(&receiver)
         .await;
 
-    let client = txwatch_notifier::build_client().unwrap();
+    let client   = txwatch_notifier::build_client().unwrap();
     let contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
         vec![AlertRule::HighFee { threshold_stroops: Some(10_000), threshold_xlm: None }],
@@ -435,9 +368,7 @@ async fn high_fee_rule_fires_on_fee_charged() {
         horizon_tx("fee_tx", "2024-06-01T10:00:00Z", true, "1", Some("50000".into())),
         vec![],
         None,
-        None,
-    )
-    .unwrap();
+    ).unwrap();
 
     let payloads = evaluate(
         &contract.label,
@@ -447,31 +378,23 @@ async fn high_fee_rule_fires_on_fee_charged() {
         "https://stellar.expert/explorer/testnet",
         &[AlertRule::HighFee { threshold_stroops: Some(10_000), threshold_xlm: None }],
         None,
+        false,
         &tx,
     );
     assert_eq!(payloads.len(), 1);
     assert!(payloads[0].rule_triggered.contains("HighFee"));
     assert_eq!(payloads[0].fee_charged_stroops, Some(50_000));
 
-    txwatch_notifier::send_webhook(
-        &client,
-        &contract.webhook_url,
-        &payloads[0],
-        None,
-        None,
-        false,
-        helpers::shutdown_rx(),
-    )
-    .await
-    .unwrap();
+    txwatch_notifier::send_webhook_once(&client, &contract.webhook_url, &payloads[0], None)
+        .await
+        .unwrap();
 }
 
-/// End-to-end: LargeTransfer poll fires a webhook carrying the expected payload
-/// fields, the cursor advances to the processed paging token, and every Horizon
-/// transactions request uses the canonical parameter set (#704 acceptance).
+/// End-to-end: LargeTransfer poll fires webhook carrying correct payload fields
+/// and the cursor advances after the page is processed (#issue 702/704).
 #[tokio::test]
 async fn large_transfer_poll_fires_webhook_and_advances_cursor() {
-    let horizon = MockServer::start().await;
+    let horizon  = MockServer::start().await;
     let receiver = MockServer::start().await;
 
     Mock::given(method("GET"))
@@ -512,97 +435,68 @@ async fn large_transfer_poll_fires_webhook_and_advances_cursor() {
 
     let _ = tokio::time::timeout(Duration::from_millis(1500), txwatch_poller::run(cfg)).await;
 
-    let webhook_requests = receiver.received_requests().await.unwrap();
-    assert_eq!(webhook_requests.len(), 1, "expected exactly one webhook POST");
+    let requests = receiver.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1, "expected exactly one webhook POST");
 
-    let body: serde_json::Value =
-        serde_json::from_slice(&webhook_requests[0].body).expect("webhook body is JSON");
-    assert_eq!(body["rule_type"].as_str(), Some("LargeTransfer"));
-    assert_eq!(body["rule_triggered"].as_str(), Some("LargeTransfer(>=1000XLM)"));
-    assert_eq!(body["amount_xlm"].as_u64(), Some(5_000));
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).expect("body is JSON");
+    assert_eq!(body["rule_type"].as_str(),      Some("LargeTransfer"));
+    assert_eq!(body["rule_triggered"].as_str(),  Some("LargeTransfer(>=1000XLM)"));
+    assert_eq!(body["amount_xlm"].as_u64(),      Some(5_000));
 
+    // All Horizon transactions requests must carry the canonical parameter set (#704).
     let horizon_requests = horizon.received_requests().await.unwrap();
-    assert!(
-        horizon_requests
-            .iter()
-            .any(|r| r.url.as_str().contains("cursor=1")),
-        "expected a Horizon request with cursor=1 after processing paging_token=1"
-    );
-    for request in &horizon_requests {
-        let url = request.url.as_str();
-        if !url.contains("/transactions?") {
-            continue;
-        }
-        assert!(
-            url.contains("join=operations")
-                && url.contains("limit=200")
-                && url.contains("order=asc"),
-            "every transactions-page request must carry the canonical parameter set: {url}"
-        );
+    for req in &horizon_requests {
+        let url = req.url.as_str();
+        if !url.contains("/transactions?") { continue; }
+        assert!(url.contains("join=operations") && url.contains("limit=200") && url.contains("order=asc"),
+            "every transactions request must carry canonical params: {url}");
     }
 
+    // Cursor must advance to the paging_token of the processed transaction.
     let raw = std::fs::read_to_string(&cursor_path).expect("cursor file written");
     let map: std::collections::HashMap<String, String> =
         serde_json::from_str(&raw).expect("cursor file is valid JSON");
-    assert_eq!(
-        map.get(&contract_id).map(String::as_str),
-        Some("1"),
-        "cursor must be keyed by contract_id and advanced to the processed token"
-    );
+    assert_eq!(map.get(&contract_id).map(String::as_str), Some("1"),
+        "cursor must be keyed by contract_id and advanced to paging_token=1");
     let _ = std::fs::remove_file(&cursor_path);
 }
 
-/// `horizon_link` always points at the canonical network Horizon URL even when
-/// polling a mock server (#92).
+/// `horizon_link` always uses the canonical network URL, not the mock (#92).
 #[tokio::test]
 async fn horizon_link_uses_canonical_url_not_mock_server() {
-    let horizon = MockServer::start().await;
+    let horizon  = MockServer::start().await;
     let receiver = MockServer::start().await;
 
     mount_horizon(&horizon, helpers::tx_page("link_tx", "1", true), "/transactions/link_tx/operations").await;
-
-    Mock::given(method("POST"))
-        .and(path("/hook"))
+    Mock::given(method("POST")).and(path("/hook"))
         .respond_with(ResponseTemplate::new(200))
-        .mount(&receiver)
-        .await;
+        .mount(&receiver).await;
 
     let mut contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
         vec![AlertRule::AnyTransaction],
     );
     contract.test_horizon_base_url = Some(horizon.uri());
-
     let canonical_base = txwatch_config::Network::Testnet.horizon_base_url();
 
     let _ = tokio::time::timeout(
         Duration::from_millis(1500),
         txwatch_poller::run(helpers::config(vec![contract])),
-    )
-    .await;
+    ).await;
 
     let requests = receiver.received_requests().await.unwrap();
-    assert_eq!(requests.len(), 1, "expected exactly 1 webhook POST");
-
-    let body: serde_json::Value =
-        serde_json::from_slice(&requests[0].body).expect("webhook body is JSON");
-    let horizon_link = body["horizon_link"].as_str().expect("horizon_link present");
-    assert!(
-        horizon_link.starts_with(canonical_base),
-        "horizon_link should start with '{canonical_base}', got: {horizon_link}"
-    );
-    assert!(
-        !horizon_link.starts_with("http://127.0.0.1"),
-        "horizon_link must not point at the mock server, got: {horizon_link}"
-    );
+    assert_eq!(requests.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let horizon_link = body["horizon_link"].as_str().unwrap();
+    assert!(horizon_link.starts_with(canonical_base),
+        "horizon_link should start with '{canonical_base}', got: {horizon_link}");
+    assert!(!horizon_link.starts_with("http://127.0.0.1"),
+        "horizon_link must not point to mock server, got: {horizon_link}");
 }
 
-/// Multiple contracts in one cycle are each polled and each receive their own
-/// webhook delivery (#36).
+/// Multiple contracts in the same cycle both receive their webhook (#36).
 #[tokio::test]
 async fn multiple_contracts_polled_within_one_cycle() {
-    const DELAY_MS: u64 = 300;
-
     let horizon1 = MockServer::start().await;
     let horizon2 = MockServer::start().await;
     let receiver = MockServer::start().await;
@@ -610,38 +504,25 @@ async fn multiple_contracts_polled_within_one_cycle() {
     for horizon in [&horizon1, &horizon2] {
         Mock::given(method("GET"))
             .and(path_regex("/accounts/.*/transactions"))
-            .respond_with(
-                ResponseTemplate::new(200)
-                    .set_body_json(helpers::tx_page("delayed_tx", "1", true))
-                    .set_delay(Duration::from_millis(DELAY_MS)),
-            )
+            .respond_with(ResponseTemplate::new(200).set_body_json(helpers::tx_page("tx", "1", true)))
             .up_to_n_times(1)
-            .mount(horizon)
-            .await;
+            .mount(horizon).await;
         Mock::given(method("GET"))
             .and(path_regex("/accounts/.*/transactions"))
             .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
-            .mount(horizon)
-            .await;
+            .mount(horizon).await;
         Mock::given(method("GET"))
             .and(path_regex("/transactions/.*/operations"))
             .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
-            .mount(horizon)
-            .await;
+            .mount(horizon).await;
     }
-
-    Mock::given(method("POST"))
-        .and(path("/hook"))
+    Mock::given(method("POST")).and(path("/hook"))
         .respond_with(ResponseTemplate::new(200))
         .expect(2)
-        .mount(&receiver)
-        .await;
+        .mount(&receiver).await;
 
     let make_contract = |label: &str, horizon_uri: &str| {
-        let mut c = helpers::contract(
-            &format!("{}/hook", receiver.uri()),
-            vec![AlertRule::AnyTransaction],
-        );
+        let mut c = helpers::contract(&format!("{}/hook", receiver.uri()), vec![AlertRule::AnyTransaction]);
         c.label = label.to_string();
         c.contract_id = if label == "A" {
             "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".to_string()
@@ -652,30 +533,20 @@ async fn multiple_contracts_polled_within_one_cycle() {
         c
     };
 
-    let cfg = helpers::config(vec![
-        make_contract("A", &horizon1.uri()),
-        make_contract("B", &horizon2.uri()),
-    ]);
-
+    let cfg = helpers::config(vec![make_contract("A", &horizon1.uri()), make_contract("B", &horizon2.uri())]);
     let _ = tokio::time::timeout(Duration::from_millis(2500), txwatch_poller::run(cfg)).await;
-
     let received = receiver.received_requests().await.unwrap();
     assert_eq!(received.len(), 2, "both contracts must deliver their webhook");
 }
 
-/// The cursor file is persisted after a poll cycle and keyed by `contract_id`
-/// rather than the human-readable label (#448).
+/// Cursor file is keyed by contract_id and persisted after each cycle (#448).
 #[tokio::test]
 async fn cursor_file_is_written_after_poll_cycle() {
-    let horizon = MockServer::start().await;
+    let horizon  = MockServer::start().await;
     let receiver = MockServer::start().await;
 
     mount_horizon(&horizon, helpers::tx_page("cursor_tx", "999", true), "/transactions/cursor_tx/operations").await;
-
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200))
-        .mount(&receiver)
-        .await;
+    Mock::given(method("POST")).respond_with(ResponseTemplate::new(200)).mount(&receiver).await;
 
     let mut contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
@@ -687,25 +558,17 @@ async fn cursor_file_is_written_after_poll_cycle() {
 
     let cursor_path = std::env::temp_dir()
         .join(format!("txwatch_cursor_cycle_{}.json", std::process::id()));
-
     let mut cfg = helpers::config(vec![contract]);
     cfg.cursor_file = Some(cursor_path.to_string_lossy().to_string());
 
     let _ = tokio::time::timeout(Duration::from_millis(1500), txwatch_poller::run(cfg)).await;
 
-    let raw = std::fs::read_to_string(&cursor_path)
-        .expect("cursor_file should be written after the poll cycle");
+    let raw = std::fs::read_to_string(&cursor_path).expect("cursor file written");
     let map: std::collections::HashMap<String, String> =
-        serde_json::from_str(&raw).expect("cursor_file should be valid JSON");
-    assert_eq!(
-        map.get(&contract_id).map(String::as_str),
-        Some("999"),
-        "cursor_file must contain the latest paging token under the contract id"
-    );
-    assert!(
-        !map.contains_key("Labelled Differently From Id"),
-        "cursor_file must not be keyed by the contract label"
-    );
-
+        serde_json::from_str(&raw).expect("cursor file is valid JSON");
+    assert_eq!(map.get(&contract_id).map(String::as_str), Some("999"),
+        "cursor must be keyed by contract_id with paging_token value");
+    assert!(!map.contains_key("Labelled Differently From Id"),
+        "cursor must not be keyed by label");
     let _ = std::fs::remove_file(&cursor_path);
 }

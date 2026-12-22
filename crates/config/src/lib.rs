@@ -760,7 +760,7 @@ pub struct WatchedContract {
     #[serde(default)]
     pub alert_cooldown_secs: Option<u64>,
     #[serde(default)]
-    pub max_alerts_per_minute: Option<u64>,
+    pub max_alerts_per_minute: Option<u32>,
     #[serde(default)]
     pub cursor_alias: Option<String>,
     /// Per-contract webhook delivery timeout in seconds (Issue #462).

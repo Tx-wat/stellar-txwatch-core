@@ -34,12 +34,7 @@
       "default": false,
       "type": "boolean"
     },
-    "include_xdr_refs": {
-      "description": "#703: global default for appending raw `envelope_xdr_ref` / `result_xdr_ref` fields to alert payloads. A contract's own `include_xdr_refs = true` also enables the fields. Default: false.",
-      "default": false,
-      "type": "boolean"
-    },
-    "http_connection_verbose": {
+    "http_user_agent": {
       "description": "Enable verbose output for HTTP connection pool debug information. Only useful for troubleshooting connection issues. Default: false.",
       "default": null,
       "type": [
@@ -74,6 +69,11 @@
         "string",
         "null"
       ]
+    },
+    "include_xdr_refs": {
+      "description": "#703: global default for appending raw `envelope_xdr_ref` / `result_xdr_ref` fields to alert payloads. A contract's own `include_xdr_refs = true` also enables the fields. Default: false.",
+      "default": false,
+      "type": "boolean"
     },
     "max_alerts_per_cycle": {
       "description": "Maximum webhooks sent per contract in a single poll cycle. Alerts above the cap are logged and suppressed, not silently dropped. Unset (default) means unlimited. A contract's own `max_alerts_per_cycle` takes precedence over this value.",
