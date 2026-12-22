@@ -189,26 +189,38 @@ type           = "HighFee"
 threshold_xlm  = 1
 ```
 
-### `SuccessRateThreshold`
+### `FunctionCallCount`
 
-| Field             | Type | Required | Description                                                        |
-|-------------------|------|----------|--------------------------------------------------------------------|
-| `min_success_rate`| f64  | yes      | Minimum acceptable success ratio in `[0.0, 1.0]` (e.g. `0.95` = 95%) |
-| `window_size`     | u32  | yes      | Number of most recent transactions per contract to consider (> 0)  |
+| Field           | Type   | Required | Description                                    |
+|-----------------|--------|----------|------------------------------------------------|
+| `function_name` | string | yes      | Exact function name (case-sensitive)          |
+| `min_count`     | u32    | yes      | Minimum number of matching invocations (> 0)   |
 
-Matches when the success rate over the contract's rolling window of the last `window_size`
-transactions falls below `min_success_rate`. The window is tracked per contract and updated
-on every observed transaction (successful or failed); the rule does not fire until the
-window is full, so a single early failure cannot trigger an alert.
-
-**Use case:** alert when a contract starts failing a meaningful share of its transactions,
-e.g. a Soroban contract whose invocations begin reverting.
+Matches when the transaction invokes `function_name` at least `min_count` times — useful
+for rules that only matter on repeated calls (retry storms, batch sweeps).
 
 ```toml
 [[contracts.rules]]
-type             = "SuccessRateThreshold"
-min_success_rate = 0.95
-window_size      = 100
+type          = "FunctionCallCount"
+function_name = "deposit"
+min_count     = 2
+```
+
+### `LedgerSequenceRange`
+
+| Field  | Type | Required | Description                                       |
+|--------|------|----------|----------------------------------------------------|
+| `from` | u32  | yes      | Inclusive lower ledger sequence bound              |
+| `to`   | u32  | yes      | Inclusive upper ledger sequence bound (>= `from`)  |
+
+Matches when the transaction's ledger sequence falls inside `[from, to]`, inclusive on
+both ends. Transactions without a ledger sequence never match.
+
+```toml
+[[contracts.rules]]
+type = "LedgerSequenceRange"
+from = 1000
+to   = 2000
 ```
 
 ### `TimeWindow`

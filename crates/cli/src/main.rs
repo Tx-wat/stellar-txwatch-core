@@ -240,6 +240,22 @@ enum Command {
         #[arg(long, value_name = "MARKDOWN", default_value = "docs/alert-rules.md")]
         docs: PathBuf,
     },
+
+    /// Export the effective (post-validation, post-env-resolution) configuration as TOML or JSON.
+    ///
+    /// All resolved secret material is replaced with env-var placeholders so the
+    /// exported document is safe to share in support bundles.
+    ///
+    /// Exit codes: 0 = success, 1 = config invalid or export failed
+    ConfigExport {
+        /// Write output to this file instead of stdout
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+
+        /// Emit JSON instead of TOML
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 /// Output format for the `validate` subcommand.
@@ -612,8 +628,8 @@ fn check_container_process() -> Result<()> {
 async fn main() -> Result<()> {
     let cli = Cli::parse();
 
-    // Schema and list-rules output are machine-readable: do not initialize stdout logging for them.
-    if !matches!(&cli.command, Command::Schema | Command::ListRules { .. }) {
+    // Schema, list-rules, and config-export output are machine-readable: do not initialize stdout logging.
+    if !matches!(&cli.command, Command::Schema | Command::ListRules { .. } | Command::ConfigExport { .. }) {
         tracing_subscriber::fmt()
             .with_env_filter(
                 tracing_subscriber::EnvFilter::try_from_default_env()
@@ -797,6 +813,25 @@ async fn main() -> Result<()> {
                 from.display(),
                 output.display()
             );
+            Ok(())
+        }
+
+        Command::ConfigExport { output: output_path, json } => {
+            let cfg = AppConfig::from_file(&cli.config)
+                .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
+            let content = if json {
+                cfg.export_json().context("failed to export config as JSON")?
+            } else {
+                cfg.export_toml().context("failed to export config as TOML")?
+            };
+            match output_path {
+                Some(path) => {
+                    std::fs::write(&path, &content)
+                        .with_context(|| format!("failed to write export to '{}'", path.display()))?;
+                    eprintln!("config exported to {}", path.display());
+                }
+                None => print!("{}", content),
+            }
             Ok(())
         }
 

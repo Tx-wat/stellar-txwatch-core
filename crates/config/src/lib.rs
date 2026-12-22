@@ -1644,7 +1644,195 @@ impl ConfigWatcher {
     }
 }
 
-// ── Tests ─────────────────────────────────────────────────────────────────────
+// ── Effective-config export (#699) ────────────────────────────────────────────
+
+/// Placeholder written in place of resolved secret material when exporting the
+/// effective configuration. Loading an exported file with this environment
+/// variable set restores the secret without ever committing its value.
+pub const EXPORT_SECRET_PLACEHOLDER: &str = "${TXWATCH_WEBHOOK_SECRET}";
+
+/// Placeholder written in place of every webhook header value on export.
+///
+/// Header values may carry interpolated secret material, and provenance cannot
+/// be recovered after resolution, so all values are exported as placeholders
+/// and must be re-supplied (inline or via per-header env interpolation) when
+/// the exported file is loaded.
+pub const EXPORT_HEADER_PLACEHOLDER: &str = "${TXWATCH_WEBHOOK_HEADER_VALUE}";
+
+/// Stable, secret-free TOML representation of a validated [`AppConfig`].
+///
+/// Field order is fixed by the struct declaration, optional knobs are omitted
+/// when unset (or when equal to their default), and every secret is replaced
+/// with an env-var placeholder so support bundles are reproducible and safe
+/// to share.
+#[derive(Serialize)]
+struct ExportedConfig<'a> {
+    poll_interval_seconds: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor_file: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http_pool_max_idle_per_host: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http_tcp_keepalive_secs: Option<u64>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    http_connection_verbose: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    http_user_agent: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_alerts_per_cycle: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    webhook_timeout_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allow_internal_webhook_urls: Option<bool>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    horizon_startup_check: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    include_xdr_refs: bool,
+    contracts: Vec<ExportedContract<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rule_templates: Option<std::collections::BTreeMap<&'a str, Vec<AlertRule>>>,
+}
+
+/// Stable, secret-free TOML representation of one [`WatchedContract`].
+#[derive(Serialize)]
+struct ExportedContract<'a> {
+    label: &'a str,
+    contract_id: &'a str,
+    network: &'a Network,
+    rules: Vec<AlertRule>,
+    webhook_url: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    webhook_secret: Option<&'static str>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    webhook_compress: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    webhook_headers: Option<std::collections::BTreeMap<&'a str, &'static str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    horizon_url: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_alerts_per_cycle: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alert_cooldown_secs: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_alerts_per_minute: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    cursor_alias: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    webhook_timeout_seconds: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    allow_internal_webhook_urls: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tags: Option<std::collections::BTreeMap<&'a str, &'a str>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    tls: Option<&'a TlsConfig>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    webhook_tls_cert_pem: Option<&'a str>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    webhook_rule_filter: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    include_xdr_refs: bool,
+    /// When `false` (the default) the contract is enabled and this field is
+    /// omitted entirely from the export.  When `true` it is serialised as
+    /// `enabled = false` so the round-tripped config preserves the disabled
+    /// state.
+    #[serde(skip_serializing_if = "is_enabled", rename = "enabled")]
+    enabled_or_disabled: bool,
+}
+
+/// Omit the `enabled` key when the contract is enabled (the default).
+/// Only disabled contracts (`enabled = false`) are serialised explicitly.
+fn is_enabled(enabled: &bool) -> bool {
+    *enabled
+}
+
+impl AppConfig {
+    /// Serialise the post-validation, post-env-resolution configuration to a
+    /// secret-free TOML document (#699).
+    pub fn export_toml(&self) -> Result<String> {
+        let exported = self.exported();
+        toml::to_string(&exported).context("failed to serialise effective config to TOML")
+    }
+
+    /// Serialise the effective configuration to pretty JSON (#699).
+    pub fn export_json(&self) -> Result<String> {
+        let exported = self.exported();
+        serde_json::to_string_pretty(&exported).context("failed to serialise effective config to JSON")
+    }
+
+    fn exported(&self) -> ExportedConfig<'_> {
+        let contracts = self
+            .contracts
+            .iter()
+            .map(|contract| ExportedContract {
+                label: &contract.label,
+                contract_id: &contract.contract_id,
+                network: &contract.network,
+                rules: contract
+                    .rules
+                    .iter()
+                    .filter_map(|entry| match entry {
+                        RuleEntry::Inline(rule) => Some(rule.clone()),
+                        RuleEntry::Template(_) => None,
+                    })
+                    .collect(),
+                webhook_url: &contract.webhook_url,
+                webhook_secret: contract
+                    .webhook_secret
+                    .as_ref()
+                    .map(|_| EXPORT_SECRET_PLACEHOLDER),
+                webhook_compress: contract.webhook_compress,
+                webhook_headers: (!contract.webhook_headers.is_empty()).then(|| {
+                    contract
+                        .webhook_headers
+                        .keys()
+                        .map(|key| (key.as_str(), EXPORT_HEADER_PLACEHOLDER))
+                        .collect()
+                }),
+                horizon_url: contract.horizon_url.as_deref(),
+                max_alerts_per_cycle: contract.max_alerts_per_cycle,
+                alert_cooldown_secs: contract.alert_cooldown_secs,
+                max_alerts_per_minute: contract.max_alerts_per_minute,
+                cursor_alias: contract.cursor_alias.as_deref(),
+                webhook_timeout_seconds: contract.webhook_timeout_seconds,
+                allow_internal_webhook_urls: contract.allow_internal_webhook_urls,
+                tags: contract.tags.as_ref().map(|tags| {
+                    tags.iter()
+                        .map(|(key, value)| (key.as_str(), value.as_str()))
+                        .collect()
+                }),
+                tls: contract.tls.as_ref(),
+                webhook_tls_cert_pem: contract.webhook_tls_cert_pem.as_deref(),
+                webhook_rule_filter: contract.webhook_rule_filter.clone(),
+                include_xdr_refs: contract.include_xdr_refs,
+                enabled_or_disabled: contract.enabled,
+            })
+            .collect();
+
+        let rule_templates = (!self.rule_templates.is_empty()).then(|| {
+            self.rule_templates
+                .iter()
+                .map(|(name, rules)| (name.as_str(), rules.clone()))
+                .collect::<std::collections::BTreeMap<_, _>>()
+        });
+
+        ExportedConfig {
+            poll_interval_seconds: self.poll_interval_seconds,
+            cursor_file: self.cursor_file.as_deref(),
+            http_pool_max_idle_per_host: self.http_pool_max_idle_per_host,
+            http_tcp_keepalive_secs: self.http_tcp_keepalive_secs,
+            http_connection_verbose: self.http_connection_verbose,
+            http_user_agent: self.http_user_agent.as_deref(),
+            max_alerts_per_cycle: self.max_alerts_per_cycle,
+            webhook_timeout_seconds: self.webhook_timeout_seconds,
+            allow_internal_webhook_urls: self.allow_internal_webhook_urls,
+            horizon_startup_check: self.horizon_startup_check,
+            include_xdr_refs: self.include_xdr_refs,
+            contracts,
+            rule_templates,
+        }
+    }
+}
+
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
@@ -1697,6 +1885,7 @@ mod tests {
             webhook_tls_cert_pem: None,
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
+            include_xdr_refs: false,
             enabled: true,
         }
     }
@@ -1806,6 +1995,7 @@ webhook_url = "https://example.com/hook"
             max_alerts_per_cycle: None,
             allow_internal_webhook_urls: Some(true),
             horizon_startup_check: false,
+            include_xdr_refs: false,
         };
         cfg.validate().unwrap();
 
@@ -1982,6 +2172,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            include_xdr_refs: false,
         };
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("max_alerts_per_cycle must be >= 1"), "got: {}", err);
@@ -2040,6 +2231,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: Some(0),
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            include_xdr_refs: false,
         };
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("webhook_timeout_seconds must be >= 1"), "got: {}", err);
@@ -2227,7 +2419,7 @@ webhook_url = "https://example.com/hook"
         let mut c = valid_contract();
         c.rules = vec![
             RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(100), threshold_stroops: None }),
-            RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: 100, threshold_xlm: None }),
+            RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: Some(100), threshold_xlm: None }),
         ];
         let rule_types: Vec<String> = c
             .rules
@@ -2591,6 +2783,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            include_xdr_refs: false,
         }
     }
 
@@ -2871,6 +3064,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            include_xdr_refs: false,
         };
         let err = cfg.validate().unwrap_err();
         assert!(err.to_string().contains("duplicate contract label"));
@@ -2890,6 +3084,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            include_xdr_refs: false,
         }
     }
 
@@ -2942,6 +3137,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            include_xdr_refs: false,
         };
         let err = cfg.validate().unwrap_err();
         assert!(
@@ -2954,10 +3150,10 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn high_fee_threshold_xlm_normalises_to_stroops() {
         let mut c = valid_contract();
-        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: 0, threshold_xlm: Some(1) })];
+        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: Some(0), threshold_xlm: Some(1) })];
         c.validate().unwrap();
         if let RuleEntry::Inline(AlertRule::HighFee { threshold_stroops, .. }) = &c.rules[0] {
-            assert_eq!(*threshold_stroops, 10_000_000, "1 XLM should become 10_000_000 stroops");
+            assert_eq!(threshold_stroops, &Some(10_000_000), "1 XLM should become 10_000_000 stroops");
         } else {
             panic!("expected HighFee");
         }
@@ -2966,14 +3162,14 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn high_fee_threshold_xlm_zero_is_rejected() {
         let mut c = valid_contract();
-        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: 0, threshold_xlm: Some(0) })];
+        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: Some(0), threshold_xlm: Some(0) })];
         assert!(c.validate().is_err());
     }
 
     #[test]
     fn high_fee_both_thresholds_is_rejected() {
         let mut c = valid_contract();
-        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: 100, threshold_xlm: Some(1) })];
+        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: Some(100), threshold_xlm: Some(1) })];
         let err = c.validate().unwrap_err();
         assert!(err.to_string().contains("not both"));
     }
@@ -2981,7 +3177,7 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn high_fee_neither_threshold_is_rejected() {
         let mut c = valid_contract();
-        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: 0, threshold_xlm: None })];
+        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: Some(0), threshold_xlm: None })];
         assert!(c.validate().is_err());
     }
 
@@ -3109,6 +3305,7 @@ webhook_url = "https://example.com/hook"
                 webhook_timeout_seconds: None,
                 allow_internal_webhook_urls: None,
                 horizon_startup_check: false,
+                include_xdr_refs: false,
             };
             let err = cfg.validate().unwrap_err();
             assert!(
@@ -3222,6 +3419,7 @@ webhook_url = "https://example.com/hook"
                     webhook_tls_cert_pem: None,
                     webhook_rule_filter: Vec::new(),
                     webhook_compress: false,
+                    include_xdr_refs: false,
                     enabled: true,
                 }
             })
@@ -3240,6 +3438,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            include_xdr_refs: false,
         }
     }
 
