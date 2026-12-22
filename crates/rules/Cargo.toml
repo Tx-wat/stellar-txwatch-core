@@ -3,6 +3,10 @@ name = "txwatch-rules"
 version = "0.1.0"
 edition = "2021"
 
+[[test]]
+name = "contract_fixtures"
+path = "tests/contract_fixtures.rs"
+
 [dependencies]
 anyhow = "1"
 base64 = "0.22"
@@ -14,3 +18,4 @@ tracing = "0.1"
 
 [dev-dependencies]
 proptest = "1"
+toml = { workspace = true }

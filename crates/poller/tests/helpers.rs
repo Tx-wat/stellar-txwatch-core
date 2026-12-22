@@ -53,7 +53,7 @@ pub fn config(contracts: Vec<WatchedContract>) -> txwatch_config::AppConfig {
         webhook_timeout_seconds: None,
         max_alerts_per_cycle: None,
         allow_internal_webhook_urls: None,
-        horizon_startup_check: None,
+        horizon_startup_check: false,
         include_xdr_refs: false,
     }
 }

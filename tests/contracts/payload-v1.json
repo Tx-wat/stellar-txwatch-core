@@ -1,0 +1,33 @@
+[
+  {
+    "label": "Fixture Contract",
+    "contract_id": "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+    "contract_type": "soroban",
+    "network": "testnet",
+    "network_passphrase": "Test SDF Network ; September 2015",
+    "rule_type": "InsufficientFunds",
+    "rule_triggered": "InsufficientFunds",
+    "transaction_hash": "fixture-hash-0001",
+    "function_name": "withdraw",
+    "function_names": ["withdraw"],
+    "amount_xlm": 15000,
+    "amount_stroops": 150000000000,
+    "fee_charged_stroops": 50000,
+    "operation_count": 2,
+    "memo_type": "text",
+    "memo": "fixture-memo",
+    "timestamp": 1766318400,
+    "timestamp_iso": "2026-12-21T12:00:00+00:00",
+    "horizon_link": "https://horizon-testnet.stellar.org/transactions/fixture-hash-0001",
+    "explorer_link": "https://stellar.expert/explorer/testnet/tx/fixture-hash-0001",
+    "ledger_sequence": 123456,
+    "source_account": "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF",
+    "result_code": -7,
+    "envelope_xdr_ref": "fixture-envelope-xdr",
+    "result_xdr_ref": "fixture-result-xdr",
+    "tags": {
+      "env": "fixture",
+      "repo": "stellar-txwatch-core"
+    }
+  }
+]

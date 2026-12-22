@@ -1,0 +1,50 @@
+[[rules]]
+type = "AnyTransaction"
+
+[[rules]]
+type = "TransactionFailed"
+
+[[rules]]
+type = "InsufficientFunds"
+
+[[rules]]
+type = "SorobanInvocation"
+
+[[rules]]
+type = "LargeTransfer"
+threshold_xlm = 10000
+
+[[rules]]
+type = "FunctionCalled"
+function_name = "withdraw"
+
+[[rules]]
+type = "FunctionCallCount"
+function_name = "deposit"
+min_count = 2
+
+[[rules]]
+type = "AdminFunctionCalled"
+function_names = ["set_admin"]
+
+[[rules]]
+type = "HighFee"
+threshold_stroops = 100000
+
+[[rules]]
+type = "SourceAccountMatch"
+source_account = "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAWHF"
+
+[[rules]]
+type = "MultiSigThreshold"
+min_signers = 2
+
+[[rules]]
+type = "TimeWindow"
+hours_utc = "09:00-17:00"
+weekdays = ["Mon"]
+
+[[rules]]
+type = "LedgerSequenceRange"
+from = 1000
+to = 2000

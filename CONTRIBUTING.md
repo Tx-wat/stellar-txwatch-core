@@ -488,3 +488,66 @@ Copy this into your PR description and tick each item:
 - [ ] Added rule tests (matching and non-matching transactions)
 - [ ] Updated `config/example.toml` if the rule is worth demonstrating
 - [ ] `cargo test --workspace` and `cargo clippy -- -D warnings` pass
+
+---
+
+## Cross-repo contract fixtures (#702)
+
+`tests/contracts/` holds two machine-checked fixture files that form a shared
+schema contract between this repo and the sibling
+[stellar-txwatch-web](https://github.com/Tx-wat/stellar-txwatch-web) dashboard:
+
+| File | Description |
+|------|-------------|
+| `tests/contracts/payload-v1.json` | Golden `AlertPayload` JSON for the representative rule set |
+| `tests/contracts/rules-v1.toml` | Canonical TOML for every `AlertRule` variant in catalogue order |
+
+### How CI uses them
+
+The `contract-fixtures` CI job runs:
+
+```bash
+cargo test --locked -p txwatch-rules --test contract_fixtures
+```
+
+This asserts byte-identity between the committed files and what the
+`generate_*_fixture()` helpers in `crates/rules/tests/contract_fixtures.rs`
+produce today. The job fails when the alert payload or rule wire format
+diverges without a fixture update.
+
+### When to update the fixtures
+
+Regenerate after any **intentional** schema change (new payload field, renamed
+rule variant, changed TOML structure):
+
+```bash
+UPDATE_FIXTURES=1 cargo test -p txwatch-rules --test contract_fixtures
+```
+
+Inspect the diff, then commit both the code change and the updated fixtures in
+the same PR. Never update fixtures without a corresponding code change.
+
+### Cross-repo consumption (stellar-txwatch-web)
+
+The web dashboard uses the fixture files to keep its own Zod schemas in sync
+with this repo without a cross-repo build dependency:
+
+1. The dashboard test suite fetches (or checks out) this repo's
+   `tests/contracts/payload-v1.json` as a step in its CI workflow.
+2. Each field in the JSON fixture is asserted to be accepted by the
+   dashboard's `AlertPayloadSchema` Zod schema.
+3. Any field that is present in the fixture but absent from the Zod schema
+   causes the dashboard CI to fail, surfacing drift immediately.
+
+**Workflow for adding a new payload field:**
+
+1. Add the field to `AlertPayload` in `crates/rules/src/lib.rs`.
+2. Regenerate the fixtures (`UPDATE_FIXTURES=1 cargo test …`).
+3. Open a PR in this repo that includes both the code and fixture changes.
+4. After merging, open a corresponding PR in `stellar-txwatch-web` to extend
+   `AlertPayloadSchema` with the new field, referencing this PR.
+5. The dashboard CI will not pass until the Zod schema covers every field in
+   the updated fixture.
+
+This one-directional flow keeps the fixture as the single source of truth for
+the payload wire format and prevents silent drift between the two repos.
