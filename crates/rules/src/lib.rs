@@ -349,6 +349,10 @@ pub struct EnrichedTransaction {
     /// by the poller. `None` when there is no prior history (e.g. the first poll
     /// after startup), which makes `FirstActivityAfterIdle` non-firing.
     pub contract_idle_secs: Option<u64>,
+    /// Total signature count extracted from `envelope_xdr` (Issues #518, #632).
+    /// For fee-bump envelopes, includes both the inner V1 transaction's
+    /// signatures and the outer fee-bump envelope's signatures.
+    pub signer_count: Option<u32>,
 }
 
 impl EnrichedTransaction {
@@ -379,7 +383,7 @@ impl EnrichedTransaction {
             )
         })?;
 
-        let _signer_count = tx.envelope_xdr.as_deref().and_then(transaction_signer_count);
+        let signer_count = tx.envelope_xdr.as_deref().and_then(transaction_signer_count);
         let result_code = tx.result_xdr.as_deref().and_then(transaction_result_code);
 
         Ok(Self {
@@ -402,15 +406,274 @@ impl EnrichedTransaction {
             source_account: tx.source_account,
             ledger_sequence: tx.ledger,
             contract_idle_secs: None,
+            signer_count,
         })
     }
 }
 
-/// Extract the number of attached signature entries from a base64 XDR envelope.
-/// Invalid or missing XDR returns `None`; fee-bump counts include both envelope levels.
-/// Note: stellar_xdr is not available in this branch; this function is stubbed.
-pub fn transaction_signer_count(_envelope_xdr: &str) -> Option<u32> {
-    None
+/// Maximum allowed decoded XDR envelope size in bytes (1 MiB) to bound parsing
+/// time and memory on hostile or corrupted Horizon responses (Issue #632).
+pub const MAX_ENVELOPE_BYTES: usize = 1024 * 1024;
+
+/// EnvelopeType discriminants from Stellar `Transaction.x`.
+const ENVELOPE_TYPE_TX_V0: i32 = 0;
+const ENVELOPE_TYPE_TX: i32 = 2;
+const ENVELOPE_TYPE_TX_FEE_BUMP: i32 = 5;
+
+/// Bounds-checked big-endian XDR cursor over an immutable byte slice.
+struct XdrCursor<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> XdrCursor<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, pos: 0 }
+    }
+
+    fn read_bytes(&mut self, len: usize) -> Option<&'a [u8]> {
+        let end = self.pos.checked_add(len)?;
+        let slice = self.bytes.get(self.pos..end)?;
+        self.pos = end;
+        Some(slice)
+    }
+
+    fn read_i32(&mut self) -> Option<i32> {
+        let raw: [u8; 4] = self.read_bytes(4)?.try_into().ok()?;
+        Some(i32::from_be_bytes(raw))
+    }
+
+    fn read_u32(&mut self) -> Option<u32> {
+        let raw: [u8; 4] = self.read_bytes(4)?.try_into().ok()?;
+        Some(u32::from_be_bytes(raw))
+    }
+
+    fn skip(&mut self, len: usize) -> Option<()> {
+        self.read_bytes(len)?;
+        Ok(())
+    }
+
+    /// Skip a variable-length XDR opaque/string field with 4-byte padding.
+    fn skip_opaque(&mut self, max_len: usize) -> Option<()> {
+        let len = usize::try_from(self.read_u32()?).ok()?;
+        if len > max_len {
+            return None;
+        }
+        let pad = (4 - (len % 4)) % 4;
+        self.skip(len.checked_add(pad)?)
+    }
+
+    fn skip_muxed_account(&mut self) -> Option<()> {
+        match self.read_i32()? {
+            0 => self.skip(32),       // KEY_TYPE_ED25519
+            256 => self.skip(8 + 32), // KEY_TYPE_MUXED_ED25519 (id + ed25519)
+            _ => None,
+        }
+    }
+
+    fn skip_time_bounds(&mut self) -> Option<()> {
+        self.skip(16) // uint64 minTime + uint64 maxTime
+    }
+
+    fn skip_optional_time_bounds(&mut self) -> Option<()> {
+        match self.read_u32()? {
+            0 => Some(()),
+            1 => self.skip_time_bounds(),
+            _ => None,
+        }
+    }
+
+    fn skip_signer_key(&mut self) -> Option<()> {
+        match self.read_i32()? {
+            0 | 1 | 2 => self.skip(32), // ED25519 | PRE_AUTH_TX | HASH_X
+            3 => {
+                // ED25519_SIGNED_PAYLOAD: 32-byte ed25519 + opaque payload<64>
+                self.skip(32)?;
+                self.skip_opaque(64)
+            }
+            _ => None,
+        }
+    }
+
+    fn skip_preconditions(&mut self) -> Option<()> {
+        match self.read_i32()? {
+            0 => Some(()),                // PRECOND_NONE
+            1 => self.skip_time_bounds(), // PRECOND_TIME
+            2 => {
+                // PRECOND_V2
+                self.skip_optional_time_bounds()?;
+                match self.read_u32()? {
+                    0 => {}
+                    1 => self.skip(8)?, // LedgerBounds (minLedger + maxLedger)
+                    _ => return None,
+                }
+                match self.read_u32()? {
+                    0 => {}
+                    1 => self.skip(8)?, // SequenceNumber (int64)
+                    _ => return None,
+                }
+                self.skip(8 + 4)?; // minSeqAge (uint64) + minSeqLedgerGap (uint32)
+                let extra_signers = self.read_u32()?;
+                if extra_signers > 2 {
+                    return None;
+                }
+                for _ in 0..extra_signers {
+                    self.skip_signer_key()?;
+                }
+                Some(())
+            }
+            _ => None,
+        }
+    }
+
+    fn skip_memo(&mut self) -> Option<()> {
+        match self.read_i32()? {
+            0 => Some(()),             // MEMO_NONE
+            1 => self.skip_opaque(28), // MEMO_TEXT (max 28 bytes)
+            2 => self.skip(8),         // MEMO_ID (uint64)
+            3 | 4 => self.skip(32),    // MEMO_HASH | MEMO_RETURN
+            _ => None,
+        }
+    }
+
+    /// Skip the `DecoratedSignature<>` vector and return its entry count.
+    fn read_signature_count(&mut self) -> Option<u32> {
+        let count = self.read_u32()?;
+        const MAX_SIGNATURES_PER_ENVELOPE: u32 = 1_000;
+        if count > MAX_SIGNATURES_PER_ENVELOPE {
+            return None;
+        }
+        for _ in 0..count {
+            self.skip(4)?;         // SignatureHint (opaque[4])
+            self.skip_opaque(64)?; // Signature (opaque<64>)
+        }
+        Some(count)
+    }
+
+    /// Parse a `TransactionV0Envelope` (after its discriminant has been read)
+    /// and return its `DecoratedSignature` entry count.
+    fn read_v0_envelope_signer_count(&mut self) -> Option<u32> {
+        self.skip(32)?; // sourceAccountEd25519
+        self.skip(4)?;  // fee (uint32)
+        self.skip(8)?;  // seqNum (int64)
+        self.skip_optional_time_bounds()?;
+        self.skip_memo()?;
+        let op_count = self.read_u32()?;
+        if op_count != 0 {
+            return None;
+        }
+        let ext = self.read_i32()?;
+        if ext != 0 {
+            return None;
+        }
+        self.read_signature_count()
+    }
+
+    /// Parse a `TransactionV1Envelope` (after its discriminant has been read)
+    /// and return its `DecoratedSignature` entry count.
+    fn read_v1_envelope_signer_count(&mut self) -> Option<u32> {
+        self.skip_muxed_account()?;
+        self.skip(4)?; // fee (uint32)
+        self.skip(8)?; // seqNum (int64)
+        self.skip_preconditions()?;
+        self.skip_memo()?;
+        let op_count = self.read_u32()?;
+        if op_count != 0 {
+            return None;
+        }
+        match self.read_i32()? {
+            0 => {}
+            _ => return None,
+        }
+        self.read_signature_count()
+    }
+}
+
+/// Extract the total number of attached `DecoratedSignature` entries from a
+/// base64-encoded Stellar `TransactionEnvelope` XDR string (Issues #518, #632).
+///
+/// # Signature populations counted
+/// - **`ENVELOPE_TYPE_TX_V0` (0)** and **`ENVELOPE_TYPE_TX` (2)**: counts the
+///   entries in the envelope's `signatures` vector.
+/// - **`ENVELOPE_TYPE_TX_FEE_BUMP` (5)**: counts **both** the inner V1
+///   transaction envelope's `signatures` vector **and** the outer fee-bump
+///   envelope's `signatures` vector (summed via checked arithmetic).
+/// - **Soroban authorization entries**: `InvokeHostFunction` auth credentials
+///   (`SorobanAddressCredentials`) are not currently decoded into the count
+///   because arbitrary operation bodies and `SCVal` payloads are not parsed
+///   without `stellar-xdr`. Envelopes with non-empty operations or
+///   `TransactionExt::V1` return `None` rather than risking a wrong count.
+///
+/// Returns `None` (and logs at `debug` level with the byte length) for invalid
+/// base64, empty/truncated input, or envelopes exceeding [`MAX_ENVELOPE_BYTES`].
+pub fn transaction_signer_count(envelope_xdr: &str) -> Option<u32> {
+    use base64::Engine;
+
+    let trimmed = envelope_xdr.trim();
+    if trimmed.is_empty() {
+        tracing::debug!(byte_len = 0, "ignoring empty transaction envelope XDR");
+        return None;
+    }
+
+    let bytes = match base64::engine::general_purpose::STANDARD.decode(trimmed) {
+        Ok(b) => b,
+        Err(e) => {
+            tracing::debug!(
+                byte_len = trimmed.len(),
+                error = %e,
+                "failed to base64-decode transaction envelope XDR"
+            );
+            return None;
+        }
+    };
+
+    if bytes.len() > MAX_ENVELOPE_BYTES {
+        tracing::debug!(
+            byte_len = bytes.len(),
+            max_bytes = MAX_ENVELOPE_BYTES,
+            "ignoring oversized transaction envelope XDR"
+        );
+        return None;
+    }
+
+    if bytes.len() < 4 {
+        tracing::debug!(
+            byte_len = bytes.len(),
+            "ignoring truncated transaction envelope XDR (fewer than 4 bytes)"
+        );
+        return None;
+    }
+
+    let mut cursor = XdrCursor::new(&bytes);
+    let count = match cursor.read_i32() {
+        Some(ENVELOPE_TYPE_TX_V0) => cursor.read_v0_envelope_signer_count(),
+        Some(ENVELOPE_TYPE_TX) => cursor.read_v1_envelope_signer_count(),
+        Some(ENVELOPE_TYPE_TX_FEE_BUMP) => (|| {
+            // FeeBumpTransaction: feeSource, int64 fee, innerTx union, ext(0), signatures.
+            cursor.skip_muxed_account()?;
+            cursor.skip(8)?; // fee (int64)
+            let inner_type = cursor.read_i32()?;
+            if inner_type != ENVELOPE_TYPE_TX {
+                return None;
+            }
+            let inner_signers = cursor.read_v1_envelope_signer_count()?;
+            let ext = cursor.read_i32()?;
+            if ext != 0 {
+                return None;
+            }
+            let outer_signers = cursor.read_signature_count()?;
+            inner_signers.checked_add(outer_signers)
+        })(),
+        _ => None,
+    };
+
+    if count.is_none() {
+        tracing::debug!(
+            byte_len = bytes.len(),
+            "could not decode signer count from transaction envelope XDR"
+        );
+    }
+    count
 }
 
 /// `TransactionResultCode::txINSUFFICIENT_BALANCE` from Stellar-transaction.x.
@@ -450,6 +713,12 @@ pub struct AlertPayload {
     pub network_passphrase: String,
     /// Stable machine-readable rule variant (e.g. `"LargeTransfer"`).
     pub rule_type: String,
+    /// Optional human-readable rule name configured on the matching rule
+    /// (`name = "..."`). Always serialized (as explicit `null` when unset) so
+    /// downstream consumers and dashboards can rely on the field being present
+    /// (Issue #633).
+    #[serde(default)]
+    pub rule_name: Option<String>,
     pub rule_triggered: String,
     pub transaction_hash: String,
     /// First invoked function name (backward-compat singular field).
@@ -650,6 +919,7 @@ pub fn evaluate_with_tracker(
                 network: network.clone(),
                 network_passphrase: passphrase.clone(),
                 rule_type: rule.rule_type(),
+                rule_name: rule.name().map(str::to_string),
                 rule_triggered: rule.label(),
                 transaction_hash: tx.hash.clone(),
                 function_name: tx.function_names.first().cloned(),
@@ -705,17 +975,17 @@ fn eval_rule_with_clock(
     clock: &std::sync::Arc<dyn Clock>,
 ) -> Result<bool> {
     Ok(match rule {
-        AlertRule::AnyTransaction => true,
+        AlertRule::AnyTransaction { .. } => true,
 
-        AlertRule::TransactionFailed => !tx.successful,
+        AlertRule::TransactionFailed { .. } => !tx.successful,
 
-        AlertRule::InsufficientFunds => {
+        AlertRule::InsufficientFunds { .. } => {
             !tx.successful && tx.result_code == Some(TX_INSUFFICIENT_BALANCE)
         }
 
-        AlertRule::SorobanInvocation => !tx.function_names.is_empty(),
+        AlertRule::SorobanInvocation { .. } => !tx.function_names.is_empty(),
 
-        AlertRule::LargeTransfer { threshold_xlm, threshold_stroops, asset_code } => {
+        AlertRule::LargeTransfer { threshold_xlm, threshold_stroops, asset_code, .. } => {
             let threshold = match (threshold_xlm, threshold_stroops) {
                 (Some(xlm), None) => xlm
                     .checked_mul(10_000_000)
@@ -735,18 +1005,18 @@ fn eval_rule_with_clock(
         // Exact, case-sensitive match: Soroban function names are case-sensitive
         // symbols, so `Withdraw` and `withdraw` are different functions.
         // (`AdminFunctionCalled` below is deliberately case-insensitive.)
-        AlertRule::FunctionCalled { function_name } => tx
+        AlertRule::FunctionCalled { function_name, .. } => tx
             .function_names
             .iter()
             .any(|f| f == function_name.as_str()),
 
-        AlertRule::FunctionCallCount { function_name, min_count } => {
+        AlertRule::FunctionCallCount { function_name, min_count, .. } => {
             *min_count > 0
                 && tx.function_names.iter().filter(|name| *name == function_name).count()
                     >= *min_count as usize
         }
 
-        AlertRule::AdminFunctionCalled { function_names } => tx
+        AlertRule::AdminFunctionCalled { function_names, .. } => tx
             .function_names
             .iter()
             .any(|f| {
@@ -754,7 +1024,7 @@ fn eval_rule_with_clock(
                 function_names.iter().any(|n| n.to_lowercase() == f_lower)
             }),
 
-        AlertRule::HighFee { threshold_stroops, threshold_xlm } => {
+        AlertRule::HighFee { threshold_stroops, threshold_xlm, .. } => {
             // `threshold_xlm` is converted to stroops during validation; derive the
             // effective stroop threshold here so the conversion is exercised at eval time.
             let effective_stroops = match threshold_xlm {
@@ -768,20 +1038,20 @@ fn eval_rule_with_clock(
                 .unwrap_or(false)
         }
 
-        AlertRule::SourceAccountMatch { source_account } => {
+        AlertRule::SourceAccountMatch { source_account, .. } => {
             tx.source_account.as_deref() == Some(source_account.as_str())
         }
 
-        AlertRule::MultiSigThreshold { min_signers: _ } => {
-            // signer_count field not available on EnrichedTransaction in this branch
-            false
-        },
+        AlertRule::MultiSigThreshold { min_signers, .. } => tx
+            .signer_count
+            .map(|count| count > *min_signers)
+            .unwrap_or(false),
 
-        AlertRule::TimeWindow { hours_utc, weekdays, wrap_rule } => {
+        AlertRule::TimeWindow { hours_utc, weekdays, wrap_rule, .. } => {
             eval_time_window(hours_utc, weekdays, wrap_rule.as_deref(), tx, clock.now())?
         }
 
-        AlertRule::LedgerSequenceRange { from, to } => {
+        AlertRule::LedgerSequenceRange { from, to, .. } => {
             if from > to {
                 bail!("invalid LedgerSequenceRange: from ({}) > to ({})", from, to);
             }
@@ -900,6 +1170,7 @@ impl AlertPayload {
             network: ctx.network.clone(),
             network_passphrase: network_passphrase(ctx.network),
             rule_type: rule.rule_type(),
+            rule_name: rule.name().map(str::to_string),
             rule_triggered: rule.label(),
             transaction_hash: tx.hash.clone(),
             function_name: tx.function_names.first().cloned(),
@@ -944,6 +1215,7 @@ impl AlertPayload {
             contract_id: contract_id.into(),
             network,
             rule_type: rule_type.into(),
+            rule_name: None,
             rule_triggered: rule_triggered.into(),
             transaction_hash: transaction_hash.into(),
             function_name: None,
@@ -974,6 +1246,7 @@ pub struct AlertPayloadBuilder {
     contract_id: String,
     network: Network,
     rule_type: String,
+    rule_name: Option<String>,
     rule_triggered: String,
     transaction_hash: String,
     function_name: Option<String>,
@@ -1079,6 +1352,11 @@ impl AlertPayloadBuilder {
         self
     }
 
+    pub fn rule_name(mut self, name: impl Into<String>) -> Self {
+        self.rule_name = Some(name.into());
+        self
+    }
+
     pub fn build(self) -> AlertPayload {
         AlertPayload {
             contract_type: ContractType::from_contract_id(&self.contract_id)
@@ -1087,6 +1365,7 @@ impl AlertPayloadBuilder {
             contract_id: self.contract_id,
             network: self.network,
             rule_type: self.rule_type,
+            rule_name: self.rule_name,
             rule_triggered: self.rule_triggered,
             transaction_hash: self.transaction_hash,
             function_name: self.function_name,
@@ -1245,7 +1524,7 @@ mod tests {
 
     #[test]
     fn multi_sig_threshold_fires_only_above_minimum() {
-        let rule = AlertRule::MultiSigThreshold { min_signers: 2 };
+        let rule = AlertRule::MultiSigThreshold { name: None, min_signers: 2 };
 
         for (signer_count, expected) in [
             (Some(1), false),
@@ -1272,14 +1551,85 @@ mod tests {
         assert_eq!(transaction_signer_count("not base64 XDR"), None);
     }
 
-    /// Builds a minimal valid V1 transaction envelope with the requested number
-    /// of decorated signatures. Its transaction has no operations or preconditions.
-    fn test_envelope_xdr_with_signatures(signature_count: u32) -> String {
-        use base64::Engine;
+    /// Issue #632: fee-bump envelopes count both the inner V1 transaction's
+    /// signatures and the outer fee-bump envelope's signatures, and malformed
+    /// / truncated / oversized envelopes safely return `None`.
+    #[test]
+    fn transaction_signer_count_handles_fee_bump_and_malformed_envelopes() {
+        // Plain multi-sig V1 envelope: 2 signatures.
+        let plain = test_envelope_xdr_with_signatures(2);
+        assert_eq!(transaction_signer_count(&plain), Some(2));
 
-        let mut xdr = Vec::new();
-        // TransactionEnvelope::Tx discriminant.
-        xdr.extend_from_slice(&2_i32.to_be_bytes());
+        // Fee-bump envelope wrapping a 2-sig inner V1 tx with 1 outer fee signer = 3 total.
+        let fee_bump = test_fee_bump_envelope_xdr(2, 1);
+        assert_eq!(transaction_signer_count(&fee_bump), Some(3));
+
+        // Boundary check: MultiSigThreshold { min_signers: 2 } does not fire at 2, fires at 3.
+        let rule = AlertRule::MultiSigThreshold { name: None, min_signers: 2 };
+        let mut tx_at_bound = make_tx(true, &[], None);
+        tx_at_bound.signer_count = transaction_signer_count(&plain);
+        assert!(run(std::slice::from_ref(&rule), &tx_at_bound).is_empty());
+
+        let mut tx_above_bound = make_tx(true, &[], None);
+        tx_above_bound.signer_count = transaction_signer_count(&fee_bump);
+        assert_eq!(run(std::slice::from_ref(&rule), &tx_above_bound).len(), 1);
+
+        // Malformed / empty / truncated envelopes return None.
+        assert_eq!(transaction_signer_count(""), None);
+        assert_eq!(transaction_signer_count("AAAA"), None);
+        use base64::Engine;
+        let truncated = base64::engine::general_purpose::STANDARD.encode([0_u8, 0, 0, 2, 0, 0]);
+        assert_eq!(transaction_signer_count(&truncated), None);
+        let oversized = base64::engine::general_purpose::STANDARD.encode(vec![0_u8; MAX_ENVELOPE_BYTES + 1]);
+        assert_eq!(transaction_signer_count(&oversized), None);
+    }
+
+    /// Issue #633: `rule_name` propagates (or serializes as explicit `null`)
+    /// across multiple rule variants.
+    #[test]
+    fn rule_name_propagates_into_alert_payloads() {
+        let tx = make_tx(false, &["drain"], Some(50_000_000_000));
+        let rules = vec![
+            AlertRule::AnyTransaction {
+                name: Some("All traffic".into()),
+            },
+            AlertRule::TransactionFailed {
+                name: None,
+            },
+            AlertRule::FunctionCalled {
+                name: Some("Escrow admin drain watch".into()),
+                function_name: "drain".into(),
+            },
+        ];
+        let payloads = run(&rules, &tx);
+        assert_eq!(payloads.len(), 3);
+
+        assert_eq!(payloads[0].rule_name.as_deref(), Some("All traffic"));
+        assert_eq!(payloads[1].rule_name, None);
+        assert_eq!(payloads[2].rule_name.as_deref(), Some("Escrow admin drain watch"));
+
+        // Verify explicit `null` is present on the wire when unset.
+        let unnamed_json = serde_json::to_value(&payloads[1]).unwrap();
+        assert!(unnamed_json.as_object().unwrap().contains_key("rule_name"));
+        assert!(unnamed_json["rule_name"].is_null());
+
+        let named_json = serde_json::to_value(&payloads[2]).unwrap();
+        assert_eq!(named_json["rule_name"], "Escrow admin drain watch");
+    }
+
+    /// Appends `signature_count` minimal `DecoratedSignature` entries to `xdr`.
+    fn push_test_signatures(xdr: &mut Vec<u8>, signature_count: u32) {
+        xdr.extend_from_slice(&signature_count.to_be_bytes());
+        for _ in 0..signature_count {
+            xdr.extend_from_slice(&[0; 4]); // SignatureHint
+            xdr.extend_from_slice(&1_u32.to_be_bytes()); // one-byte signature
+            xdr.push(0);
+            xdr.extend_from_slice(&[0; 3]); // XDR padding
+        }
+    }
+
+    /// Appends a minimal `TransactionV1Envelope` body (after its discriminant).
+    fn push_test_v1_envelope_body(xdr: &mut Vec<u8>, signature_count: u32) {
         // MuxedAccount::Ed25519, followed by the key bytes.
         xdr.extend_from_slice(&0_i32.to_be_bytes());
         xdr.extend_from_slice(&[0; 32]);
@@ -1291,14 +1641,42 @@ mod tests {
         xdr.extend_from_slice(&0_i32.to_be_bytes());
         xdr.extend_from_slice(&0_u32.to_be_bytes());
         xdr.extend_from_slice(&0_i32.to_be_bytes());
-        // DecoratedSignature vector.
-        xdr.extend_from_slice(&signature_count.to_be_bytes());
-        for _ in 0..signature_count {
-            xdr.extend_from_slice(&[0; 4]); // SignatureHint
-            xdr.extend_from_slice(&1_u32.to_be_bytes()); // one-byte signature
-            xdr.push(0);
-            xdr.extend_from_slice(&[0; 3]); // XDR padding
-        }
+        push_test_signatures(xdr, signature_count);
+    }
+
+    /// Builds a minimal valid V1 transaction envelope with the requested number
+    /// of decorated signatures. Its transaction has no operations or preconditions.
+    fn test_envelope_xdr_with_signatures(signature_count: u32) -> String {
+        use base64::Engine;
+
+        let mut xdr = Vec::new();
+        // TransactionEnvelope::Tx discriminant.
+        xdr.extend_from_slice(&2_i32.to_be_bytes());
+        push_test_v1_envelope_body(&mut xdr, signature_count);
+
+        base64::engine::general_purpose::STANDARD.encode(xdr)
+    }
+
+    /// Builds a minimal valid `FeeBumpTransactionEnvelope` wrapping a V1 inner
+    /// transaction with `inner_signatures` and carrying `outer_signatures`.
+    fn test_fee_bump_envelope_xdr(inner_signatures: u32, outer_signatures: u32) -> String {
+        use base64::Engine;
+
+        let mut xdr = Vec::new();
+        // TransactionEnvelope::TxFeeBump discriminant.
+        xdr.extend_from_slice(&5_i32.to_be_bytes());
+        // FeeBumpTransaction.feeSource (MuxedAccount::Ed25519).
+        xdr.extend_from_slice(&0_i32.to_be_bytes());
+        xdr.extend_from_slice(&[0; 32]);
+        // FeeBumpTransaction.fee (int64).
+        xdr.extend_from_slice(&200_i64.to_be_bytes());
+        // FeeBumpTransaction.innerTx discriminant (ENVELOPE_TYPE_TX = 2) + V1 envelope.
+        xdr.extend_from_slice(&2_i32.to_be_bytes());
+        push_test_v1_envelope_body(&mut xdr, inner_signatures);
+        // FeeBumpTransaction.ext (0 = void).
+        xdr.extend_from_slice(&0_i32.to_be_bytes());
+        // Outer FeeBumpTransactionEnvelope signatures.
+        push_test_signatures(&mut xdr, outer_signatures);
 
         base64::engine::general_purpose::STANDARD.encode(xdr)
     }
@@ -1606,12 +1984,12 @@ mod tests {
 
     #[test]
     fn rule_label_formats_are_stable() {
-        assert_eq!(AlertRule::AnyTransaction.label(), "AnyTransaction");
-        assert_eq!(AlertRule::TransactionFailed.label(), "TransactionFailed");
-        assert_eq!(AlertRule::LargeTransfer { threshold_xlm: Some(10_000), threshold_stroops: None, asset_code: None }.label(), "LargeTransfer(>=10000XLM)");
-        assert_eq!(AlertRule::FunctionCalled { function_name: "withdraw".into() }.label(), "FunctionCalled(withdraw)");
-        assert_eq!(AlertRule::AdminFunctionCalled { function_names: vec!["set_admin".into(), "upgrade".into()] }.label(), "AdminFunctionCalled([set_admin, upgrade])");
-        assert_eq!(AlertRule::HighFee { threshold_stroops: 10_000, threshold_xlm: None }.label(), "HighFee(>=10000 stroops)");
+        assert_eq!(AlertRule::AnyTransaction { name: None }.label(), "AnyTransaction");
+        assert_eq!(AlertRule::TransactionFailed { name: None }.label(), "TransactionFailed");
+        assert_eq!(AlertRule::LargeTransfer { name: None, threshold_xlm: Some(10_000), threshold_stroops: None, asset_code: None }.label(), "LargeTransfer(>=10000XLM)");
+        assert_eq!(AlertRule::FunctionCalled { name: None, function_name: "withdraw".into() }.label(), "FunctionCalled(withdraw)");
+        assert_eq!(AlertRule::AdminFunctionCalled { name: None, function_names: vec!["set_admin".into(), "upgrade".into()] }.label(), "AdminFunctionCalled([set_admin, upgrade])");
+        assert_eq!(AlertRule::HighFee { name: None, threshold_stroops: 10_000, threshold_xlm: None }.label(), "HighFee(>=10000 stroops)");
     }
 
     #[test]

@@ -351,9 +351,11 @@ impl SseEvent {
 /// event integrity through intermediary proxies or relays (Issue #728).
 fn build_sse_event(msg: &str, signing_secret: Option<&str>) -> String {
     let idempotency_key = extract_idempotency_key(msg);
+    let rule_name = extract_rule_name(msg);
     let envelope = serde_json::json!({
         "idempotency_key": idempotency_key,
         "cycle_id": cycle_id,
+        "rule_name": rule_name,
         "data": msg,
     });
     let envelope = match signing_secret {
@@ -384,6 +386,17 @@ fn extract_cycle_id(msg: &str) -> Option<String> {
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(msg) {
         if let Some(cycle_id) = value.get("cycle_id").and_then(|v| v.as_str()) {
             return Some(cycle_id.to_string());
+        }
+    }
+    None
+}
+
+/// Extracts the optional human-readable `rule_name` from an alert message
+/// (Issue #633). Returns `None` when absent or `null`.
+fn extract_rule_name(msg: &str) -> Option<String> {
+    if let Ok(value) = serde_json::from_str::<serde_json::Value>(msg) {
+        if let Some(rule_name) = value.get("rule_name").and_then(|v| v.as_str()) {
+            return Some(rule_name.to_string());
         }
     }
     None
@@ -680,11 +693,13 @@ pub async fn run_sse_server_with_dry_run(
 fn build_dry_run_suppressed_event(msg: &str) -> String {
     let idempotency_key = extract_idempotency_key(msg);
     let cycle_id = extract_cycle_id(msg);
+    let rule_name = extract_rule_name(msg);
     let payload = serde_json::json!({
         "dry_run": true,
         "suppressed": true,
         "idempotency_key": idempotency_key,
         "cycle_id": cycle_id,
+        "rule_name": rule_name,
     });
     format!("event: dry_run:suppressed\ndata: {}\n\n", payload)
 }

@@ -57,7 +57,7 @@ async fn run_polls_once_and_fires_webhook() {
 
     let mut contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
-        vec![AlertRule::AnyTransaction],
+        vec![AlertRule::AnyTransaction { name: None }],
     );
     contract.test_horizon_base_url = Some(horizon.uri());
 
@@ -122,7 +122,7 @@ async fn poll_includes_fee_charged_and_fires_high_fee_rule() {
         .await;
 
     let mut contract = helpers::contract(&format!("{}/hook", receiver.uri()), vec![
-        AlertRule::HighFee { threshold_stroops: 10_000, threshold_xlm: None },
+        AlertRule::HighFee { name: None, threshold_stroops: 10_000, threshold_xlm: None },
     ]);
     contract.test_horizon_base_url = Some(horizon.uri());
 
@@ -156,7 +156,7 @@ async fn cursor_file_is_loaded_and_used_for_initial_cursor() {
         .mount(&horizon)
         .await;
 
-    let mut contract = helpers::contract(&format!("{}/hook", receiver.uri()), vec![AlertRule::AnyTransaction]);
+    let mut contract = helpers::contract(&format!("{}/hook", receiver.uri()), vec![AlertRule::AnyTransaction { name: None }]);
     contract.test_horizon_base_url = Some(horizon.uri());
 
     let tmp = std::env::temp_dir().join("txwatch_test_cursor_integration.json");
@@ -210,7 +210,7 @@ async fn any_transaction_fires_webhook() {
     let client   = txwatch_notifier::build_client().unwrap();
     let contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
-        vec![AlertRule::AnyTransaction],
+        vec![AlertRule::AnyTransaction { name: None }],
     );
 
     let url = format!(
@@ -267,7 +267,7 @@ async fn transaction_failed_rule_fires_only_on_failure() {
     let client   = txwatch_notifier::build_client().unwrap();
     let contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
-        vec![AlertRule::TransactionFailed],
+        vec![AlertRule::TransactionFailed { name: None }],
     );
 
     let txs = vec![
@@ -333,7 +333,7 @@ async fn large_transfer_fires_above_threshold() {
     let client   = txwatch_notifier::build_client().unwrap();
     let contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
-        vec![AlertRule::LargeTransfer { threshold_xlm: 5_000 }],
+        vec![AlertRule::LargeTransfer { name: None, threshold_xlm: Some(5_000), threshold_stroops: None, asset_code: None }],
     );
 
     let tx = EnrichedTransaction::from_horizon(
@@ -381,7 +381,7 @@ async fn function_called_rule_fires_on_exact_match() {
     let client   = txwatch_notifier::build_client().unwrap();
     let contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
-        vec![AlertRule::FunctionCalled { function_name: "withdraw".into() }],
+        vec![AlertRule::FunctionCalled { name: None, function_name: "withdraw".into() }],
     );
 
     let txs = vec![
@@ -445,7 +445,7 @@ fn cursor_advances_after_each_transaction() {
         label: "test".into(),
         contract_id: contract_id.into(),
         network: Network::Testnet,
-        rules: vec![AlertRule::AnyTransaction],
+        rules: vec![AlertRule::AnyTransaction { name: None }],
         webhook_url: "https://example.com/hook".into(),
         webhook_secret: None,
         webhook_headers: Default::default(),
@@ -516,7 +516,7 @@ async fn high_fee_rule_fires_on_fee_charged() {
     let client   = Client::new();
     let contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
-        vec![AlertRule::HighFee { threshold_stroops: 10_000, threshold_xlm: None }],
+        vec![AlertRule::HighFee { name: None, threshold_stroops: 10_000, threshold_xlm: None }],
     );
 
     let tx = EnrichedTransaction::from_horizon(
@@ -592,7 +592,7 @@ async fn run_polls_once_and_skips_webhook_in_dry_run() {
 
     let mut contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
-        vec![AlertRule::AnyTransaction],
+        vec![AlertRule::AnyTransaction { name: None }],
     );
     contract.test_horizon_base_url = Some(horizon.uri());
 
@@ -655,7 +655,7 @@ async fn large_transfer_poll_fires_webhook_and_advances_cursor() {
 
     let mut contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
-        vec![AlertRule::LargeTransfer { threshold_xlm: 1_000 }],
+        vec![AlertRule::LargeTransfer { name: None, threshold_xlm: Some(1_000), threshold_stroops: None, asset_code: None }],
     );
     contract.test_horizon_base_url = Some(horizon.uri());
 
@@ -727,7 +727,7 @@ async fn horizon_link_uses_canonical_url_not_mock_server() {
 
     let mut contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
-        vec![AlertRule::AnyTransaction],
+        vec![AlertRule::AnyTransaction { name: None }],
     );
     contract.test_horizon_base_url = Some(horizon.uri());
 
@@ -810,7 +810,7 @@ async fn contracts_polled_concurrently() {
     let make_contract = |label: &str, horizon_uri: &str| {
         let mut c = helpers::contract(
             &format!("{}/hook", receiver.uri()),
-            vec![AlertRule::AnyTransaction],
+            vec![AlertRule::AnyTransaction { name: None }],
         );
         c.label = label.to_string();
         c.contract_id = if label == "A" {
@@ -891,7 +891,7 @@ async fn cursor_file_is_written_after_poll_cycle() {
 
     let mut contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
-        vec![txwatch_config::AlertRule::AnyTransaction],
+        vec![txwatch_config::AlertRule::AnyTransaction { name: None }],
     );
     contract.horizon_base_url_override = Some(horizon.uri());
     let contract_id = contract.contract_id.clone();
@@ -957,7 +957,7 @@ async fn cursor_alias_adopts_persisted_cursor_of_old_contract() {
     let old_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     let mut contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
-        vec![AlertRule::AnyTransaction],
+        vec![AlertRule::AnyTransaction { name: None }],
     );
     contract.contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
     contract.cursor_alias = Some(old_id.into());
@@ -1003,14 +1003,14 @@ async fn cursor_alias_adopts_persisted_cursor_of_old_contract() {
 fn cursor_alias_collision_is_rejected_at_validation() {
     let mut a = helpers::contract(
         "https://example.com/hook",
-        vec![AlertRule::AnyTransaction],
+        vec![AlertRule::AnyTransaction { name: None }],
     );
     a.contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into();
     a.cursor_alias = Some("CALIASAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into());
 
     let mut b = helpers::contract(
         "https://example.com/hook",
-        vec![AlertRule::AnyTransaction],
+        vec![AlertRule::AnyTransaction { name: None }],
     );
     b.contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
     b.cursor_alias = Some("CALIASAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into());
@@ -1043,7 +1043,7 @@ fn cursor_alias_collision_is_rejected_at_validation() {
 fn cursor_alias_referencing_unknown_contract_is_rejected() {
     let mut contract = helpers::contract(
         "https://example.com/hook",
-        vec![AlertRule::AnyTransaction],
+        vec![AlertRule::AnyTransaction { name: None }],
     );
     contract.contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
     contract.cursor_alias = Some("CDOESNOTEXISTAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into());
@@ -1107,7 +1107,7 @@ async fn cursor_alias_restart_round_trip_preserves_cursor_on_disk() {
     let old_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
     let mut contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
-        vec![AlertRule::AnyTransaction],
+        vec![AlertRule::AnyTransaction { name: None }],
     );
     contract.contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
     contract.cursor_alias = Some(old_id.into());
@@ -1208,8 +1208,8 @@ async fn webhook_rule_filter_delivers_only_allowed_rule_and_counts_suppression()
     let mut contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
         vec![
-            AlertRule::AnyTransaction,
-            AlertRule::HighFee { threshold_stroops: 10_000, threshold_xlm: None },
+            AlertRule::AnyTransaction { name: None },
+            AlertRule::HighFee { name: None, threshold_stroops: 10_000, threshold_xlm: None },
         ],
     );
     contract.webhook_rule_filter = vec!["HighFee".to_string()];
@@ -1258,7 +1258,7 @@ async fn cursor_alias_fallback_resumes_from_aliased_token() {
 
     let mut contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
-        vec![AlertRule::AnyTransaction],
+        vec![AlertRule::AnyTransaction { name: None }],
     );
     contract.test_horizon_base_url = Some(horizon.uri());
     contract.label = "renamed-label".into();

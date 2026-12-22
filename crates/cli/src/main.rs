@@ -1653,13 +1653,13 @@ fn rule_function_names(rules: &[AlertRule]) -> std::collections::HashSet<String>
     let mut names = std::collections::HashSet::new();
     for rule in rules {
         match rule {
-            AlertRule::FunctionCalled { function_name } => {
+            AlertRule::FunctionCalled { function_name, .. } => {
                 names.insert(function_name.clone());
             }
             AlertRule::FunctionCallCount { function_name, .. } => {
                 names.insert(function_name.clone());
             }
-            AlertRule::AdminFunctionCalled { function_names } => {
+            AlertRule::AdminFunctionCalled { function_names, .. } => {
                 names.extend(function_names.iter().cloned());
             }
             _ => {}

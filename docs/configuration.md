@@ -530,7 +530,38 @@ deliveries back to the poll cycle that produced them:
 | Header | Description |
 | --- | --- |
 | `X-TxWatch-Cycle-Id` | Short identifier for the poll cycle that produced the alert. |
-| `X-TxWatch-Idempotency-Key` | Identifier for the individual delivery, used for deduplication. |
+| `X-TxWatch-Idempotency-Key` | Deduplication key: `{contract_id}:{transaction_hash}:{rule_type}` for single-rule deliveries, or `{contract_id}:{transaction_hash}:batch[{rule_count}:{rules_hash}]` for batched deliveries. |
+| `X-TxWatch-Batched` | Present with value `true` on batched webhook POSTs (`batch_alerts_per_tx = true`). |
+
+#### Batched webhook body and signature coverage
+
+When `batch_alerts_per_tx = true`, all rules matching a single transaction are sent in one
+POST whose JSON body wraps the individual `AlertPayload` objects:
+
+```json
+{
+  "transaction_hash": "abc123...",
+  "contract_id": "CABC...",
+  "network": "testnet",
+  "rule_count": 2,
+  "tags": { "team": "payments", "env": "prod" },
+  "rule_names": ["LargeTransfer(>=10000XLM)", "Escrow drain watch: AdminFunctionCalled([drain])"],
+  "rules_triggered": [
+    { "rule_type": "LargeTransfer", "rule_name": null, "rule_triggered": "LargeTransfer(>=10000XLM)", "...": "..." },
+    { "rule_type": "AdminFunctionCalled", "rule_name": "Escrow drain watch", "rule_triggered": "Escrow drain watch: AdminFunctionCalled([drain])", "...": "..." }
+  ]
+}
+```
+
+- `rules_hash` in `X-TxWatch-Idempotency-Key` is the first 12 lowercase hex characters of
+  SHA-256 over the deterministically sorted, NUL-separated member `rule_type` values.
+  Retrying the same batch always emits the exact same key, and the key format cannot collide
+  with any single-rule key.
+- `X-TxWatch-Signature` (when `webhook_secret` is configured) is the HMAC-SHA256 over the
+  entire uncompressed UTF-8 batched JSON body (`sha256=<hex>`).
+- Optional `tags` and `suppressed_since_last` are omitted when absent; `rule_names` is
+  omitted when empty. Each member in `rules_triggered` carries `rule_name` (or explicit
+  `null`).
 
 The same cycle id is also included as the `cycle_id` field in SSE alert event
 envelopes.

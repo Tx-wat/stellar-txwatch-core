@@ -553,7 +553,7 @@ mod tests {
             label: id.to_string(),
             contract_id: id.to_string(),
             network: Network::Testnet,
-            rules: vec![AlertRule::AnyTransaction],
+            rules: vec![AlertRule::AnyTransaction { name: None }],
             webhook_url: "https://example.com/hook".into(),
             webhook_secret: None,
             webhook_headers: Default::default(),

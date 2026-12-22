@@ -45,7 +45,7 @@ async fn dry_run_logs_matches_but_sends_no_webhooks() {
 
     let mut contract = helpers::contract(
         &format!("{}/hook", receiver.uri()),
-        vec![AlertRule::AnyTransaction],
+        vec![AlertRule::AnyTransaction { name: None }],
     );
     contract.test_horizon_base_url = Some(horizon.uri());
 
@@ -119,7 +119,7 @@ async fn dry_run_sends_zero_requests_across_all_delivery_variants() {
     // Variant 1: signed + compressed + batched, single endpoint.
     let mut signed_compressed_batched = helpers::contract(
         &format!("{}/hook", receiver_a.uri()),
-        vec![AlertRule::AnyTransaction],
+        vec![AlertRule::AnyTransaction { name: None }],
     );
     signed_compressed_batched.test_horizon_base_url = Some(horizon.uri());
     signed_compressed_batched.webhook = Some(WebhookConfig {
@@ -134,7 +134,7 @@ async fn dry_run_sends_zero_requests_across_all_delivery_variants() {
     // Variant 2: multi-endpoint fan-out (two receivers).
     let mut multi_endpoint = helpers::contract(
         &format!("{}/hook", receiver_a.uri()),
-        vec![AlertRule::AnyTransaction],
+        vec![AlertRule::AnyTransaction { name: None }],
     );
     multi_endpoint.test_horizon_base_url = Some(horizon.uri());
     multi_endpoint.webhook = Some(WebhookConfig {

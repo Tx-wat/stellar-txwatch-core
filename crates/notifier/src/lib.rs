@@ -237,6 +237,50 @@ pub async fn read_response_body_capped(mut resp: reqwest::Response) -> String {
 /// Backoff base for webhook retries: attempt `n` waits `RETRY_BASE_DELAY * 2^n`.
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 
+/// Default maximum delay (in seconds) honoured from a receiver's `Retry-After`
+/// header before clamping (Issue #635).
+pub const DEFAULT_MAX_RETRY_AFTER_SECS: u64 = 300;
+
+/// Build the deterministic, transaction-scoped `X-TxWatch-Idempotency-Key`
+/// value for a [`BatchedAlertPayload`] (Issue #629).
+///
+/// Format: `{contract_id}:{transaction_hash}:batch[{rule_count}:{rules_hash}]`
+/// where `rules_hash` is the first 12 lowercase hex characters of the SHA-256
+/// digest over the deterministically sorted, NUL-separated member `rule_type`
+/// values.
+///
+/// Properties:
+/// - Distinct from every single-rule key (`{contract_id}:{tx_hash}:{rule_type}`).
+/// - Retrying the same batch always yields the identical key.
+/// - Reordering the same set of rules yields the same key.
+/// - Different rule sets of the same size on the same transaction yield
+///   distinct keys.
+pub fn batch_idempotency_key(batch: &BatchedAlertPayload) -> String {
+    use sha2::Digest;
+
+    let mut rule_types: Vec<&str> = batch
+        .rules_triggered
+        .iter()
+        .map(|payload| payload.rule_type.as_str())
+        .collect();
+    rule_types.sort_unstable();
+
+    let mut hasher = Sha256::new();
+    for (idx, rule_type) in rule_types.iter().enumerate() {
+        if idx > 0 {
+            hasher.update(b"\0");
+        }
+        hasher.update(rule_type.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let short_hash = &hex::encode(digest)[..12];
+
+    format!(
+        "{}:{}:batch[{}:{}]",
+        batch.contract_id, batch.transaction_hash, batch.rule_count, short_hash
+    )
+}
+
 /// Maximum number of per-attempt deltas emitted in the terminal failure log
 /// (Issue #736). Keeps the structured `attempt_deltas_ms` field bounded so log
 /// ingestion pipelines never see an unbounded array.
@@ -1104,27 +1148,30 @@ async fn send_webhook_with_backoff_opts(
         headers,
         backoff_base,
         &DeadLetterConfig::disabled(),
+        DEFAULT_MAX_RETRY_AFTER_SECS,
         shutdown,
     )
     .await
 }
 
-/// Core delivery loop with dead-letter support (Issue #634).
+/// Core delivery loop with dead-letter support (Issue #634) and configurable
+/// `Retry-After` clamping (Issue #635).
 ///
 /// When `dead_letter` is enabled and the delivery exhausts [`MAX_RETRIES`], one
 /// JSONL record is appended to the configured dead-letter file before the
 /// error is returned.
 #[allow(clippy::too_many_arguments)]
 async fn send_webhook_with_backoff_opts_dlq(
-    client:        &Client,
-    url:           &str,
-    payload:       &AlertPayload,
-    secret:        Option<&str>,
-    compress:      bool,
-    headers:       HeaderMap,
-    backoff_base:  Duration,
-    dead_letter:   &DeadLetterConfig,
-    mut shutdown:  oneshot::Receiver<()>,
+    client:               &Client,
+    url:                  &str,
+    payload:              &AlertPayload,
+    secret:               Option<&str>,
+    compress:             bool,
+    headers:              HeaderMap,
+    backoff_base:         Duration,
+    dead_letter:          &DeadLetterConfig,
+    max_retry_after_secs: u64,
+    mut shutdown:         oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
     let span = span!(
         Level::INFO,
@@ -1191,6 +1238,8 @@ async fn send_webhook_with_backoff_opts_dlq(
         #[cfg(feature = "metrics")]
         observe_webhook_latency(request_started.elapsed());
 
+        let mut retry_after_directive: Option<RetryAfterDirective> = None;
+
         match response {
             Ok(resp) if is_expected_success(resp.status(), expected_status) => {
                 let final_status = resp.status().as_u16();
@@ -1239,8 +1288,13 @@ async fn send_webhook_with_backoff_opts_dlq(
             Ok(resp) => {
                 let status = resp.status();
                 span.record("status", status.as_u16());
-                if let Some(secs) = parse_retry_after_secs(resp.headers()) {
-                    schedule.record_retry_after(secs);
+                if is_retryable_status(status) {
+                    if let Some(directive) =
+                        parse_retry_after_directive(resp.headers(), max_retry_after_secs)
+                    {
+                        schedule.record_retry_after(directive.honoured_secs);
+                        retry_after_directive = Some(directive);
+                    }
                 }
                 if status.is_redirection() {
                     // Issue #455: never follow redirects — treat as a failure.
@@ -1298,7 +1352,21 @@ async fn send_webhook_with_backoff_opts_dlq(
         if attempt < MAX_RETRIES {
             // #260: check for shutdown during backoff. If shutdown fires, abort
             // the delivery instead of waiting for the full backoff period.
-            let backoff_duration = if backoff_base.is_zero() {
+            // #635: honour a valid Retry-After directive (clamped to
+            // `max_retry_after_secs`) on retryable statuses; otherwise fall
+            // back to exponential backoff.
+            let backoff_duration = if let Some(directive) = retry_after_directive {
+                warn!(
+                    url                  = %url,
+                    attempt              = attempt,
+                    retry_after_secs     = directive.honoured_secs,
+                    retry_after_raw_secs = directive.raw_secs,
+                    retry_after_clamped  = directive.clamped,
+                    max_retry_after_secs = max_retry_after_secs,
+                    "honouring Retry-After header before next webhook retry"
+                );
+                Duration::from_secs(directive.honoured_secs)
+            } else if backoff_base.is_zero() {
                 Duration::ZERO
             } else {
                 backoff_base * 2u32.pow(attempt)
@@ -1358,13 +1426,52 @@ async fn send_webhook_with_backoff_opts_dlq(
     Err(err)
 }
 
-/// Parse a `Retry-After` header expressed as an integer number of seconds.
-/// HTTP-date forms are ignored (returns `None`).
+/// Parsed and clamped `Retry-After` directive (Issue #635).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RetryAfterDirective {
+    /// Raw delay in seconds requested by the receiver before clamping.
+    raw_secs: u64,
+    /// Effective delay in seconds honoured after clamping to `max_secs`.
+    honoured_secs: u64,
+    /// `true` when `raw_secs` exceeded `max_secs` and was clamped.
+    clamped: bool,
+}
+
+/// HTTP statuses for which a receiver-supplied `Retry-After` header is
+/// honoured (Issue #635): `429 Too Many Requests` and `5xx` server errors
+/// (including `503 Service Unavailable`).
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+/// Parse a `Retry-After` header expressed either as delta-seconds or an
+/// RFC 2822 HTTP-date (Issue #635). Negative, malformed, or absent headers
+/// return `None`.
 fn parse_retry_after_secs(headers: &HeaderMap) -> Option<u64> {
-    headers
+    let raw = headers
         .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
+        .and_then(|v| v.to_str().ok())?
+        .trim();
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(secs);
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let delta = dt.signed_duration_since(Utc::now()).num_seconds();
+        return Some(delta.max(0) as u64);
+    }
+    None
+}
+
+/// Parse and clamp a receiver `Retry-After` header to `max_secs` (Issue #635).
+fn parse_retry_after_directive(headers: &HeaderMap, max_secs: u64) -> Option<RetryAfterDirective> {
+    let raw_secs = parse_retry_after_secs(headers)?;
+    let clamped = raw_secs > max_secs;
+    let honoured_secs = raw_secs.min(max_secs);
+    Some(RetryAfterDirective {
+        raw_secs,
+        honoured_secs,
+        clamped,
+    })
 }
 
 #[cfg(all(test, feature = "metrics"))]
@@ -1452,7 +1559,7 @@ async fn send_batched_webhook_with_backoff(
             .unwrap_or_else(|_| Duration::from_secs(0))
             .as_secs();
 
-        let idempotency_key = format!("{}:batch", batch.transaction_hash);
+        let idempotency_key = batch_idempotency_key(batch);
 
         let mut req = client
             .post(url)
@@ -1474,6 +1581,8 @@ async fn send_batched_webhook_with_backoff(
         let response = req.send().await;
         #[cfg(feature = "metrics")]
         observe_webhook_latency(request_started.elapsed());
+
+        let mut retry_after_directive: Option<RetryAfterDirective> = None;
 
         match response {
             Ok(resp) if resp.status().is_success() => {
@@ -1520,8 +1629,13 @@ async fn send_batched_webhook_with_backoff(
             Ok(resp) => {
                 let status = resp.status();
                 span.record("status", status.as_u16());
-                if let Some(secs) = parse_retry_after_secs(resp.headers()) {
-                    schedule.record_retry_after(secs);
+                if is_retryable_status(status) {
+                    if let Some(directive) =
+                        parse_retry_after_directive(resp.headers(), DEFAULT_MAX_RETRY_AFTER_SECS)
+                    {
+                        schedule.record_retry_after(directive.honoured_secs);
+                        retry_after_directive = Some(directive);
+                    }
                 }
                 warn!(
                     timestamp = %ts,
@@ -1550,7 +1664,18 @@ async fn send_batched_webhook_with_backoff(
         inc_webhook_retry_attempt();
 
         if attempt < MAX_RETRIES {
-            let backoff_duration = if backoff_base.is_zero() {
+            let backoff_duration = if let Some(directive) = retry_after_directive {
+                warn!(
+                    url                  = %url,
+                    attempt              = attempt,
+                    retry_after_secs     = directive.honoured_secs,
+                    retry_after_raw_secs = directive.raw_secs,
+                    retry_after_clamped  = directive.clamped,
+                    max_retry_after_secs = DEFAULT_MAX_RETRY_AFTER_SECS,
+                    "honouring Retry-After header before next batched webhook retry"
+                );
+                Duration::from_secs(directive.honoured_secs)
+            } else if backoff_base.is_zero() {
                 Duration::ZERO
             } else {
                 backoff_base * 2u32.pow(attempt)
@@ -1636,6 +1761,7 @@ pub fn test_payload_with_network(
         contract_type:       ContractType::from_contract_id(contract_id).unwrap_or(ContractType::Soroban),
         network:             network.clone(),
         rule_type:           "TestWebhook".into(),
+        rule_name:           None,
         rule_triggered:      "TestWebhook".into(),
         transaction_hash:    tx_hash.into(),
         function_name:       Some("test".into()),
@@ -1761,6 +1887,7 @@ pub(crate) async fn send_webhook_with_dead_letter_test(
         HeaderMap::new(),
         backoff_base,
         dead_letter,
+        DEFAULT_MAX_RETRY_AFTER_SECS,
         rx,
     )
     .await
@@ -2044,6 +2171,7 @@ mod tests {
                 .unwrap_or(ContractType::Soroban),
             network:             Network::Testnet,
             rule_type:           "AnyTransaction".into(),
+            rule_name:           None,
             rule_triggered:      "AnyTransaction".into(),
             transaction_hash:    "abc123".into(),
             function_name:       None,
@@ -3084,7 +3212,8 @@ mod tests {
             .expect("batch request must carry idempotency key")
             .to_str()
             .unwrap();
-        assert_eq!(batch_idem, format!("{}:batch", tx_hash));
+        let expected_batch_key = batch_idempotency_key(&group_by_transaction(&payloads)[0]);
+        assert_eq!(batch_idem, expected_batch_key);
         assert_eq!(
             batch_req.headers.get("x-txwatch-batched").unwrap(),
             "true"
@@ -3421,5 +3550,304 @@ mod tests {
         let plain_batch = group_by_transaction(&[payload_with_rule("tx2", "RuleB")]);
         let plain = serde_json::to_value(&plain_batch[0]).unwrap();
         assert!(plain.get("suppressed_since_last").is_none());
+    }
+
+    // ── Issue #629: batch idempotency key & body shape ────────────────────────
+
+    #[test]
+    fn batch_idempotency_key_is_deterministic_order_independent_and_distinct() {
+        let p_a = payload_with_rule("tx-batch-1", "LargeTransfer");
+        let p_b = payload_with_rule("tx-batch-1", "AdminFunctionCalled");
+
+        let batch_ab = &group_by_transaction(&[p_a.clone(), p_b.clone()])[0];
+        let batch_ba = &group_by_transaction(&[p_b.clone(), p_a.clone()])[0];
+
+        let key_ab = batch_idempotency_key(batch_ab);
+        let key_ba = batch_idempotency_key(batch_ba);
+        assert_eq!(key_ab, key_ba, "rule ordering must not change the batch key");
+        assert!(
+            key_ab.starts_with(&format!("{}:tx-batch-1:batch[2:", p_a.contract_id)),
+            "unexpected batch key format: {key_ab}"
+        );
+        assert_ne!(
+            key_ab,
+            format!("{}:tx-batch-1:LargeTransfer", p_a.contract_id),
+            "batch key must differ from single-rule keys"
+        );
+        assert_ne!(
+            key_ab,
+            format!("{}:tx-batch-1:AdminFunctionCalled", p_b.contract_id),
+            "batch key must differ from single-rule keys"
+        );
+
+        // Different rule set of same size on same tx yields a distinct key.
+        let p_c = payload_with_rule("tx-batch-1", "HighFee");
+        let batch_ac = &group_by_transaction(&[p_a, p_c])[0];
+        assert_ne!(key_ab, batch_idempotency_key(batch_ac));
+    }
+
+    #[tokio::test]
+    async fn two_rule_batch_webhook_emits_batch_key_and_documented_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut p1 = payload_with_rule("tx-two-rule", "LargeTransfer");
+        p1.rule_name = Some("Whale transfer".into());
+        let p2 = payload_with_rule("tx-two-rule", "AdminFunctionCalled");
+
+        let payloads = vec![p1.clone(), p2.clone()];
+        let expected_batch = &group_by_transaction(&payloads)[0];
+        let expected_key = batch_idempotency_key(expected_batch);
+        let secret = "batch-secret";
+
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let results = dispatch_alerts(
+            &client,
+            &url,
+            &payloads,
+            Some(secret),
+            true,
+            dummy_shutdown(),
+        )
+        .await;
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_ok());
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let req = &requests[0];
+
+        let idem = req
+            .headers
+            .get("x-txwatch-idempotency-key")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(idem, expected_key);
+        assert_eq!(req.headers.get("x-txwatch-batched").unwrap(), "true");
+
+        let sig = req
+            .headers
+            .get("x-txwatch-signature")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(verify_signature_constant_time(
+            secret.as_bytes(),
+            &req.body,
+            sig
+        ));
+
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(body["transaction_hash"], "tx-two-rule");
+        assert_eq!(body["contract_id"], p1.contract_id);
+        assert_eq!(body["rule_count"], 2);
+        let members = body["rules_triggered"].as_array().unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0]["rule_name"], "Whale transfer");
+        assert!(members[1]["rule_name"].is_null());
+
+        // Retrying the same batch produces the identical idempotency key.
+        let retry_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&retry_server)
+            .await;
+        let retry_url = format!("{}/hook", retry_server.uri());
+        let retry_res = send_batched_webhook(
+            &client,
+            &retry_url,
+            expected_batch,
+            Some(secret),
+            dummy_shutdown(),
+        )
+        .await;
+        assert!(retry_res.is_ok());
+        let retry_reqs = retry_server.received_requests().await.unwrap();
+        assert_eq!(
+            retry_reqs[0]
+                .headers
+                .get("x-txwatch-idempotency-key")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            expected_key
+        );
+    }
+
+    // ── Issue #635: honour Retry-After on webhook retries ─────────────────────
+
+    #[test]
+    fn parse_retry_after_directive_parses_clamps_and_rejects_malformed() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(parse_retry_after_directive(&headers, 300), None);
+
+        headers.insert(reqwest::header::RETRY_AFTER, "30".parse().unwrap());
+        assert_eq!(
+            parse_retry_after_directive(&headers, 300),
+            Some(RetryAfterDirective {
+                raw_secs: 30,
+                honoured_secs: 30,
+                clamped: false,
+            })
+        );
+
+        headers.insert(reqwest::header::RETRY_AFTER, "600".parse().unwrap());
+        assert_eq!(
+            parse_retry_after_directive(&headers, 300),
+            Some(RetryAfterDirective {
+                raw_secs: 600,
+                honoured_secs: 300,
+                clamped: true,
+            })
+        );
+
+        for invalid in ["", "not-a-number", "-5", "12.5"] {
+            headers.insert(reqwest::header::RETRY_AFTER, invalid.parse().unwrap());
+            assert_eq!(
+                parse_retry_after_directive(&headers, 300),
+                None,
+                "invalid header {invalid:?} should fall back to exponential backoff"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn webhook_503_honours_retry_after_30_secs() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(
+                ResponseTemplate::new(503).insert_header("Retry-After", "30"),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let start = std::time::Instant::now();
+        let res = send_webhook_with_backoff_opts_dlq(
+            &client,
+            &url,
+            &sample_payload(),
+            None,
+            false,
+            HeaderMap::new(),
+            Duration::ZERO,
+            &DeadLetterConfig::disabled(),
+            DEFAULT_MAX_RETRY_AFTER_SECS,
+            dummy_shutdown(),
+        )
+        .await;
+        let elapsed = start.elapsed();
+
+        assert!(res.is_ok());
+        assert_eq!(res.unwrap().attempts, 2);
+        assert!(
+            elapsed >= Duration::from_secs(29),
+            "expected ~30s Retry-After delay, got {:?}",
+            elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_retry_after_is_clamped_to_configured_maximum() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(
+                ResponseTemplate::new(429).insert_header("Retry-After", "999"),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let start = std::time::Instant::now();
+        let res = send_webhook_with_backoff_opts_dlq(
+            &client,
+            &url,
+            &sample_payload(),
+            None,
+            false,
+            HeaderMap::new(),
+            Duration::ZERO,
+            &DeadLetterConfig::disabled(),
+            1, // clamp to 1 second
+            dummy_shutdown(),
+        )
+        .await;
+        let elapsed = start.elapsed();
+
+        assert!(res.is_ok());
+        assert!(
+            elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(5),
+            "expected Retry-After to be clamped to ~1s, got {:?}",
+            elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_retry_falls_back_to_exponential_backoff_on_malformed_retry_after() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(
+                ResponseTemplate::new(503).insert_header("Retry-After", "bogus"),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let start = std::time::Instant::now();
+        let res = send_webhook_with_backoff_opts_dlq(
+            &client,
+            &url,
+            &sample_payload(),
+            None,
+            false,
+            HeaderMap::new(),
+            Duration::from_millis(50),
+            &DeadLetterConfig::disabled(),
+            DEFAULT_MAX_RETRY_AFTER_SECS,
+            dummy_shutdown(),
+        )
+        .await;
+        let elapsed = start.elapsed();
+
+        assert!(res.is_ok());
+        // Attempt 1 fails -> backoff = 50ms * 2^1 = 100ms.
+        assert!(
+            elapsed >= Duration::from_millis(80) && elapsed < Duration::from_secs(2),
+            "expected ~100ms exponential fallback delay, got {:?}",
+            elapsed
+        );
     }
 }

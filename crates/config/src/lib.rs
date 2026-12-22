@@ -209,18 +209,33 @@ impl FromStr for Network {
     }
 }
 
+/// Maximum length (in Unicode scalar values) of an optional rule `name` (Issue #633).
+pub const MAX_RULE_NAME_LEN: usize = 60;
+
 // ── AlertRule ─────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Serialize, JsonSchema)]
 #[serde(tag = "type")]
 pub enum AlertRule {
-    AnyTransaction,
-    TransactionFailed,
+    AnyTransaction {
+        #[serde(default)]
+        name: Option<String>,
+    },
+    TransactionFailed {
+        #[serde(default)]
+        name: Option<String>,
+    },
     /// Fires when a transaction fails because the source account cannot cover the fee
     /// (Horizon result code `txINSUFFICIENT_BALANCE`). Other failures do not match.
-    InsufficientFunds,
+    InsufficientFunds {
+        #[serde(default)]
+        name: Option<String>,
+    },
     /// Fires when the transaction invokes any Soroban host function, regardless of name.
-    SorobanInvocation,
+    SorobanInvocation {
+        #[serde(default)]
+        name: Option<String>,
+    },
     /// Fires when a transfer of at least the threshold occurs.
     /// Specify either `threshold_stroops` (raw stroops) or `threshold_xlm` (whole XLM,
     /// converted to stroops during validation); the two are mutually exclusive.
@@ -229,30 +244,57 @@ pub enum AlertRule {
     /// legs carrying that asset code (e.g. `"USDC"`) instead of the native XLM sum.
     LargeTransfer {
         #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
         threshold_xlm: Option<u64>,
         #[serde(default)]
         threshold_stroops: Option<u64>,
         #[serde(default)]
         asset_code: Option<String>,
     },
-    FunctionCalled      { function_name: String },
-    FunctionCallCount { function_name: String, min_count: u32 },
-    AdminFunctionCalled { function_names: Vec<String> },
+    FunctionCalled {
+        #[serde(default)]
+        name: Option<String>,
+        function_name: String,
+    },
+    FunctionCallCount {
+        #[serde(default)]
+        name: Option<String>,
+        function_name: String,
+        min_count: u32,
+    },
+    AdminFunctionCalled {
+        #[serde(default)]
+        name: Option<String>,
+        function_names: Vec<String>,
+    },
     /// Fires when the transaction's fee exceeds the threshold.
     /// Specify either `threshold_stroops` (raw stroops) or `threshold_xlm` (whole XLM,
     /// converted to stroops during validation); the two are mutually exclusive.
     HighFee {
+        #[serde(default)]
+        name: Option<String>,
         #[serde(default)]
         threshold_stroops: u64,
         #[serde(default)]
         threshold_xlm: Option<u64>,
     },
     /// Fires when the transaction's source account equals `source_account`.
-    SourceAccountMatch { source_account: String },
+    SourceAccountMatch {
+        #[serde(default)]
+        name: Option<String>,
+        source_account: String,
+    },
     /// Fires when more than `min_signers` signature entries are attached to the transaction envelope.
-    MultiSigThreshold { min_signers: u32 },
+    MultiSigThreshold {
+        #[serde(default)]
+        name: Option<String>,
+        min_signers: u32,
+    },
     /// Restricts alert firing to a specific time window and days of week (Issue #343).
     TimeWindow {
+        #[serde(default)]
+        name: Option<String>,
         hours_utc: String,
         #[serde(default)]
         weekdays: Vec<String>,
@@ -260,13 +302,84 @@ pub enum AlertRule {
         wrap_rule: Option<String>,
     },
     /// Fires when the transaction's ledger sequence is within `from..=to` (Issue #499).
-    LedgerSequenceRange { from: u32, to: u32 },
+    LedgerSequenceRange {
+        #[serde(default)]
+        name: Option<String>,
+        from: u32,
+        to: u32,
+    },
 }
 
 impl AlertRule {
-    pub fn validate(&mut self, contract_label: &str) -> Result<()> {
+    /// Returns the optional human-readable rule name configured for this rule
+    /// (Issue #633).
+    pub fn name(&self) -> Option<&str> {
         match self {
-            AlertRule::LargeTransfer { threshold_xlm, threshold_stroops, asset_code } => {
+            AlertRule::AnyTransaction { name }
+            | AlertRule::TransactionFailed { name }
+            | AlertRule::InsufficientFunds { name }
+            | AlertRule::SorobanInvocation { name }
+            | AlertRule::LargeTransfer { name, .. }
+            | AlertRule::FunctionCalled { name, .. }
+            | AlertRule::FunctionCallCount { name, .. }
+            | AlertRule::AdminFunctionCalled { name, .. }
+            | AlertRule::HighFee { name, .. }
+            | AlertRule::SourceAccountMatch { name, .. }
+            | AlertRule::MultiSigThreshold { name, .. }
+            | AlertRule::TimeWindow { name, .. }
+            | AlertRule::LedgerSequenceRange { name, .. } => name.as_deref(),
+        }
+    }
+
+    /// Mutable accessor for the optional human-readable rule name (Issue #633).
+    fn name_mut(&mut self) -> &mut Option<String> {
+        match self {
+            AlertRule::AnyTransaction { name }
+            | AlertRule::TransactionFailed { name }
+            | AlertRule::InsufficientFunds { name }
+            | AlertRule::SorobanInvocation { name }
+            | AlertRule::LargeTransfer { name, .. }
+            | AlertRule::FunctionCalled { name, .. }
+            | AlertRule::FunctionCallCount { name, .. }
+            | AlertRule::AdminFunctionCalled { name, .. }
+            | AlertRule::HighFee { name, .. }
+            | AlertRule::SourceAccountMatch { name, .. }
+            | AlertRule::MultiSigThreshold { name, .. }
+            | AlertRule::TimeWindow { name, .. }
+            | AlertRule::LedgerSequenceRange { name, .. } => name,
+        }
+    }
+
+    /// Trim and validate the optional `name` field against [`MAX_RULE_NAME_LEN`].
+    fn validate_name(&mut self, contract_label: &str) -> Result<()> {
+        if let Some(raw) = self.name_mut() {
+            let trimmed = raw.trim().to_string();
+            if trimmed.is_empty() {
+                bail!(contract_validation_message(
+                    contract_label,
+                    "rules.name",
+                    "must not be empty or whitespace-only"
+                ));
+            }
+            if trimmed.chars().count() > MAX_RULE_NAME_LEN {
+                bail!(contract_validation_message(
+                    contract_label,
+                    "rules.name",
+                    format!(
+                        "'{}' exceeds maximum length of {} characters",
+                        trimmed, MAX_RULE_NAME_LEN
+                    )
+                ));
+            }
+            *raw = trimmed;
+        }
+        Ok(())
+    }
+
+    pub fn validate(&mut self, contract_label: &str) -> Result<()> {
+        self.validate_name(contract_label)?;
+        match self {
+            AlertRule::LargeTransfer { threshold_xlm, threshold_stroops, asset_code, .. } => {
                 if let Some(code) = asset_code {
                     let trimmed = code.trim();
                     if trimmed.is_empty() {
@@ -346,7 +459,7 @@ impl AlertRule {
                     }
                 }
             }
-            AlertRule::FunctionCalled { function_name } => {
+            AlertRule::FunctionCalled { function_name, .. } => {
                 if function_name.trim().is_empty() {
                     bail!(contract_validation_message(
                         contract_label,
@@ -355,7 +468,7 @@ impl AlertRule {
                     ));
                 }
             }
-            AlertRule::FunctionCallCount { function_name, min_count } => {
+            AlertRule::FunctionCallCount { function_name, min_count, .. } => {
                 if function_name.trim().is_empty() || *min_count == 0 {
                     bail!(contract_validation_message(
                         contract_label,
@@ -364,7 +477,7 @@ impl AlertRule {
                     ));
                 }
             }
-            AlertRule::AdminFunctionCalled { function_names } => {
+            AlertRule::AdminFunctionCalled { function_names, .. } => {
                 if function_names.is_empty() {
                     bail!(contract_validation_message(
                         contract_label,
@@ -383,11 +496,11 @@ impl AlertRule {
                     *name = name.to_lowercase();
                 }
             }
-            AlertRule::AnyTransaction
-            | AlertRule::TransactionFailed
-            | AlertRule::InsufficientFunds
-            | AlertRule::SorobanInvocation => {}
-            AlertRule::HighFee { threshold_stroops, threshold_xlm } => {
+            AlertRule::AnyTransaction { .. }
+            | AlertRule::TransactionFailed { .. }
+            | AlertRule::InsufficientFunds { .. }
+            | AlertRule::SorobanInvocation { .. } => {}
+            AlertRule::HighFee { threshold_stroops, threshold_xlm, .. } => {
                 match (*threshold_xlm, *threshold_stroops) {
                     (Some(_), s) if s > 0 => bail!(contract_validation_message(
                         contract_label,
@@ -416,7 +529,7 @@ impl AlertRule {
                     _ => {}
                 }
             }
-            AlertRule::SourceAccountMatch { source_account } => {
+            AlertRule::SourceAccountMatch { source_account, .. } => {
                 if !is_valid_stellar_account_id(source_account) {
                     bail!(contract_validation_message(
                         contract_label,
@@ -428,7 +541,7 @@ impl AlertRule {
                     ));
                 }
             }
-            AlertRule::TimeWindow { hours_utc, weekdays, wrap_rule } => {
+            AlertRule::TimeWindow { hours_utc, weekdays, wrap_rule, .. } => {
                 if let Some(wrapped) = wrap_rule {
                     // Only rule types whose condition can be evaluated from the
                     // transaction alone are supported here. Types that require
@@ -507,7 +620,7 @@ impl AlertRule {
                     }
                 }
             }
-            AlertRule::LedgerSequenceRange { from, to } => {
+            AlertRule::LedgerSequenceRange { from, to, .. } => {
                 if from > to {
                     bail!(contract_validation_message(
                         contract_label,
@@ -516,7 +629,7 @@ impl AlertRule {
                     ));
                 }
             }
-            AlertRule::MultiSigThreshold { min_signers } => {
+            AlertRule::MultiSigThreshold { min_signers, .. } => {
                 if *min_signers == 0 {
                     bail!(contract_validation_message(
                         contract_label,
@@ -528,61 +641,67 @@ impl AlertRule {
         }
         Ok(())
     }
-    /// Human-readable rule description with parameters.
-    /// Used as `rule_triggered` in alert payloads (e.g. `"LargeTransfer(>=10000XLM)"`).
+    /// Human-readable rule description with parameters (and optional `name`,
+    /// Issue #633).
+    /// Used as `rule_triggered` in alert payloads (e.g. `"LargeTransfer(>=10000XLM)"`
+    /// or `"Escrow drain watch: AdminFunctionCalled([drain])"`).
     pub fn label(&self) -> String {
-        match self {
-            AlertRule::AnyTransaction => "AnyTransaction".into(),
-            AlertRule::TransactionFailed => "TransactionFailed".into(),
-            AlertRule::InsufficientFunds => "InsufficientFunds".into(),
-            AlertRule::SorobanInvocation => "SorobanInvocation".into(),
-            AlertRule::LargeTransfer { threshold_xlm, threshold_stroops } => {
+        let base = match self {
+            AlertRule::AnyTransaction { .. } => "AnyTransaction".into(),
+            AlertRule::TransactionFailed { .. } => "TransactionFailed".into(),
+            AlertRule::InsufficientFunds { .. } => "InsufficientFunds".into(),
+            AlertRule::SorobanInvocation { .. } => "SorobanInvocation".into(),
+            AlertRule::LargeTransfer { threshold_xlm, threshold_stroops, .. } => {
                 large_transfer_label(*threshold_xlm, *threshold_stroops)
             }
-            AlertRule::FunctionCalled { function_name } => {
+            AlertRule::FunctionCalled { function_name, .. } => {
                 format!("FunctionCalled({})", function_name)
             }
-            AlertRule::FunctionCallCount { function_name, min_count } => {
+            AlertRule::FunctionCallCount { function_name, min_count, .. } => {
                 format!("FunctionCallCount({}, >= {})", function_name, min_count)
             }
-            AlertRule::AdminFunctionCalled { function_names } => {
+            AlertRule::AdminFunctionCalled { function_names, .. } => {
                 format!("AdminFunctionCalled([{}])", function_names.join(", "))
             }
-            AlertRule::HighFee { threshold_stroops, threshold_xlm } => {
+            AlertRule::HighFee { threshold_stroops, threshold_xlm, .. } => {
                 if let Some(xlm) = threshold_xlm {
                     format!("HighFee(>={} XLM)", xlm)
                 } else {
                     format!("HighFee(>={} stroops)", threshold_stroops)
                 }
             }
-            AlertRule::SourceAccountMatch { source_account } => {
+            AlertRule::SourceAccountMatch { source_account, .. } => {
                 format!("SourceAccountMatch({})", source_account)
             }
-            AlertRule::MultiSigThreshold { min_signers } => {
+            AlertRule::MultiSigThreshold { min_signers, .. } => {
                 format!("MultiSigThreshold(>{} signers)", min_signers)
             }
-            AlertRule::TimeWindow { hours_utc, weekdays, wrap_rule } => {
+            AlertRule::TimeWindow { hours_utc, weekdays, wrap_rule, .. } => {
                 if let Some(wrapped) = wrap_rule {
                     format!("TimeWindow({}, [{}], wrap={})", hours_utc, weekdays.join(", "), wrapped)
                 } else {
                     format!("TimeWindow({}, [{}])", hours_utc, weekdays.join(", "))
                 }
             }
-            AlertRule::LedgerSequenceRange { from, to } => {
+            AlertRule::LedgerSequenceRange { from, to, .. } => {
                 format!("LedgerSequenceRange({}..{})", from, to)
             }
+        };
+        match self.name() {
+            Some(name) if !name.trim().is_empty() => format!("{}: {}", name.trim(), base),
+            _ => base,
         }
     }
 
     /// Stable machine-readable rule variant name.
     /// Used as `rule_type` in alert payloads (e.g. `"LargeTransfer"`, `"HighFee"`).
-    /// Use this for programmatic routing — it never includes parameters.
+    /// Use this for programmatic routing — it never includes parameters or `name`.
     pub fn rule_type(&self) -> String {
         match self {
-            AlertRule::AnyTransaction => "AnyTransaction".into(),
-            AlertRule::TransactionFailed => "TransactionFailed".into(),
-            AlertRule::InsufficientFunds => "InsufficientFunds".into(),
-            AlertRule::SorobanInvocation => "SorobanInvocation".into(),
+            AlertRule::AnyTransaction { .. } => "AnyTransaction".into(),
+            AlertRule::TransactionFailed { .. } => "TransactionFailed".into(),
+            AlertRule::InsufficientFunds { .. } => "InsufficientFunds".into(),
+            AlertRule::SorobanInvocation { .. } => "SorobanInvocation".into(),
             AlertRule::LargeTransfer { .. } => "LargeTransfer".into(),
             AlertRule::FunctionCalled { .. } => "FunctionCalled".into(),
             AlertRule::FunctionCallCount { .. } => "FunctionCallCount".into(),
@@ -1062,15 +1181,15 @@ fn dominated_threshold_pair(
 ) -> Option<String> {
     let (av, bv) = match (a, b) {
         (
-            AlertRule::LargeTransfer { threshold_xlm: ax, threshold_stroops: asd },
-            AlertRule::LargeTransfer { threshold_xlm: bx, threshold_stroops: bsd },
+            AlertRule::LargeTransfer { threshold_xlm: ax, threshold_stroops: asd, .. },
+            AlertRule::LargeTransfer { threshold_xlm: bx, threshold_stroops: bsd, .. },
         ) => (
             normalized_threshold(*ax, *asd)?,
             normalized_threshold(*bx, *bsd)?,
         ),
         (
-            AlertRule::HighFee { threshold_xlm: ax, threshold_stroops: asd },
-            AlertRule::HighFee { threshold_xlm: bx, threshold_stroops: bsd },
+            AlertRule::HighFee { threshold_xlm: ax, threshold_stroops: asd, .. },
+            AlertRule::HighFee { threshold_xlm: bx, threshold_stroops: bsd, .. },
         ) => (
             normalized_threshold(*ax, Some(*asd))?,
             normalized_threshold(*bx, Some(*bsd))?,
@@ -1286,9 +1405,25 @@ impl WatchedContract {
         }
 
         let label = self.label.clone();
+        let mut seen_rule_names: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         for entry in &mut self.rules {
             match entry {
-                RuleEntry::Inline(rule) => rule.validate(&label)?,
+                RuleEntry::Inline(rule) => {
+                    rule.validate(&label)?;
+                    if let Some(name) = rule.name() {
+                        if !seen_rule_names.insert(name.to_string()) {
+                            bail!(contract_validation_message(
+                                &label,
+                                "rules.name",
+                                format!(
+                                    "duplicate rule name '{}' (rule names must be unique within a contract)",
+                                    name
+                                )
+                            ));
+                        }
+                    }
+                }
                 RuleEntry::Template(name) => bail!(
                     "contract '{}': rule template '{}' was not expanded before validation",
                     label,
@@ -1404,7 +1539,7 @@ impl WatchedContract {
             }
         }
 
-        if rules.len() > 1 && rules.iter().any(|r| matches!(r, AlertRule::AnyTransaction)) {
+        if rules.len() > 1 && rules.iter().any(|r| matches!(r, AlertRule::AnyTransaction { .. })) {
             findings.push(format!(
                 "contract '{}': AnyTransaction is combined with {} other rule(s); AnyTransaction fires on every transaction, so the other rules never fire on their own",
                 self.label,
@@ -2289,7 +2424,7 @@ mod tests {
             label: "Test".into(),
             contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
             network: Network::Testnet,
-            rules: vec![RuleEntry::Inline(AlertRule::AnyTransaction)],
+            rules: vec![RuleEntry::Inline(AlertRule::AnyTransaction { name: None })],
             webhook_url: "https://example.com/hook".into(),
             webhook_secret: None,
             webhook_headers: Default::default(),
@@ -2470,6 +2605,7 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn time_window_rule_validation() {
         let mut valid_rule = AlertRule::TimeWindow {
+            name: None,
             hours_utc: "09:00-17:00".into(),
             weekdays: vec!["Mon".into(), "Tue".into(), "Fri".into()],
             wrap_rule: Some("LargeTransfer".into()),
@@ -2477,6 +2613,7 @@ webhook_url = "https://example.com/hook"
         assert!(valid_rule.validate("test").is_ok());
 
         let mut bad_hours = AlertRule::TimeWindow {
+            name: None,
             hours_utc: "25:00-17:00".into(),
             weekdays: vec!["Mon".into()],
             wrap_rule: None,
@@ -2484,6 +2621,7 @@ webhook_url = "https://example.com/hook"
         assert!(bad_hours.validate("test").is_err());
 
         let mut bad_weekday = AlertRule::TimeWindow {
+            name: None,
             hours_utc: "09:00-17:00".into(),
             weekdays: vec!["Funday".into()],
             wrap_rule: None,
@@ -2503,6 +2641,7 @@ webhook_url = "https://example.com/hook"
             "NotARule",
         ] {
             let mut rule = AlertRule::TimeWindow {
+                name: None,
                 hours_utc: "09:00-17:00".into(),
                 weekdays: vec!["Mon".into()],
                 wrap_rule: Some(unsupported.into()),
@@ -2528,6 +2667,7 @@ webhook_url = "https://example.com/hook"
             "AnyTransaction",
         ] {
             let mut rule = AlertRule::TimeWindow {
+                name: None,
                 hours_utc: "09:00-17:00".into(),
                 weekdays: vec!["Mon".into()],
                 wrap_rule: Some(supported.into()),
@@ -2945,8 +3085,8 @@ webhook_url = "https://example.com/hook"
     fn webhook_rule_filter_matches_rule_type_labels() {
         let mut c = valid_contract();
         c.rules = vec![
-            RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(100), threshold_stroops: None, asset_code: None }),
-            RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: 100, threshold_xlm: None }),
+            RuleEntry::Inline(AlertRule::LargeTransfer { name: None, threshold_xlm: Some(100), threshold_stroops: None, asset_code: None }),
+            RuleEntry::Inline(AlertRule::HighFee { name: None, threshold_stroops: 100, threshold_xlm: None }),
         ];
         let rule_types: Vec<String> = c
             .rules
@@ -3450,6 +3590,7 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn large_transfer_label_matches_helper_for_stroops() {
         let rule = AlertRule::LargeTransfer {
+            name: None,
             threshold_xlm: None,
             threshold_stroops: Some(5_000_000),
             asset_code: None,
@@ -3485,7 +3626,7 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn insufficient_funds_rule_parses_from_toml() {
         let rule: AlertRule = toml::from_str("type = \"InsufficientFunds\"").unwrap();
-        assert!(matches!(rule, AlertRule::InsufficientFunds));
+        assert!(matches!(rule, AlertRule::InsufficientFunds { .. }));
         assert_eq!(rule.label(), "InsufficientFunds");
     }
 
@@ -3495,7 +3636,7 @@ webhook_url = "https://example.com/hook"
             "type = \"MultiSigThreshold\"\nmin_signers = 2",
         )
         .unwrap();
-        assert!(matches!(rule, AlertRule::MultiSigThreshold { min_signers: 2 }));
+        assert!(matches!(rule, AlertRule::MultiSigThreshold { min_signers: 2, .. }));
         assert_eq!(rule.label(), "MultiSigThreshold(>2 signers)");
         assert_eq!(rule.rule_type(), "MultiSigThreshold");
     }
@@ -3503,7 +3644,7 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn multi_sig_threshold_rejects_zero_min_signers() {
         let mut contract = valid_contract();
-        contract.rules = vec![RuleEntry::Inline(AlertRule::MultiSigThreshold { min_signers: 0 })];
+        contract.rules = vec![RuleEntry::Inline(AlertRule::MultiSigThreshold { name: None, min_signers: 0 })];
         let error = contract.validate().unwrap_err();
         assert!(error.to_string().contains("min_signers must be > 0"));
     }
@@ -3518,14 +3659,14 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn rejects_zero_threshold() {
         let mut c = valid_contract();
-        c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(0), threshold_stroops: None, asset_code: None })];
+        c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer { name: None, threshold_xlm: Some(0), threshold_stroops: None, asset_code: None })];
         assert!(c.validate().is_err());
     }
 
     #[test]
     fn rejects_too_large_large_transfer_threshold() {
         let mut c = valid_contract();
-        c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer { threshold_xlm: Some(MAX_LARGE_TRANSFER_THRESHOLD_XLM + 1), threshold_stroops: None, asset_code: None })];
+        c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer { name: None, threshold_xlm: Some(MAX_LARGE_TRANSFER_THRESHOLD_XLM + 1), threshold_stroops: None, asset_code: None })];
         let err = c.validate().unwrap_err();
         assert!(err
             .to_string()
@@ -3536,6 +3677,7 @@ webhook_url = "https://example.com/hook"
     fn rejects_empty_function_name() {
         let mut c = valid_contract();
         c.rules = vec![RuleEntry::Inline(AlertRule::FunctionCalled {
+            name: None,
             function_name: "  ".into(),
         })];
         assert!(c.validate().is_err());
@@ -3545,6 +3687,7 @@ webhook_url = "https://example.com/hook"
     fn rejects_empty_admin_function_names() {
         let mut c = valid_contract();
         c.rules = vec![RuleEntry::Inline(AlertRule::AdminFunctionCalled {
+            name: None,
             function_names: vec![],
         })];
         assert!(c.validate().is_err());
@@ -3555,6 +3698,7 @@ webhook_url = "https://example.com/hook"
     fn rejects_blank_entry_in_admin_function_names() {
         let mut c = valid_contract();
         c.rules = vec![RuleEntry::Inline(AlertRule::AdminFunctionCalled {
+            name: None,
             function_names: vec!["set_admin".into(), " ".into()],
         })];
         let err = c.validate().unwrap_err();
@@ -3566,6 +3710,7 @@ webhook_url = "https://example.com/hook"
     fn accepts_single_valid_admin_function_name() {
         let mut c = valid_contract();
         c.rules = vec![RuleEntry::Inline(AlertRule::AdminFunctionCalled {
+            name: None,
             function_names: vec!["set_admin".into()],
         })];
         assert!(c.validate().is_ok());
@@ -3575,10 +3720,11 @@ webhook_url = "https://example.com/hook"
     fn admin_function_names_normalised_to_lowercase() {
         let mut c = valid_contract();
         c.rules = vec![RuleEntry::Inline(AlertRule::AdminFunctionCalled {
+            name: None,
             function_names: vec!["Set_Admin".into(), "UPGRADE".into()],
         })];
         c.validate().unwrap();
-        if let RuleEntry::Inline(AlertRule::AdminFunctionCalled { function_names }) = &c.rules[0] {
+        if let RuleEntry::Inline(AlertRule::AdminFunctionCalled { function_names, .. }) = &c.rules[0] {
             assert_eq!(function_names, &["set_admin", "upgrade"]);
         } else {
             panic!("expected AdminFunctionCalled");
@@ -3769,7 +3915,7 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn high_fee_threshold_xlm_normalises_to_stroops() {
         let mut c = valid_contract();
-        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: 0, threshold_xlm: Some(1) })];
+        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { name: None, threshold_stroops: 0, threshold_xlm: Some(1) })];
         c.validate().unwrap();
         if let RuleEntry::Inline(AlertRule::HighFee { threshold_stroops, .. }) = &c.rules[0] {
             assert_eq!(*threshold_stroops, 10_000_000, "1 XLM should become 10_000_000 stroops");
@@ -3781,14 +3927,14 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn high_fee_threshold_xlm_zero_is_rejected() {
         let mut c = valid_contract();
-        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: 0, threshold_xlm: Some(0) })];
+        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { name: None, threshold_stroops: 0, threshold_xlm: Some(0) })];
         assert!(c.validate().is_err());
     }
 
     #[test]
     fn high_fee_both_thresholds_is_rejected() {
         let mut c = valid_contract();
-        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: 100, threshold_xlm: Some(1) })];
+        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { name: None, threshold_stroops: 100, threshold_xlm: Some(1) })];
         let err = c.validate().unwrap_err();
         assert!(err.to_string().contains("not both"));
     }
@@ -3796,7 +3942,7 @@ webhook_url = "https://example.com/hook"
     #[test]
     fn high_fee_neither_threshold_is_rejected() {
         let mut c = valid_contract();
-        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { threshold_stroops: 0, threshold_xlm: None })];
+        c.rules = vec![RuleEntry::Inline(AlertRule::HighFee { name: None, threshold_stroops: 0, threshold_xlm: None })];
         assert!(c.validate().is_err());
     }
 
@@ -3804,6 +3950,7 @@ webhook_url = "https://example.com/hook"
     fn source_account_match_accepts_valid_g_address() {
         let mut c = valid_contract();
         c.rules = vec![RuleEntry::Inline(AlertRule::SourceAccountMatch {
+            name: None,
             source_account: "G".to_string() + &"A".repeat(55),
         })];
         assert!(c.validate().is_ok());
@@ -3813,6 +3960,7 @@ webhook_url = "https://example.com/hook"
     fn source_account_match_rejects_wrong_length() {
         let mut c = valid_contract();
         c.rules = vec![RuleEntry::Inline(AlertRule::SourceAccountMatch {
+            name: None,
             source_account: "G".to_string() + &"A".repeat(54),
         })];
         let err = c.validate().unwrap_err();
@@ -3823,6 +3971,7 @@ webhook_url = "https://example.com/hook"
     fn source_account_match_rejects_wrong_prefix() {
         let mut c = valid_contract();
         c.rules = vec![RuleEntry::Inline(AlertRule::SourceAccountMatch {
+            name: None,
             source_account: "C".to_string() + &"A".repeat(55),
         })];
         assert!(c.validate().is_err());
@@ -3904,7 +4053,7 @@ webhook_url = "https://example.com/hook"
         let rule: AlertRule = toml::from_str(raw).unwrap();
         assert!(matches!(
             rule,
-            AlertRule::SourceAccountMatch { ref source_account } if source_account == "GABC"
+            AlertRule::SourceAccountMatch { ref source_account, .. } if source_account == "GABC"
         ));
     }
 
@@ -4092,7 +4241,7 @@ webhook_url = "https://example.com/hook"
                     label: format!("Contract {}", i),
                     contract_id,
                     network: Network::Testnet,
-                    rules: vec![RuleEntry::Inline(AlertRule::AnyTransaction)],
+                    rules: vec![RuleEntry::Inline(AlertRule::AnyTransaction { name: None })],
                     webhook_url: "https://example.com/hook".into(),
                     webhook_secret: None,
                     webhook_headers: Default::default(),
@@ -4667,10 +4816,12 @@ mod issue_regressions {
     fn function_call_count_rejects_invalid_configuration() {
         for (name, min_count) in [(" ", 1), ("transfer", 0)] {
             assert!(AlertRule::FunctionCallCount {
+                name: None,
                 function_name: name.into(), min_count,
             }.validate("example").is_err());
         }
         assert!(AlertRule::FunctionCallCount {
+            name: None,
             function_name: "transfer".into(), min_count: 2,
         }.validate("example").is_ok());
     }
@@ -4904,6 +5055,7 @@ mod issue_regressions {
     fn large_transfer_asset_code_requires_threshold_stroops() {
         let mut c = valid_contract();
         c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer {
+            name: None,
             threshold_xlm: Some(100),
             threshold_stroops: None,
             asset_code: Some("USDC".into()),
@@ -4913,6 +5065,7 @@ mod issue_regressions {
 
         let mut ok = valid_contract();
         ok.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer {
+            name: None,
             threshold_xlm: None,
             threshold_stroops: Some(5_000_000),
             asset_code: Some("USDC".into()),
@@ -4925,6 +5078,7 @@ mod issue_regressions {
         for code in ["", "   ", "TOO-LONG-ASSET", "US DC"] {
             let mut c = valid_contract();
             c.rules = vec![RuleEntry::Inline(AlertRule::LargeTransfer {
+                name: None,
                 threshold_xlm: None,
                 threshold_stroops: Some(1),
                 asset_code: Some(code.into()),
@@ -4984,5 +5138,76 @@ mod issue_regressions {
         cfg.dead_letter_max_bytes = Some(0);
         let err = cfg.validate().unwrap_err().to_string();
         assert!(err.contains("dead_letter_max_bytes"), "got: {err}");
+    }
+
+    /// Issue #633: a TOML rule with `name = "..."` validates, includes the
+    /// name in `label()`, and round-trips through JSON Schema export.
+    #[test]
+    fn rule_name_validates_labels_and_appears_in_schema() {
+        let raw = r#"
+            type = "AdminFunctionCalled"
+            name = "Escrow admin drain watch"
+            function_names = ["drain"]
+        "#;
+        let mut rule: AlertRule = toml::from_str(raw).unwrap();
+        rule.validate("Escrow").unwrap();
+        assert_eq!(rule.name(), Some("Escrow admin drain watch"));
+        assert_eq!(
+            rule.label(),
+            "Escrow admin drain watch: AdminFunctionCalled([drain])"
+        );
+        assert_eq!(rule.rule_type(), "AdminFunctionCalled");
+
+        let serialized = toml::to_string(&rule).unwrap();
+        let round_tripped: AlertRule = toml::from_str(&serialized).unwrap();
+        assert_eq!(round_tripped, rule);
+
+        let schema = AppConfig::json_schema();
+        let schema_json = serde_json::to_string(&schema).unwrap();
+        assert!(
+            schema_json.contains("\"name\""),
+            "exported JSON schema should include rule `name` property"
+        );
+    }
+
+    /// Issue #633: rule names longer than `MAX_RULE_NAME_LEN` or blank are rejected.
+    #[test]
+    fn rule_name_enforces_nonempty_and_max_length() {
+        let mut blank = AlertRule::AnyTransaction {
+            name: Some("   ".into()),
+        };
+        assert!(blank.validate("Test").unwrap_err().to_string().contains("rules.name"));
+
+        let mut exact = AlertRule::AnyTransaction {
+            name: Some("a".repeat(MAX_RULE_NAME_LEN)),
+        };
+        assert!(exact.validate("Test").is_ok());
+
+        let mut too_long = AlertRule::AnyTransaction {
+            name: Some("a".repeat(MAX_RULE_NAME_LEN + 1)),
+        };
+        let err = too_long.validate("Test").unwrap_err().to_string();
+        assert!(err.contains("rules.name") && err.contains("60"), "got: {err}");
+    }
+
+    /// Issue #633: duplicate rule names within one contract are rejected with a
+    /// labelled validation error, while different contracts may reuse names.
+    #[test]
+    fn duplicate_rule_names_within_contract_are_rejected() {
+        let mut c = valid_contract();
+        c.label = "Escrow".into();
+        c.rules = vec![
+            RuleEntry::Inline(AlertRule::AnyTransaction {
+                name: Some("Primary watch".into()),
+            }),
+            RuleEntry::Inline(AlertRule::TransactionFailed {
+                name: Some("Primary watch".into()),
+            }),
+        ];
+        let err = c.validate().unwrap_err().to_string();
+        assert!(
+            err.contains("contract 'Escrow'") && err.contains("duplicate rule name"),
+            "expected labelled duplicate rule name error, got: {err}"
+        );
     }
 }

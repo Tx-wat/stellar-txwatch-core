@@ -53,7 +53,7 @@ async fn live_dispatch_includes_notifier_contract_headers() {
         .await;
 
     let mut contract =
-        helpers::contract(&format!("{}/hook", receiver.uri()), vec![AlertRule::AnyTransaction]);
+        helpers::contract(&format!("{}/hook", receiver.uri()), vec![AlertRule::AnyTransaction { name: None }]);
     contract.test_horizon_base_url = Some(horizon.uri());
 
     let cfg = AppConfig {
@@ -132,7 +132,7 @@ async fn live_dispatch_signs_payload_when_webhook_secret_configured() {
         .await;
 
     let mut contract =
-        helpers::contract(&format!("{}/hook", receiver.uri()), vec![AlertRule::AnyTransaction]);
+        helpers::contract(&format!("{}/hook", receiver.uri()), vec![AlertRule::AnyTransaction { name: None }]);
     contract.test_horizon_base_url = Some(horizon.uri());
     contract.webhook_secret = Some(txwatch_config::SecretString::new("test-secret"));
 
