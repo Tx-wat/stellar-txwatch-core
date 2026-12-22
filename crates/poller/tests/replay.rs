@@ -179,6 +179,7 @@ async fn from_beginning_replay_honours_cooldown_cap_and_historical_time_window()
                 &horizon.uri(),
                 &webhook_url,
                 vec![AlertRule::TimeWindow {
+                    name: None,
                     hours_utc: "09:00-17:00".into(),
                     weekdays: vec!["Mon".into()],
                     wrap_rule: None,
@@ -191,7 +192,7 @@ async fn from_beginning_replay_honours_cooldown_cap_and_historical_time_window()
                 CONTRACT_B,
                 &horizon.uri(),
                 &webhook_url,
-                vec![AlertRule::TransactionFailed],
+                vec![AlertRule::TransactionFailed { name: None }],
                 None,
                 Some(2),
             ),

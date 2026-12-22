@@ -423,7 +423,7 @@ impl RuleStats {
 /// the rule-miss accounting to configured rule types.
 fn rule_type_name(rule: &txwatch_config::AlertRule) -> &'static str {
     match rule {
-        txwatch_config::AlertRule::AnyTransaction => "AnyTransaction",
+        txwatch_config::AlertRule::AnyTransaction { .. } => "AnyTransaction",
         txwatch_config::AlertRule::FunctionCalled { .. } => "FunctionCalled",
         txwatch_config::AlertRule::PaymentReceived { .. } => "PaymentReceived",
         txwatch_config::AlertRule::PaymentSent { .. } => "PaymentSent",
@@ -2238,7 +2238,7 @@ mod tests {
             label:       "test".into(),
             contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
             network:     Network::Testnet,
-            rules:       vec![AlertRule::FunctionCalled { function_name: "withdraw".into() }],
+            rules:       vec![AlertRule::FunctionCalled { name: None, function_name: "withdraw".into() }],
             webhook_url: format!("{}/hook", receiver.uri()),
             webhook_secret: None,
             webhook_headers: Default::default(),
@@ -2316,7 +2316,7 @@ mod tests {
             label:       "capped".into(),
             contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
             network:     Network::Testnet,
-            rules:       vec![AlertRule::AnyTransaction],
+            rules:       vec![AlertRule::AnyTransaction { name: None }],
             webhook_url: format!("{}/hook", receiver.uri()),
             webhook_secret: None,
             webhook_headers: Default::default(),
@@ -2390,8 +2390,9 @@ mod tests {
             Network::Testnet,
             &format!("{}/hook", receiver.uri()),
             vec![
-                AlertRule::AnyTransaction,
+                AlertRule::AnyTransaction { name: None },
                 AlertRule::FunctionCalled {
+                    name: None,
                     function_name: "withdraw".into(),
                 },
             ],
@@ -2474,7 +2475,7 @@ mod tests {
             CONTRACT_ID,
             Network::Testnet,
             &format!("{}/hook", receiver.uri()),
-            vec![AlertRule::AnyTransaction],
+            vec![AlertRule::AnyTransaction { name: None }],
             Some(server.uri()),
         );
         contract.alert_cooldown_secs = Some(60);
@@ -2577,6 +2578,7 @@ mod tests {
             Network::Testnet,
             &format!("{}/hook", receiver.uri()),
             vec![AlertRule::FunctionCalled {
+                name: None,
                 function_name: "execute".into(),
             }],
             Some(server.uri()),
@@ -2681,7 +2683,7 @@ mod tests {
             CONTRACT_ID,
             Network::Testnet,
             &format!("{}/hook", receiver.uri()),
-            vec![AlertRule::AnyTransaction],
+            vec![AlertRule::AnyTransaction { name: None }],
             Some(server.uri()),
         );
         let mut cursors = HashMap::from([(contract.contract_id.clone(), "now".to_string())]);
@@ -2860,7 +2862,7 @@ mod tests {
             label: "test".into(),
             contract_id: contract_id.into(),
             network: Network::Testnet,
-            rules: vec![AlertRule::AnyTransaction],
+            rules: vec![AlertRule::AnyTransaction { name: None }],
             webhook_url: "https://hooks.example.com/test".into(),
             webhook_secret: None,
             webhook_headers: Default::default(),
@@ -2909,7 +2911,7 @@ mod tests {
             label: "test".into(),
             contract_id: contract_id.into(),
             network: Network::Testnet,
-            rules: vec![AlertRule::AnyTransaction],
+            rules: vec![AlertRule::AnyTransaction { name: None }],
             webhook_url: "https://hooks.example.com/test".into(),
             webhook_secret: None,
             webhook_headers: Default::default(),
@@ -3026,7 +3028,7 @@ mod tests {
             label: "test".into(),
             contract_id: contract_id.into(),
             network: Network::Testnet,
-            rules: vec![AlertRule::AnyTransaction],
+            rules: vec![AlertRule::AnyTransaction { name: None }],
             webhook_url: "https://hooks.example.com/test".into(),
             webhook_secret: None,
             webhook_headers: Default::default(),
@@ -3108,7 +3110,7 @@ mod tests {
             label:       "test".into(),
             contract_id: contract_id.into(),
             network:     Network::Testnet,
-            rules:       vec![AlertRule::AnyTransaction],
+            rules:       vec![AlertRule::AnyTransaction { name: None }],
             webhook_url: "https://hooks.example.com/test".into(),
             webhook_secret: None,
             webhook_headers: Default::default(),
@@ -3199,7 +3201,7 @@ mod tests {
             label:       "test".into(),
             contract_id: contract_id.into(),
             network:     Network::Testnet,
-            rules:       vec![AlertRule::AnyTransaction],
+            rules:       vec![AlertRule::AnyTransaction { name: None }],
             webhook_url: "https://hooks.example.com/test".into(),
             webhook_secret: None,
             webhook_headers: Default::default(),
@@ -3360,7 +3362,7 @@ mod tests {
                     label:       "Contract A".into(),
                     contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
                     network:     txwatch_config::Network::Testnet,
-                    rules:       vec![txwatch_config::AlertRule::AnyTransaction],
+                    rules:       vec![txwatch_config::AlertRule::AnyTransaction { name: None }],
                     webhook_url: "https://hooks.example.com/a".into(),
                     webhook_secret: None,
                     webhook_headers: Default::default(),
@@ -3386,7 +3388,7 @@ mod tests {
                     label:       "Contract B".into(),
                     contract_id: "CAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQMCJ".into(),
                     network:     txwatch_config::Network::Mainnet,
-                    rules:       vec![txwatch_config::AlertRule::AnyTransaction],
+                    rules:       vec![txwatch_config::AlertRule::AnyTransaction { name: None }],
                     webhook_url: "https://hooks.example.com/b".into(),
                     webhook_secret: None,
                     webhook_headers: Default::default(),
@@ -3412,7 +3414,7 @@ mod tests {
                     label:       "Contract C".into(),
                     contract_id: "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC".into(),
                     network:     txwatch_config::Network::Mainnet,
-                    rules:       vec![txwatch_config::AlertRule::AnyTransaction],
+                    rules:       vec![txwatch_config::AlertRule::AnyTransaction { name: None }],
                     webhook_url: "https://hooks.example.com/c".into(),
                     webhook_secret: None,
                     webhook_headers: Default::default(),
@@ -3526,7 +3528,7 @@ mod tests {
             label:       "Contract".into(),
             contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
             network:     Network::Testnet,
-            rules:       vec![AlertRule::AnyTransaction],
+            rules:       vec![AlertRule::AnyTransaction { name: None }],
             webhook_url: format!("{}/hooks", receiver.uri()),
             webhook_secret: None,
             webhook_headers: Default::default(),
@@ -3675,7 +3677,7 @@ mod tests {
             label:       "Contract".into(),
             contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4".into(),
             network:     Network::Testnet,
-            rules:       vec![AlertRule::AnyTransaction],
+            rules:       vec![AlertRule::AnyTransaction { name: None }],
             webhook_url: format!("{}/hooks", receiver.uri()),
             webhook_secret: None,
             webhook_headers: Default::default(),
@@ -3754,7 +3756,7 @@ mod tests {
             enabled_id,
             Network::Testnet,
             &format!("{}/hook", receiver.uri()),
-            vec![AlertRule::AnyTransaction],
+            vec![AlertRule::AnyTransaction { name: None }],
             Some(server.uri()),
         );
         enabled.enabled = true;
@@ -3764,7 +3766,7 @@ mod tests {
             disabled_id,
             Network::Testnet,
             &format!("{}/hook", receiver.uri()),
-            vec![AlertRule::AnyTransaction],
+            vec![AlertRule::AnyTransaction { name: None }],
             Some(server.uri()),
         );
         disabled.enabled = false;
@@ -3836,7 +3838,7 @@ mod tests {
             contract_id,
             Network::Testnet,
             "https://hooks.example.com/test",
-            vec![AlertRule::AnyTransaction],
+            vec![AlertRule::AnyTransaction { name: None }],
             Some(server.uri()),
         );
         contract.enabled = false;
@@ -3895,7 +3897,7 @@ mod tests {
             "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             Network::Testnet,
             "https://hooks.example.com/a",
-            vec![AlertRule::AnyTransaction],
+            vec![AlertRule::AnyTransaction { name: None }],
             None,
         );
         enabled_a.enabled = true;
@@ -3905,7 +3907,7 @@ mod tests {
             "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB",
             Network::Testnet,
             "https://hooks.example.com/b",
-            vec![AlertRule::AnyTransaction],
+            vec![AlertRule::AnyTransaction { name: None }],
             None,
         );
         disabled_b.enabled = false;
@@ -3915,7 +3917,7 @@ mod tests {
             "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
             Network::Mainnet,
             "https://hooks.example.com/c",
-            vec![AlertRule::AnyTransaction],
+            vec![AlertRule::AnyTransaction { name: None }],
             None,
         );
         disabled_c.enabled = false;
@@ -4015,7 +4017,7 @@ mod concurrency_stress_tests {
             label: label.to_string(),
             contract_id: contract_id.to_string(),
             network: Network::Testnet,
-            rules: vec![AlertRule::AnyTransaction],
+            rules: vec![AlertRule::AnyTransaction { name: None }],
             webhook_url: "https://example.invalid/webhook".to_string(),
             webhook_secret: None,
             webhook_headers: HashMap::new(),

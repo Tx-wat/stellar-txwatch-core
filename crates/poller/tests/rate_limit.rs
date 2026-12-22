@@ -47,7 +47,7 @@ fn contract(horizon_uri: &str) -> WatchedContract {
         label: "Observed Rate Contract".into(),
         contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
         network: Network::Testnet,
-        rules: vec![AlertRule::AnyTransaction],
+        rules: vec![AlertRule::AnyTransaction { name: None }],
         webhook_url: "https://hooks.example.com/unused".into(),
         webhook_secret: None,
         webhook_headers: Default::default(),

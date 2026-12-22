@@ -567,9 +567,55 @@ See [docs/alert-rules.md](docs/alert-rules.md) for full details.
 - `Content-Type: application/json`
 - `Content-Length: <length of JSON body in bytes>`
 - `X-TxWatch-Version: <package version>`
-- `X-TxWatch-Idempotency-Key: {contract_id}:{transaction_hash}:{rule_type}` (unique key per contract, transaction, and rule)
+- `X-TxWatch-Idempotency-Key: {contract_id}:{transaction_hash}:{rule_type}` (unique key per contract, transaction, and rule; see [Batched webhook payload](#batched-webhook-payload) for the batch key format)
 - `X-TxWatch-Signature: sha256=<hmac>` (optional, only when `webhook_secret` is configured — HMAC-SHA256 of the **uncompressed** UTF-8 JSON body)
 - `Content-Encoding: gzip` (optional, only when `webhook_compress = true` — the body is gzip-compressed on the wire, but the signature still covers the uncompressed JSON bytes)
+
+### Batched webhook payload (`batch_alerts_per_tx = true`)
+
+When `batch_alerts_per_tx = true` and one or more rules match the same transaction, TxWatch
+sends **one** HTTP POST containing every matching rule payload inside `rules_triggered`:
+
+```json
+{
+  "transaction_hash": "abc123...",
+  "contract_id":      "CABC...",
+  "network":          "testnet",
+  "rule_count":       2,
+  "tags":             { "team": "payments", "env": "prod" },
+  "rule_names":       ["LargeTransfer(>=10000XLM)", "Escrow drain watch: AdminFunctionCalled([drain])"],
+  "rules_triggered": [
+    {
+      "label":          "My Escrow Contract",
+      "contract_id":    "CABC...",
+      "contract_type":  "soroban",
+      "network":        "testnet",
+      "rule_type":      "LargeTransfer",
+      "rule_name":      null,
+      "rule_triggered": "LargeTransfer(>=10000XLM)",
+      "transaction_hash": "abc123..."
+    },
+    {
+      "label":          "My Escrow Contract",
+      "contract_id":    "CABC...",
+      "contract_type":  "soroban",
+      "network":        "testnet",
+      "rule_type":      "AdminFunctionCalled",
+      "rule_name":      "Escrow drain watch",
+      "rule_triggered": "Escrow drain watch: AdminFunctionCalled([drain])",
+      "transaction_hash": "abc123..."
+    }
+  ]
+}
+```
+
+**Batched webhook headers:**
+- `Content-Type: application/json`
+- `X-TxWatch-Version: <package version>`
+- `X-TxWatch-Batched: true`
+- `X-TxWatch-Idempotency-Key: {contract_id}:{transaction_hash}:batch[{rule_count}:{rules_hash}]` — deterministic transaction-scoped key where `rules_hash` is the first 12 hex characters of SHA-256 over the sorted, NUL-separated member `rule_type` values. Always distinct from any single-rule key, and identical across retries of the same batch.
+- `X-TxWatch-Signature: sha256=<hmac>` (optional, only when `webhook_secret` is configured — HMAC-SHA256 over the **entire** uncompressed UTF-8 batched JSON body)
+- `X-TxWatch-Cycle-Id: <cycle_id>` (optional, when poll-cycle correlation is active)
 
 > **Security Note:** Webhook receivers must use constant-time comparison (e.g. `hmac.compare_digest` in Python or `crypto.timingSafeEqual` in Node.js) when validating `X-TxWatch-Signature` to protect against timing attacks. Naive equality (`==`) leaks timing information.
 
@@ -586,6 +632,7 @@ See [docs/alert-rules.md](docs/alert-rules.md) for full details.
 | `contract_id` | string | yes | Stellar contract address (`C…`) that was monitored |
 | `network` | string | yes | Network the contract lives on (`mainnet`, `testnet`, or `futurenet`) |
 | `rule_type` | string | yes | Variant name of the `AlertRule` that matched (e.g. `LargeTransfer`) |
+| `rule_name` | string \| null | yes | Optional human-readable `name` configured on the rule, or `null` when unset |
 | `rule_triggered` | string | yes | Human-readable description of the matched rule and its parameters |
 | `transaction_hash` | string | yes | Horizon transaction hash |
 | `function_name` | string \| null | yes | Soroban function invoked by the transaction, or `null` when not a contract call |

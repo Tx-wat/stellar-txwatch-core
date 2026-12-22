@@ -7,7 +7,7 @@ pub fn valid_contract() -> WatchedContract {
         label: "Test".into(),
         contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA".into(),
         network: Network::Testnet,
-        rules: vec![AlertRule::AnyTransaction],
+        rules: vec![AlertRule::AnyTransaction { name: None }],
         webhook_url: "https://example.com/hook".into(),
         webhook_secret: None,
         webhook_headers: Default::default(),
