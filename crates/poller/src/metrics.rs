@@ -347,7 +347,9 @@ pub fn inc_poll_cycle(contract: &str) {
 /// (issue #581).
 pub fn inc_horizon_error(status_code: u16) {
     let label = status_code.to_string();
-    horizon_errors_total().with_label_values(&[label.as_str()]).inc();
+    horizon_errors_total()
+        .with_label_values(&[label.as_str()])
+        .inc();
 }
 
 /// Increment the `txwatch_horizon_errors_total` counter for a non-numeric
@@ -454,7 +456,10 @@ mod tests {
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        assert!(ct.starts_with("text/plain"), "unexpected content-type: {ct}");
+        assert!(
+            ct.starts_with("text/plain"),
+            "unexpected content-type: {ct}"
+        );
     }
 
     #[test]

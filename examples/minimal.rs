@@ -1,7 +1,7 @@
 use std::net::SocketAddr;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use txwatch_config::{AlertRule, AppConfig, Network, WatchedContract};
+use txwatch_config::{AlertRule, AppConfig, Network, RuleEntry, WatchedContract};
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
@@ -26,7 +26,9 @@ async fn main() -> anyhow::Result<()> {
                         println!("\n[Received Webhook Alert]:\n{}", body);
                     }
                 }
-                let _ = socket.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK").await;
+                let _ = socket
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nOK")
+                    .await;
             });
         }
     });
@@ -39,12 +41,18 @@ async fn main() -> anyhow::Result<()> {
         http_pool_max_idle_per_host: None,
         http_tcp_keepalive_secs: None,
         http_connection_verbose: None,
+        http_user_agent: None,
         max_alerts_per_cycle: None,
+        webhook_timeout_seconds: None,
+        allow_internal_webhook_urls: None,
+        horizon_startup_check: false,
+        include_xdr_refs: false,
+        rule_templates: Default::default(),
         contracts: vec![WatchedContract {
             label: "Testnet Escrow Quickstart".into(),
             contract_id: "CDLZFC3SYJYDZT7K67VZ75HPJVIEUVNIXF47ZG2FB2RMQQVU2HHGCYSC".into(),
             network: Network::Testnet,
-            rules: vec![AlertRule::AnyTransaction],
+            rules: vec![RuleEntry::Inline(AlertRule::AnyTransaction)],
             webhook_url: format!("http://{}/webhook", addr),
             webhook_secret: None,
             webhook_headers: Default::default(),
@@ -59,6 +67,7 @@ async fn main() -> anyhow::Result<()> {
             webhook_tls_cert_pem: None,
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
+            include_xdr_refs: false,
             enabled: true,
             webhook_expected_status: None,
             horizon_timeout_secs: None,

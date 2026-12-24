@@ -387,6 +387,38 @@ jobs:
         # differ. Fix locally with `make docs` and commit the result.
         run: make docs-check
 
+  # ── Contract fixture drift (#702) ───────────────────────────────────────────
+  contract-fixtures:
+    name: Contract fixture determinism check
+    needs: [manifest]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-cargo-fixtures-${{ hashFiles('**/Cargo.lock') }}-${{ hashFiles('rust-toolchain*') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-fixtures-
+
+      - name: Verify fixture determinism
+        # Runs the fixture tests in read-only mode: they assert that the files
+        # already committed in tests/contracts/ are byte-identical to what
+        # generate_*_fixture() produces today.  Fails CI when the alert payload
+        # or rule wire format diverges from the committed golden files.
+        # To regenerate after an intentional schema change, run locally:
+        #   UPDATE_FIXTURES=1 cargo test -p txwatch-rules --test contract_fixtures
+        # and commit the updated fixtures.
+        run: cargo test --locked -p txwatch-rules --test contract_fixtures
+
   # ── MSRV Check ──────────────────────────────────────────────────────────────
   msrv:
     name: MSRV Check (Rust 1.75)

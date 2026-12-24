@@ -1,9 +1,7 @@
-use std::{
-    collections::BTreeSet,
-    fs,
-    path::PathBuf,
-    process::Command,
-};
+//! Schema generation tests: determinism, committed-snapshot drift detection,
+//! tagged rule variants, and feature-independence of the exported schema.
+
+use std::{collections::BTreeSet, fs, path::PathBuf, process::Command};
 
 use serde_json::{json, Value};
 use txwatch_config::{AlertRule, AppConfig, Network};
@@ -19,6 +17,19 @@ fn required_fields(value: &Value) -> BTreeSet<&str> {
         .iter()
         .map(|field| field.as_str().expect("required field should be a string"))
         .collect()
+}
+
+fn rule_variant(tag: &str) -> Value {
+    let schema = schema();
+    let rule = &schema["definitions"]["AlertRule"];
+    rule.get("oneOf")
+        .or_else(|| rule.get("anyOf"))
+        .and_then(Value::as_array)
+        .expect("rules should be described by tagged alternatives")
+        .iter()
+        .find(|variant| variant["properties"]["type"]["enum"] == json!([tag]))
+        .unwrap_or_else(|| panic!("missing schema for rule variant {tag}"))
+        .clone()
 }
 
 #[test]
@@ -48,11 +59,6 @@ fn schema_describes_required_config_fields_and_nested_contracts() {
         required_fields(contract),
         BTreeSet::from(["contract_id", "label", "network", "rules", "webhook_url"])
     );
-    assert_eq!(contract["properties"]["rules"]["type"], "array");
-    assert_eq!(
-        contract["properties"]["rules"]["items"]["$ref"],
-        "#/definitions/AlertRule"
-    );
 }
 
 #[test]
@@ -68,6 +74,8 @@ fn schema_preserves_optional_fields_defaults_and_skipped_fields() {
         schema["properties"]["horizon_startup_check"]["default"],
         false
     );
+    // #703: the XDR-reference knob is optional at both levels and defaults off.
+    assert_eq!(schema["properties"]["include_xdr_refs"]["default"], false);
 
     let contract = &schema["definitions"]["WatchedContract"];
     let properties = contract["properties"]
@@ -76,6 +84,8 @@ fn schema_preserves_optional_fields_defaults_and_skipped_fields() {
     assert!(!properties.contains_key("test_horizon_base_url"));
     assert!(properties.contains_key("horizon_url"));
     assert!(properties.contains_key("webhook_secret"));
+    assert!(properties.contains_key("include_xdr_refs"));
+    assert_eq!(properties["include_xdr_refs"]["default"], false);
     assert!(!required_fields(contract).contains("horizon_url"));
     assert!(!required_fields(contract).contains("webhook_secret"));
     assert_eq!(properties["enabled"]["default"], true);
@@ -153,14 +163,7 @@ fn schema_uses_serde_network_names() {
 
 #[test]
 fn schema_describes_tagged_rule_variants_and_their_required_parameters() {
-    let schema = schema();
-    let rule = &schema["definitions"]["AlertRule"];
-    let variants = rule
-        .get("oneOf")
-        .or_else(|| rule.get("anyOf"))
-        .and_then(Value::as_array)
-        .expect("rules should be described by tagged alternatives");
-    let cases = [
+    let cases: Vec<(Value, Vec<&str>)> = vec![
         (json!({"type": "AnyTransaction"}), vec!["type"]),
         (json!({"type": "TransactionFailed"}), vec!["type"]),
         (json!({"type": "InsufficientFunds"}), vec!["type"]),
@@ -190,6 +193,10 @@ fn schema_describes_tagged_rule_variants_and_their_required_parameters() {
             vec!["type", "source_account"],
         ),
         (
+            json!({"type": "MultiSigThreshold", "min_signers": 2}),
+            vec!["type", "min_signers"],
+        ),
+        (
             json!({"type": "TimeWindow", "hours_utc": "09:00-17:00"}),
             vec!["type", "hours_utc"],
         ),
@@ -198,16 +205,28 @@ fn schema_describes_tagged_rule_variants_and_their_required_parameters() {
             vec!["type", "from", "to"],
         ),
     ];
-    assert_eq!(variants.len(), cases.len());
 
-    for (input, required) in cases {
+    let schema = schema();
+    let rule = &schema["definitions"]["AlertRule"];
+    let variants = rule
+        .get("oneOf")
+        .or_else(|| rule.get("anyOf"))
+        .and_then(Value::as_array)
+        .expect("rules should be described by tagged alternatives");
+    assert_eq!(
+        variants.len(),
+        cases.len(),
+        "catalogue and schema variant counts must stay in lock-step"
+    );
+
+    for (input, required) in &cases {
         let tag = input["type"].as_str().expect("rule should have a type");
-        let variant = variants
-            .iter()
-            .find(|variant| variant["properties"]["type"]["enum"] == json!([tag]))
-            .unwrap_or_else(|| panic!("missing schema for {tag}"));
-        assert_eq!(required_fields(variant), required.into_iter().collect());
-        serde_json::from_value::<AlertRule>(input)
+        let variant = rule_variant(tag);
+        assert_eq!(
+            required_fields(&variant),
+            required.iter().copied().collect::<BTreeSet<_>>()
+        );
+        serde_json::from_value::<AlertRule>(input.clone())
             .expect("schema rule examples should deserialize");
     }
 }
@@ -286,25 +305,14 @@ fn export_schema_with_features(features: &[&str]) -> Vec<u8> {
 }
 
 /// Issue #733: the schema artifact must be byte-identical regardless of which
-/// optional/default features are enabled. Divergence here means a schema-related
-/// path is gated behind a feature flag; gate schema generation identically across
-/// features instead of conditionally compiling schema types.
-///
-/// Local experiment to confirm this check catches drift: temporarily wrap a
-/// schema-visible field (e.g. `cursor_file` on `AppConfig`) in
-/// `#[cfg(feature = "some-optional-feature")]` so it only appears under
-/// `--all-features`, then run `cargo test -p txwatch-config --test schema
-/// schema_is_byte_identical_across_feature_extremes`. The test must fail with a
-/// byte-diff; revert the change afterwards.
+/// optional/default features are enabled.
 #[test]
 fn schema_is_byte_identical_across_feature_extremes() {
     let minimal = export_schema_with_features(&[]);
     let full = export_schema_with_features(&["all"]);
     assert_eq!(
         minimal, full,
-        "Schema export diverged between --no-default-features and --all-features builds. \
-         Schema-related paths must be gated identically across features so `txwatch schema` \
-         output is deterministic regardless of build mode."
+        "Schema export diverged between --no-default-features and --all-features builds."
     );
 }
 
@@ -357,33 +365,26 @@ fn schema_documents_rule_templates_and_expansion_target_shape() {
         properties.contains_key("rule_templates"),
         "schema should document the top-level rule_templates map"
     );
-    assert!(
-        !required_fields(&schema).contains("rule_templates"),
-        "rule_templates should be optional"
-    );
+    assert!(!required_fields(&schema).contains("rule_templates"));
     assert_eq!(
-        schema["properties"]["rule_templates"]["type"],
-        "object",
+        schema["properties"]["rule_templates"]["type"], "object",
         "rule_templates should be a named map"
     );
     assert_eq!(
-        schema["properties"]["rule_templates"]["additionalProperties"]["$ref"],
+        schema["properties"]["rule_templates"]["additionalProperties"]["items"]["$ref"],
         "#/definitions/AlertRule",
-        "rule_templates values should be AlertRule definitions"
+        "rule_templates values should be arrays of AlertRule definitions"
     );
 
     let contract = &schema["definitions"]["WatchedContract"];
     let rules = &contract["properties"]["rules"];
-    assert_eq!(
-        rules["type"], "array",
-        "contract rules should remain an array of effective rules"
-    );
-    assert_eq!(
-        rules["items"]["$ref"], "#/definitions/AlertRule",
-        "contract rules should expand to AlertRule entries"
-    );
+    assert_eq!(rules["type"], "array");
+    let items = &rules["items"];
     assert!(
-        rules.get("description").is_some(),
-        "contract rules should document template reference expansion"
+        items.get("anyOf").is_some() || items.get("oneOf").is_some(),
+        "contract rules should accept template-name strings and inline rule tables"
     );
+    let serialized = serde_json::to_string(items).expect("items serialize");
+    assert!(serialized.contains("#/definitions/AlertRule"));
+    assert!(serialized.contains("\"string\""));
 }
