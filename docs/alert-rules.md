@@ -91,6 +91,7 @@ Matches when the Soroban `invoke_host_function` operation calls exactly `functio
 > **Case sensitivity:** `FunctionCalled` is **case-sensitive**: `function_name = "Withdraw"` never matches a transaction that calls `withdraw`. This is intentional, because Soroban function names are case-sensitive symbols and `Withdraw` and `withdraw` are different functions. `AdminFunctionCalled` is the exception: it is case-insensitive (names are lower-cased in validation and compared in lower case at runtime).
 
 > **Note:** This case-sensitivity asymmetry with `AdminFunctionCalled` is a deliberate design decision, not an oversight. `FunctionCalled` matches the exact symbol as written in the config, while `AdminFunctionCalled` normalises names to lowercase at validation time (in `AlertRule::validate()`). Do not assume a differently-cased `function_name` will match — it silently never fires.
+======
 
 ```toml
 [[contracts.rules]]
@@ -189,38 +190,131 @@ type           = "HighFee"
 threshold_xlm  = 1
 ```
 
-### `FunctionCallCount`
+### `SuccessRateThreshold`
 
-| Field           | Type   | Required | Description                                    |
-|-----------------|--------|----------|------------------------------------------------|
-| `function_name` | string | yes      | Exact function name (case-sensitive)          |
-| `min_count`     | u32    | yes      | Minimum number of matching invocations (> 0)   |
+| Field              | Type | Required | Description                                                              |
+|--------------------|------|----------|--------------------------------------------------------------------------|
+| `window_txs`       | u32  | yes      | Number of most recent transactions per contract to consider (> 0)        |
+| `min_success_ratio`| f64  | yes      | Minimum acceptable success ratio, strictly greater than 0 and at most 1  |
 
-Matches when the transaction invokes `function_name` at least `min_count` times — useful
-for rules that only matter on repeated calls (retry storms, batch sweeps).
+Validation bounds: `window_txs` must be greater than `0`, and `min_success_ratio` must
+satisfy `0 < min_success_ratio <= 1` (e.g. `0.95` = 95%). Values outside these bounds are
+rejected at config-validation time.
+
+Matches when the success rate over the contract's rolling window of the last `window_txs`
+transactions falls below `min_success_ratio`. The window is tracked per contract by the
+engine's `SuccessRateTracker` and updated on every observed transaction (successful or
+failed); the rule does not fire until the window is full, so a single early failure cannot
+trigger an alert. The tracker state is per contract and is forgotten when a contract is
+removed from the watch list.
+
+**Use case:** alert when a contract starts failing a meaningful share of its transactions,
+e.g. a Soroban contract whose invocations begin reverting.
 
 ```toml
 [[contracts.rules]]
-type          = "FunctionCallCount"
-function_name = "deposit"
-min_count     = 2
+type              = "SuccessRateThreshold"
+min_success_ratio = 0.95
+window_txs        = 100
+```
+
+### `FirstActivityAfterIdle`
+
+| Field        | Type | Required | Description                                              |
+|--------------|------|----------|----------------------------------------------------------|
+| `idle_hours` | u64  | yes      | Minimum idle duration in hours before activity fires (≥ 1) |
+
+Matches when a contract has had no observed transactions for at least `idle_hours` hours
+and a new transaction then arrives. The `idle_secs` field in the webhook payload contains
+the measured idle duration in seconds for context.
+
+**Use case:** watch escrow/vault contracts where silence is normal and the first activity
+after a long pause is the interesting event.
+
+**Startup behaviour:** idle duration is derived from poller state, so a contract with no
+prior observed transaction (e.g. the first poll after startup) never fires — there is no
+history to measure an idle period against. Only transactions observed after a previously
+seen transaction can trigger this rule.
+
+```toml
+[[contracts.rules]]
+type       = "FirstActivityAfterIdle"
+idle_hours = 24
 ```
 
 ### `LedgerSequenceRange`
 
-| Field  | Type | Required | Description                                       |
-|--------|------|----------|----------------------------------------------------|
-| `from` | u32  | yes      | Inclusive lower ledger sequence bound              |
-| `to`   | u32  | yes      | Inclusive upper ledger sequence bound (>= `from`)  |
+| Field  | Type | Required | Description                                              |
+|--------|------|----------|----------------------------------------------------------|
+| `from` | u32  | yes      | Inclusive lower bound of the ledger sequence range       |
+| `to`   | u32  | yes      | Inclusive upper bound of the ledger sequence range       |
 
-Matches when the transaction's ledger sequence falls inside `[from, to]`, inclusive on
-both ends. Transactions without a ledger sequence never match.
+Matches when the transaction's `ledger_sequence` falls within the inclusive range
+`from <= ledger_sequence <= to`. Both bounds are inclusive, so a transaction in ledger
+`from` or ledger `to` matches.
+
+**Validation:** `from` must be less than or equal to `to` (`from <= to`). A config where
+`from > to` is rejected at config-validation time with a clear error rather than silently
+never matching.
+
+**Null-ledger behaviour:** if Horizon omits `ledger_sequence` for a transaction (the field
+is absent or `null`), the rule **does not fire**. There is no fallback to the poller's
+current ledger or to any other field.
+
+**Use case:** monitor a planned protocol-upgrade ledger window — for example, alert on every
+transaction touching a contract while a network upgrade is being rolled out across a known
+range of ledgers.
 
 ```toml
 [[contracts.rules]]
 type = "LedgerSequenceRange"
-from = 1000
-to   = 2000
+from = 50000000
+to   = 50001000
+```
+
+Worked example — watch a contract during a planned protocol-upgrade window and page on any
+activity in that ledger range:
+
+```toml
+[[contracts]]
+id    = "my-contract"
+label = "my-contract"
+
+[[contracts.rules]]
+type = "LedgerSequenceRange"
+from = 50000000   # first ledger of the upgrade window
+to   = 50001000   # last ledger of the upgrade window
+```
+
+### `FunctionCallCount`
+
+| Field           | Type   | Required | Description                                              |
+|-----------------|--------|----------|----------------------------------------------------------|
+| `function_name` | string | yes      | Exact function name (case-sensitive) to count            |
+| `min_count`     | u32    | yes      | Minimum number of invocations in one transaction (≥ 1)   |
+
+Matches when a single transaction invokes `function_name` at least `min_count` times.
+Counting is **per transaction**, not per poll cycle: a transaction that calls the function
+three times counts as three, and separate transactions are never summed together.
+
+**Validation:** `min_count` must be ≥ 1. A value of `0` is rejected at config-validation
+time.
+
+**Batched webhook payloads:** when a transaction matches, the alert is produced once for
+that transaction (not once per invocation), and the payload's `function_name` is the
+matched function. If several rules match the same transaction, each fires an independent
+webhook call as usual.
+
+**Use case:** detect multi-op batching or loops in contract entry points — e.g. flag a
+transaction that calls `mint` three or more times. This is distinct from `FunctionCalled`,
+which fires on any single invocation, and from repeating a `FunctionCalled` rule, which
+still produces one alert per matching transaction rather than counting invocations.
+
+```toml
+[[contracts.rules]]
+type          = "FunctionCallCount"
+function_name = "mint"
+min_count     = 3
 ```
 
 ### `TimeWindow`
@@ -282,12 +376,30 @@ All matching rules fire; there is no short-circuit.
 
 ## Webhook payload fields
 
-<!-- BEGIN GENERATED: payload-fields (do not edit by hand; run `make docs`) -->
-<!-- END GENERATED: payload-fields -->
-
-> **Generated section:** the payload field table above is generated from the payload golden
-> fixtures by `make docs` and committed under `docs/generated/payload-fields.md`. Do not edit
-> it by hand — CI fails when the committed snippet differs from regenerated output.
+| Field                 | Type        | Always present | Description                              |
+|-----------------------|-------------|----------------|------------------------------------------|
+| `label`               | string      | yes            | Contract label from config               |
+| `contract_id`         | string      | yes            | Stellar C-address                        |
+| `network`             | string      | yes            | `mainnet` / `testnet` / `futurenet`      |
+| `rule_type`           | string      | yes            | Stable machine-readable rule variant (see [Stable rule_type values](#stable-rule_type-values)) |
+| `rule_triggered`      | string      | yes            | Human-readable rule description          |
+| `transaction_hash`    | string      | yes            | Stellar transaction hash                 |
+| `function_name`       | string/null | no             | First invoked Soroban function name if available; `null` indicates a non-Soroban transaction |
+| `function_names`      | [string]    | yes            | All invoked Soroban function names in the transaction (may contain multiple entries) |
+| `amount_xlm`          | u64/null    | no             | Transfer amount in XLM if available      |
+| `amount_stroops`      | u64/null    | no             | Transfer amount in stroops if available  |
+| `operation_count`     | u32/null    | no             | Total number of operations in the transaction |
+| `memo_type`           | string/null | no             | Transaction memo type: `"text"`, `"hash"`, `"id"`, `"return"`, or `"none"` |
+| `memo`                | string/null | no             | Transaction memo value                   |
+| `ledger_sequence`     | u32/null    | no             | Ledger sequence the transaction was included in |
+| `source_account`      | string/null | no             | The `G...` account that signed/submitted the transaction |
+| `tags`                | object/null | no             | Per-contract tags from config (string→string map) for routing/filtering; omitted entirely when unset |
+| `suppressed_since_last` | object/null | no | Counts of alerts suppressed (per-cycle cap or rule cooldown) per rule type since the previous delivered payload for the contract; attached only to the first payload delivered after a suppression gap and omitted at all other times |
+| `fee_charged_stroops` | u64/null    | no             | Fee charged for the transaction in stroops |
+| `timestamp`           | i64         | yes            | Unix timestamp (seconds) of transaction  |
+| `timestamp_iso`       | string      | yes            | ISO 8601 timestamp of the transaction    |
+| `horizon_link`        | string      | yes            | Direct link to transaction on Horizon    |
+| `explorer_link`       | string      | yes            | Stellar Expert explorer link for the transaction |
 
 > `horizon_link` and `explorer_link` are always present in every alert payload, even when `function_name` is `null` for a non-Soroban transaction.
 
@@ -310,23 +422,6 @@ compatibility with future networks.
 > **Canonical field list:** the root [`README.md`](../README.md#webhook-payload) "Webhook payload"
 > section is the single source of truth for the payload schema. The table above mirrors it; if the
 > two ever disagree, trust the README.
-
-### `result_code` and optional XDR reference fields (#703)
-
-Every payload carries `result_code`, the decoded Horizon transaction result code, as a
-nullable integer. Failing transactions report their failure code (for example `-7` for
-`txINSUFFICIENT_BALANCE`, which is also the signal behind the `InsufficientFunds` rule);
-successful transactions report their own code and transactions without `result_xdr`
-report `null`. Receivers can use this field for failure-taxonomy routing at zero size
-cost.
-
-Setting `include_xdr_refs = true` on a contract (or globally) additionally appends
-`envelope_xdr_ref` and `result_xdr_ref` carrying the raw base64 XDR Horizon supplied.
-The fields appear only when the knob is enabled and Horizon actually supplied the XDR.
-
-> **Payload size caution:** raw XDR is large. On high-frequency rules these fields
-> multiply payload size and webhook delivery cost; enable them only for forensic
-> receivers that need the full envelope.
 
 ## Rule catalogue (`txwatch list-rules`)
 
@@ -387,6 +482,14 @@ event: alert
 data: {"label":"my-contract","contract_id":"C...","rule_type":"LargeTransfer",...}
 ```
 
+When the stream is started with a signing secret, every `alert` envelope is wrapped as
+`{"idempotency_key":...,"data":<payload string>,"signature":"sha256=<hmac>","signed_fields":[...]}`;
+`signature` is the HMAC-SHA256 (same scheme and secret semantics as webhook signatures)
+over the serialized unsigned envelope, and `signed_fields` lists the covered keys. Without
+a signing secret the envelope carries only `idempotency_key` and `data`, and the payload
+carries a `suppressed_since_last` object on the first delivery after suppressed alerts
+(see [Webhook payload fields](#webhook-payload-fields)).
+
 ### `delivery:success` / `delivery:failed`
 
 Emitted after the webhook delivery for an alert completes. Both events carry a
@@ -400,6 +503,7 @@ and `rule_type` so consumers can correlate the delivery with the originating `al
 | `rule_type`       | string | Stable rule variant that produced the alert (see above)        |
 | `attempts`        | u32    | Number of delivery attempts made (including retries)           |
 | `error`           | string/null | Failure reason; `null` on success                         |
+| `suppressed_since_last` | object/null | Counts of alerts suppressed per rule type since the previous delivered payload; present only on the first delivery event after a suppression gap |
 
 ```
 event: delivery:success

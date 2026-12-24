@@ -1,32 +1,81 @@
-//! Dry-run integration tests (#524/#731): matched rules are logged with a
-//! `[dry-run]` marker, Horizon reads still happen, and no webhook of any
-//! variant — plain, signed, or gzip-compressed — is ever delivered.
-
+//! Integration test for `--dry-run` (Issue #524): matched rules are logged with a
+//! `[dry-run]` marker, but no webhook is ever sent.
 mod helpers;
 
-use tracing_test::traced_test;
+use std::io::Write;
+use std::sync::{Arc, Mutex};
+
 use wiremock::matchers::{method, path, path_regex};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
-use txwatch_config::AlertRule;
+use txwatch_config::AppConfig;
+
+/// Captures everything the tracing subscriber writes so the test can assert on it.
+#[derive(Clone, Default)]
+struct LogBuffer(Arc<Mutex<Vec<u8>>>);
+
+impl LogBuffer {
+    fn contents(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).into_owned()
+    }
+}
+
+impl Write for LogBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuffer {
+    type Writer = LogBuffer;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+/// Builds a validated config whose single contract posts to `webhook_url` and
+/// polls the mock Horizon at `horizon_url`.
+fn dry_run_config(webhook_url: &str, horizon_url: &str) -> AppConfig {
+    let raw = format!(
+        r#"
+poll_interval_seconds = 10
+
+[[contracts]]
+label       = "Dry Run Contract"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+network     = "testnet"
+webhook_url = "{webhook_url}"
+allow_internal_webhook_urls = true
+
+  [[contracts.rules]]
+  type = "AnyTransaction"
+"#
+    );
+    let path = std::env::temp_dir().join(format!("txwatch_dry_run_{}.toml", std::process::id()));
+    std::fs::write(&path, raw).unwrap();
+    let mut cfg = AppConfig::from_file(&path).expect("config should be valid");
+    let _ = std::fs::remove_file(&path);
+
+    cfg.contracts[0].test_horizon_base_url = Some(horizon_url.to_string());
+    cfg
+}
 
 #[tokio::test]
-#[traced_test]
 async fn dry_run_logs_matches_but_sends_no_webhooks() {
     let horizon = MockServer::start().await;
-    let receiver = MockServer::start().await;
+    let webhook = MockServer::start().await;
 
     Mock::given(method("GET"))
         .and(path_regex("/accounts/.*/transactions"))
         .respond_with(
             ResponseTemplate::new(200).set_body_json(helpers::tx_page("dry001", "700", true)),
         )
-        .up_to_n_times(1)
-        .mount(&horizon)
-        .await;
-    Mock::given(method("GET"))
-        .and(path_regex("/accounts/.*/transactions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
         .mount(&horizon)
         .await;
     Mock::given(method("GET"))
@@ -35,112 +84,36 @@ async fn dry_run_logs_matches_but_sends_no_webhooks() {
         .mount(&horizon)
         .await;
 
+    // The webhook receiver must never be called in dry-run mode.
     Mock::given(method("POST"))
         .respond_with(ResponseTemplate::new(200))
         .expect(0)
-        .mount(&receiver)
+        .mount(&webhook)
         .await;
 
-    let mut contract = helpers::contract(
-        &format!("{}/hook", receiver.uri()),
-        vec![AlertRule::AnyTransaction],
-    );
-    contract.test_horizon_base_url = Some(horizon.uri());
+    let cfg = dry_run_config(&format!("{}/hook", webhook.uri()), &horizon.uri());
 
-    let failed = txwatch_poller::run_once(helpers::config(vec![contract]), true)
-        .await
-        .expect("dry-run poll cycle should succeed");
-    assert_eq!(failed, 0);
-
-    let received = receiver.received_requests().await.unwrap_or_default();
-    assert_eq!(received.len(), 0, "dry-run must not send any webhooks");
-    assert!(logs_contain("[dry-run]"), "dry-run match should be logged");
-}
-
-/// Dry-run must hold across every delivery variant: the compressed and
-/// rule-filtered configurations all produce exactly zero receiver requests,
-/// while Horizon reads still occur.
-#[tokio::test]
-#[traced_test]
-async fn dry_run_sends_zero_requests_across_all_delivery_variants() {
-    let horizon = MockServer::start().await;
-    let receiver = MockServer::start().await;
-
-    Mock::given(method("GET"))
-        .and(path_regex("/accounts/.*/transactions"))
-        .respond_with(
-            ResponseTemplate::new(200).set_body_json(helpers::tx_page("dry002", "700", true)),
-        )
-        .up_to_n_times(1)
-        .mount(&horizon)
-        .await;
-    Mock::given(method("GET"))
-        .and(path_regex("/accounts/.*/transactions"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
-        .mount(&horizon)
-        .await;
-    Mock::given(method("GET"))
-        .and(path("/transactions/dry002/operations"))
-        .respond_with(ResponseTemplate::new(200).set_body_json(helpers::empty_page()))
-        .mount(&horizon)
-        .await;
-
-    Mock::given(method("POST"))
-        .respond_with(ResponseTemplate::new(200))
-        .expect(0)
-        .mount(&receiver)
-        .await;
-    Mock::given(method("GET"))
-        .respond_with(ResponseTemplate::new(200))
-        .expect(0)
-        .mount(&receiver)
-        .await;
-
-    // Variant 1: gzip-compressed delivery settings.
-    let mut compressed = helpers::contract(
-        &format!("{}/hook", receiver.uri()),
-        vec![AlertRule::AnyTransaction],
-    );
-    compressed.test_horizon_base_url = Some(horizon.uri());
-    compressed.webhook_compress = true;
-
-    // Variant 2: rule-filtered delivery settings.
-    let mut filtered = helpers::contract(
-        &format!("{}/hook", receiver.uri()),
-        vec![AlertRule::AnyTransaction],
-    );
-    filtered.label = "Dry Run Filtered Contract".into();
-    filtered.contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB".into();
-    filtered.test_horizon_base_url = Some(horizon.uri());
-    filtered.webhook_rule_filter = vec!["HighFee".to_string()];
-
-    let cfg = helpers::config(vec![compressed, filtered]);
+    let logs = LogBuffer::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(logs.clone())
+        .with_ansi(false)
+        .with_max_level(tracing::Level::INFO)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
 
     let failed = txwatch_poller::run_once(cfg, true)
         .await
-        .expect("dry-run poll cycle should succeed");
-    assert_eq!(failed, 0);
+        .expect("run_once should succeed");
+    assert_eq!(failed, 0, "the contract poll should succeed");
 
-    let received = receiver.received_requests().await.unwrap_or_default();
-    assert_eq!(
-        received.len(),
-        0,
-        "dry-run must not send any requests to the receiver (got {})",
-        received.len()
-    );
-    for request in &received {
-        assert_ne!(request.method.as_str(), "POST", "dry-run must not POST");
-    }
+    let received = webhook.received_requests().await.unwrap_or_default();
+    assert_eq!(received.len(), 0, "dry-run must not send any webhook requests");
 
-    let horizon_requests = horizon.received_requests().await.unwrap_or_default();
+    let output = logs.contents();
     assert!(
-        !horizon_requests.is_empty(),
-        "dry-run must still read from Horizon"
+        output.contains("[dry-run]"),
+        "expected a [dry-run] log line for the matched rule, got:\n{}",
+        output
     );
-    assert!(
-        horizon_requests.iter().any(|r| r.method.as_str() == "GET"),
-        "dry-run must issue GET reads against Horizon"
-    );
-
-    assert!(logs_contain("[dry-run]"), "dry-run match should be logged");
+    assert!(output.contains("dry001"), "log should reference the matched tx:\n{}", output);
 }

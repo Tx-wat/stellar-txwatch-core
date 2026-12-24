@@ -212,6 +212,26 @@ RUST_LOG=debug cargo run -p txwatch -- --config config/my-config.toml watch
 cargo test --workspace
 ```
 
+### Makefile targets
+
+The `Makefile` wraps the same commands CI runs so you can reproduce checks
+locally with one command. Run `make help` to list every target with a one-line
+description.
+
+| Target | What it does |
+|--------|--------------|
+| `make help` | Print all targets with one-line descriptions |
+| `make schema` | Regenerate `config/schema.json` from the config types |
+| `make docs` | Regenerate the alert-rule tables and payload field lists |
+| `make docs-check` | Verify committed docs snippets match regenerated output (CI parity) |
+| `make fixtures-check` | Verify payload golden fixtures match the current payload shape |
+| `make lint-all` | `cargo fmt --check` plus `cargo clippy` with all features and no features |
+| `make test-all` | `cargo test` mirroring the CI feature flags |
+
+Each target is a thin wrapper around the underlying tool and exits with that
+tool's status, so a non-zero exit means the same failure CI would report.
+=======
+
 This runs all tests across all crates. For testing a specific crate:
 
 ```bash
@@ -230,6 +250,13 @@ If you change configuration fields, Serde attributes, or schema descriptions,
 regenerate this file from the repository root:
 
 ```bash
+make schema
+```
+
+`make schema` runs the export example below and formats the output, producing
+byte-stable JSON across repeated runs:
+
+```bash
 cargo run --locked --quiet -p txwatch-config --example export_schema > config/schema.json
 ```
 
@@ -243,8 +270,11 @@ cargo test --locked -p txwatch-config --test schema
 ```
 
 CI runs these tests in the `config-schema` job. The snapshot test fails if the
-generated schema differs from `config/schema.json`. Review the schema changes and
-include the regenerated file in your pull request.
+generated schema differs from `config/schema.json`. The same job also builds the
+CLI, runs `txwatch schema`, and diffs the output against the committed
+`config/schema.json`; any drift fails CI with the diff and a hint to run
+`make schema`. Review the schema changes and include the regenerated file in
+your pull request.
 
 Run the command tests when the CLI builds:
 
@@ -277,6 +307,59 @@ If `make docs-check` fails, run `make docs` and commit the updated files
 together with your change. CI fails on drift between the committed snippets and
 the regenerated output.
 
+## Fuzzing
+
+Fuzz targets live under `fuzz/` and are driven by
+[`.github/workflows/fuzz.yml`](.github/workflows/fuzz.yml). The workflow runs in
+two modes:
+
+- **Pull requests:** a short smoke run of every committed target (small
+  `-runs` budget) so regressions are caught before merge.
+- **Scheduled (weekly):** a longer run of every committed target, with crash
+  inputs uploaded as artifacts.
+
+### Running fuzz targets locally
+
+Install [`cargo-fuzz`](https://github.com/rust-fuzz/cargo-fuzz) once:
+
+```bash
+cargo install cargo-fuzz --locked
+```
+
+Then run a target from the repository root (for example `from_horizon`):
+
+```bash
+cargo +nightly fuzz run from_horizon -- -runs=10000
+```
+
+Use a small `-runs` budget for a quick smoke check and a larger one for a
+soak run. Any crash input is written to `fuzz/artifacts/<target>/`; reproduce
+it with:
+
+```bash
+cargo +nightly fuzz run from_horizon fuzz/artifacts/from_horizon/<crash-file>
+```
+
+### Artifacts and retention
+
+When a fuzz job fails, the workflow uploads the corpus and crash inputs from
+`fuzz/artifacts/` (and the generated corpus under `fuzz/corpus/`) as a workflow
+artifact named `fuzz-artifacts-<target>`. Artifacts are retained for **30
+days**; download them from the failed run's *Summary → Artifacts* section. The
+job summary also prints the exact reproducing command for each crash so you can
+copy it straight into a terminal.
+
+### Adding a new fuzz target
+
+1. Add the target under `fuzz/fuzz_targets/<name>.rs` and register it in
+   `fuzz/Cargo.toml` (`[[bin]]` with `name = "<name>"` and
+   `path = "fuzz_targets/<name>.rs"`).
+2. Commit the target. The workflow enumerates every target in `fuzz/Cargo.toml`
+   automatically, so scheduled and PR runs pick it up with no workflow edits.
+3. The job summary lists each target with its executed iteration count; confirm
+   your new target appears there on the next run.
+4. Run the target locally with a small `-runs` budget before opening the PR.
+
 ## Dependency checks
 
 CI runs [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) on every pull
@@ -288,6 +371,30 @@ when you add or update dependencies:
 cargo install cargo-deny --locked   # once
 cargo deny check
 ```
+
+## Public API compatibility (cargo-semver-checks)
+
+CI runs [cargo-semver-checks](https://github.com/obi1kenobi/cargo-semver-checks)
+on `main` and on tags. The job compares the public API surface of the workspace
+crates against the latest tagged release and publishes a report artifact.
+
+Breaking changes to public items (for example `AlertPayload`, `dispatch_alerts`,
+or `CursorMap`) fail the job. If a breaking change is intentional, add the
+`breaking-approved` label to the pull request; the job is then allowed to pass
+and the change is documented in the release notes.
+
+To dry-run the check locally before opening a PR:
+
+```bash
+cargo install cargo-semver-checks --locked   # once
+git fetch --tags
+cargo semver-checks check-release --baseline-rev "$(git describe --tags --abbrev=0)"
+```
+
+If the command reports a breaking change you did not intend, adjust the public
+API (or add a new item instead of changing an existing one). If the break is
+intended, label the PR `breaking-approved` and explain the migration path in the
+PR description.
 
 ## Adding Tests
 
@@ -491,63 +598,52 @@ Copy this into your PR description and tick each item:
 
 ---
 
-## Cross-repo contract fixtures (#702)
+## Poller Module Ownership
 
-`tests/contracts/` holds two machine-checked fixture files that form a shared
-schema contract between this repo and the sibling
-[stellar-txwatch-web](https://github.com/Tx-wat/stellar-txwatch-web) dashboard:
+The `txwatch-poller` crate is split across several files with clear ownership boundaries
+to prevent merge conflicts and duplicated implementations (Issue #717).
 
-| File | Description |
-|------|-------------|
-| `tests/contracts/payload-v1.json` | Golden `AlertPayload` JSON for the representative rule set |
-| `tests/contracts/rules-v1.toml` | Canonical TOML for every `AlertRule` variant in catalogue order |
+| File | Responsibility | Review Owner |
+|------|-----------------|--------------|
+| `lib.rs` | Core polling orchestration, main `run_poll` loop, error handling | @chriz-cloud |
+| `poller.rs` | Contract polling logic, Horizon API calls, transaction emission | @chriz-cloud |
+| `cursor.rs` | Cursor persistence, `CursorMap` semantics, ledger tracking | @chriz-cloud |
+| `counters.rs` | Failure reason counters, metric recording | @chriz-cloud |
+| `metrics.rs` | Prometheus histogram/gauge registration, metric exports | @chriz-cloud |
+| `horizon.rs` | Horizon HTTP client, response parsing, error classification | @chriz-cloud |
+| `enrichment.rs` | Transaction enrichment (contract type, amounts), payload building | @chriz-cloud |
 
-### How CI uses them
+### Key responsibilities
 
-The `contract-fixtures` CI job runs:
+- **Single source of truth:** Each type (e.g., `CursorMap`, `run_poll_contract`) is defined in exactly one file and exported from one module to prevent duplication.
+- **Dispatch orchestration:** The polling loop in `lib.rs` dispatches to `poller.rs` for contract work, which calls `cursor.rs` for state updates.
+- **Cursor state:** Only `cursor.rs` reads/writes the cursor file or manages `CursorMap` semantics. No other module creates or updates cursors.
 
-```bash
-cargo test --locked -p txwatch-rules --test contract_fixtures
-```
+### Pre-PR self-check
 
-This asserts byte-identity between the committed files and what the
-`generate_*_fixture()` helpers in `crates/rules/tests/contract_fixtures.rs`
-produce today. The job fails when the alert payload or rule wire format
-diverges without a fixture update.
-
-### When to update the fixtures
-
-Regenerate after any **intentional** schema change (new payload field, renamed
-rule variant, changed TOML structure):
+Before opening a pull request, assert that your changes follow the ownership map:
 
 ```bash
-UPDATE_FIXTURES=1 cargo test -p txwatch-rules --test contract_fixtures
+# Check that run_poll_contract is defined only once:
+grep -r "fn run_poll_contract" crates/poller/src/
+
+# Check that CursorMap is defined only once:
+grep -r "pub struct CursorMap\|type CursorMap" crates/poller/src/
+
+# Check that cursor file I/O is in cursor.rs:
+grep -r "fs::read\|fs::write" crates/poller/src/ | grep -v "cursor.rs"
+
+# If the last command returns matches, the ownership is violated.
 ```
 
-Inspect the diff, then commit both the code change and the updated fixtures in
-the same PR. Never update fixtures without a corresponding code change.
+---
 
-### Cross-repo consumption (stellar-txwatch-web)
+## Checklist: Poller module changes
 
-The web dashboard uses the fixture files to keep its own Zod schemas in sync
-with this repo without a cross-repo build dependency:
+Before submitting a pull request that modifies `txwatch-poller`:
 
-1. The dashboard test suite fetches (or checks out) this repo's
-   `tests/contracts/payload-v1.json` as a step in its CI workflow.
-2. Each field in the JSON fixture is asserted to be accepted by the
-   dashboard's `AlertPayloadSchema` Zod schema.
-3. Any field that is present in the fixture but absent from the Zod schema
-   causes the dashboard CI to fail, surfacing drift immediately.
-
-**Workflow for adding a new payload field:**
-
-1. Add the field to `AlertPayload` in `crates/rules/src/lib.rs`.
-2. Regenerate the fixtures (`UPDATE_FIXTURES=1 cargo test …`).
-3. Open a PR in this repo that includes both the code and fixture changes.
-4. After merging, open a corresponding PR in `stellar-txwatch-web` to extend
-   `AlertPayloadSchema` with the new field, referencing this PR.
-5. The dashboard CI will not pass until the Zod schema covers every field in
-   the updated fixture.
-
-This one-directional flow keeps the fixture as the single source of truth for
-the payload wire format and prevents silent drift between the two repos.
+- [ ] Only one file defines `CursorMap` (should be `cursor.rs`)
+- [ ] Only one file defines `run_poll_contract` (should be `lib.rs`)
+- [ ] Only `cursor.rs` performs cursor file I/O (`fs::read`, `fs::write`)
+- [ ] All new types and functions are assigned to the correct file per the ownership table
+- [ ] No duplicated cursor-state logic or polling orchestration code

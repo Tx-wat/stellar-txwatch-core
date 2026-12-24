@@ -35,6 +35,7 @@ async fn main() -> anyhow::Result<()> {
 
     // In-memory config for a testnet contract
     let config = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 10,
         cursor_file: None,
         http_pool_max_idle_per_host: None,
@@ -68,8 +69,23 @@ async fn main() -> anyhow::Result<()> {
             webhook_compress: false,
             include_xdr_refs: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: None,
+            horizon_url: None,
+            max_alerts_per_cycle: None,
+            webhook_timeout_seconds: None,
+            // The echo receiver runs on 127.0.0.1.
+            allow_internal_webhook_urls: Some(true),
+            tags: None,
+            tls: None,
+            webhook_tls_cert_pem: None,
+            webhook_compress: false,
         }],
+        http_user_agent: None,
+        webhook_timeout_seconds: None,
+        allow_internal_webhook_urls: None,
+        horizon_startup_check: false,
     };
 
     println!("Running single poll cycle against Stellar Testnet...");

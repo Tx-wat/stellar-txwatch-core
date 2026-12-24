@@ -9,6 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Optional loopback HTTP checks for metrics and SSE endpoints in `txwatch healthcheck` (#697)
+- DNS-pinned webhook clients and strict control-character validation for custom headers (#700)
+- Source excerpts and caret locations for span-bearing TOML configuration errors (#701)
 - JSON Schema export with `txwatch schema` and a CI check for configuration schema drift (#522)
 - Typed Horizon URL builder: every transactions/operations request — first page and continuation alike — flows through one canonical builder with an identical, canonically ordered parameter set (#704)
 - `result_code` in every alert payload: the decoded Horizon transaction result code, nullable, enabling failure-taxonomy routing without re-fetching Horizon (#703)
@@ -29,12 +32,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Extracted poll-cycle task dispatch and cursor/state merging behind testable helpers (#698)
 - Webhook delivery now applies the SSRF guard and mTLS/pinned-cert settings to all outbound requests
 - Cursor state is persisted so polling resumes from the last processed ledger on restart
 
 ### Fixed
 
 - Cursor-save failures are now escalated rather than silently ignored, preventing unnoticed polling gaps
+- Observed Horizon request rates are tracked and warned on, with fan-out-adjusted startup estimates and per-interval summary counts (#705)
+- TimeWindow rules evaluate against the transaction timestamp instead of the wall clock (#706)
+- Missing environment variables for webhook headers now produce an error that names the variable (#708)
 
 ## [0.1.0] - 2025-01-01
 

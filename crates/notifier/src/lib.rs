@@ -9,18 +9,20 @@ use flate2::write::GzEncoder;
 use flate2::Compression;
 use hex;
 use hmac::{Hmac, Mac};
-use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Certificate, Client, Identity};
-use serde::Serialize;
 use sha2::Sha256;
-use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::io::Write;
+use std::net::SocketAddr;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 #[cfg(feature = "metrics")]
 use std::time::Instant;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::oneshot;
 use tracing::{debug, error, info, span, warn, Level};
+use serde::Serialize;
+use std::collections::{BTreeMap, HashMap};
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use txwatch_config::{ContractType, Network, TlsConfig};
 use txwatch_rules::AlertPayload;
 
@@ -46,33 +48,71 @@ fn observe_webhook_latency(elapsed: Duration) {
     webhook_latency_histogram().observe(elapsed.as_secs_f64() * 1_000.0);
 }
 
-/// Batched webhook body sent when `batch_alerts_per_tx` is enabled (Issue #557).
+/// Batched webhook body sent when `batch_alerts_per_tx` is enabled (Issues #557, #707).
 ///
 /// When several rules fire on the same transaction, a single POST is sent whose
 /// body contains a `rules_triggered` array of the individual rule payloads.
+/// Routing metadata is echoed at the top level so receivers can route a batch
+/// without parsing every member: `contract_id`, `network`, optional `tags`,
+/// `rule_names` (member `rule_triggered` values in member order), and
+/// `rule_count`.
 #[derive(Debug, Clone, Serialize)]
 pub struct BatchedAlertPayload {
     /// Transaction hash shared by every payload in `rules_triggered`.
     pub transaction_hash: String,
+    /// Contract id shared by every payload in `rules_triggered`.
+    pub contract_id: String,
+    /// Network shared by every payload in `rules_triggered`.
+    pub network: Network,
     /// Number of rules that fired on this transaction.
     pub rule_count: usize,
+    /// Per-contract tags, copied from the first member. Omitted when absent.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tags: Option<HashMap<String, String>>,
+    /// Human-readable rule names in member order. Omitted when empty.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rule_names: Vec<String>,
     /// The individual per-rule payloads.
     pub rules_triggered: Vec<AlertPayload>,
+    /// Counts of alerts suppressed since the last delivered payload, merged
+    /// from the per-rule payloads. Omitted when no rule carried an annotation
+    /// (Issue #745).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suppressed_since_last: Option<BTreeMap<String, u64>>,
 }
 
 impl BatchedAlertPayload {
     /// Build a batch from payloads that all share the same transaction hash.
     fn from_payloads(transaction_hash: String, rules_triggered: Vec<AlertPayload>) -> Self {
+        let first = rules_triggered
+            .first()
+            .expect("batches always contain at least one payload");
+        let rule_names = rules_triggered
+            .iter()
+            .map(|payload| payload.rule_triggered.clone())
+            .collect();
         Self {
             transaction_hash,
+            contract_id: first.contract_id.clone(),
+            network: first.network.clone(),
             rule_count: rules_triggered.len(),
+            tags: first.tags.clone(),
+            rule_names,
             rules_triggered,
+            suppressed_since_last,
         }
     }
 }
 
 /// Group `AlertPayload`s by `transaction_hash`, preserving first-seen order of
 /// transactions and of rules within each transaction (Issue #557).
+///
+/// Deterministic ordering (Issue #648): transactions appear in the order their
+/// hash is first seen in `payloads`, and within each transaction the rule
+/// payloads appear in the order they were first seen in `payloads`. This is the
+/// same order in which non-batched dispatch sends the individual POSTs, so
+/// batched and per-rule delivery carry identical member payloads in identical
+/// order.
 pub fn group_by_transaction(payloads: &[AlertPayload]) -> Vec<BatchedAlertPayload> {
     let mut order: Vec<String> = Vec::new();
     let mut groups: BTreeMap<String, Vec<AlertPayload>> = BTreeMap::new();
@@ -101,27 +141,67 @@ pub fn group_by_transaction(payloads: &[AlertPayload]) -> Vec<BatchedAlertPayloa
 ///
 /// Returns one [`DeliveryResult`] per POST that was sent.
 pub async fn dispatch_alerts(
-    client: &Client,
-    url: &str,
-    payloads: &[AlertPayload],
-    secret: Option<&str>,
+    client:              &Client,
+    url:                 &str,
+    payloads:            &[AlertPayload],
+    secret:              Option<&str>,
     batch_alerts_per_tx: bool,
-    shutdown: oneshot::Receiver<()>,
+    shutdown:            oneshot::Receiver<()>,
+) -> Vec<Result<DeliveryResult>> {
+    dispatch_alerts_with_cycle_id(
+        client,
+        url,
+        payloads,
+        secret,
+        batch_alerts_per_tx,
+        None,
+        shutdown,
+    )
+    .await
+}
+
+/// Like [`dispatch_alerts`], but attaches an optional poll-cycle correlation id
+/// (Issue #660) to every POST sent by this dispatch.
+pub async fn dispatch_alerts_with_cycle_id(
+    client:              &Client,
+    url:                 &str,
+    payloads:            &[AlertPayload],
+    secret:              Option<&str>,
+    batch_alerts_per_tx: bool,
+    cycle_id:            Option<&str>,
+    shutdown:            oneshot::Receiver<()>,
 ) -> Vec<Result<DeliveryResult>> {
     if batch_alerts_per_tx {
         let batches = group_by_transaction(payloads);
         let mut results = Vec::with_capacity(batches.len());
         for batch in &batches {
             results.push(
-                send_batched_webhook(client, url, batch, secret, shutdown_reset(&shutdown)).await,
+                send_batched_webhook_with_cycle_id(
+                    client,
+                    url,
+                    batch,
+                    secret,
+                    cycle_id,
+                    shutdown_reset(&shutdown),
+                )
+                .await,
             );
         }
         results
     } else {
         let mut results = Vec::with_capacity(payloads.len());
         for payload in payloads {
-            results
-                .push(send_webhook(client, url, payload, secret, shutdown_reset(&shutdown)).await);
+            results.push(
+                send_webhook_with_cycle_id(
+                    client,
+                    url,
+                    payload,
+                    secret,
+                    cycle_id,
+                    shutdown_reset(&shutdown),
+                )
+                .await,
+            );
         }
         results
     }
@@ -157,6 +237,50 @@ pub async fn read_response_body_capped(mut resp: reqwest::Response) -> String {
 /// Backoff base for webhook retries: attempt `n` waits `RETRY_BASE_DELAY * 2^n`.
 const RETRY_BASE_DELAY: Duration = Duration::from_secs(1);
 
+/// Default maximum delay (in seconds) honoured from a receiver's `Retry-After`
+/// header before clamping (Issue #635).
+pub const DEFAULT_MAX_RETRY_AFTER_SECS: u64 = 300;
+
+/// Build the deterministic, transaction-scoped `X-TxWatch-Idempotency-Key`
+/// value for a [`BatchedAlertPayload`] (Issue #629).
+///
+/// Format: `{contract_id}:{transaction_hash}:batch[{rule_count}:{rules_hash}]`
+/// where `rules_hash` is the first 12 lowercase hex characters of the SHA-256
+/// digest over the deterministically sorted, NUL-separated member `rule_type`
+/// values.
+///
+/// Properties:
+/// - Distinct from every single-rule key (`{contract_id}:{tx_hash}:{rule_type}`).
+/// - Retrying the same batch always yields the identical key.
+/// - Reordering the same set of rules yields the same key.
+/// - Different rule sets of the same size on the same transaction yield
+///   distinct keys.
+pub fn batch_idempotency_key(batch: &BatchedAlertPayload) -> String {
+    use sha2::Digest;
+
+    let mut rule_types: Vec<&str> = batch
+        .rules_triggered
+        .iter()
+        .map(|payload| payload.rule_type.as_str())
+        .collect();
+    rule_types.sort_unstable();
+
+    let mut hasher = Sha256::new();
+    for (idx, rule_type) in rule_types.iter().enumerate() {
+        if idx > 0 {
+            hasher.update(b"\0");
+        }
+        hasher.update(rule_type.as_bytes());
+    }
+    let digest = hasher.finalize();
+    let short_hash = &hex::encode(digest)[..12];
+
+    format!(
+        "{}:{}:batch[{}:{}]",
+        batch.contract_id, batch.transaction_hash, batch.rule_count, short_hash
+    )
+}
+
 /// Maximum number of per-attempt deltas emitted in the terminal failure log
 /// (Issue #736). Keeps the structured `attempt_deltas_ms` field bounded so log
 /// ingestion pipelines never see an unbounded array.
@@ -165,6 +289,211 @@ pub const MAX_ATTEMPT_DELTAS_LOGGED: usize = 16;
 /// Maximum number of honoured `Retry-After` values emitted in the terminal
 /// failure log (Issue #736).
 pub const MAX_RETRY_AFTER_LOGGED: usize = 16;
+
+/// Default maximum size (in bytes) of the dead-letter JSONL file before it is
+/// rotated (Issue #634). 10 MiB.
+pub const DEFAULT_DEAD_LETTER_MAX_BYTES: u64 = 10 * 1024 * 1024;
+
+/// Configuration for the dead-letter file that records permanently failed
+/// webhook deliveries (Issue #634).
+///
+/// The dead-letter file is disabled by default (`file: None`). When enabled,
+/// every delivery that exhausts [`MAX_RETRIES`] appends one JSONL line
+/// containing the full payload, the target URL, the contract id, the ISO-8601
+/// timestamp of the first attempt, the number of attempts made and the last
+/// error message.
+#[derive(Debug, Clone, Default)]
+pub struct DeadLetterConfig {
+    /// Path of the JSONL dead-letter file. `None` disables dead-lettering.
+    pub file: Option<PathBuf>,
+    /// Maximum size in bytes before the file is rotated. Defaults to
+    /// [`DEFAULT_DEAD_LETTER_MAX_BYTES`].
+    pub max_bytes: u64,
+}
+
+impl DeadLetterConfig {
+    /// Create a disabled dead-letter configuration.
+    pub fn disabled() -> Self {
+        Self::default()
+    }
+
+    /// Create an enabled dead-letter configuration for `path` with the default
+    /// maximum size.
+    pub fn new(path: impl Into<PathBuf>) -> Self {
+        Self {
+            file: Some(path.into()),
+            max_bytes: DEFAULT_DEAD_LETTER_MAX_BYTES,
+        }
+    }
+
+    /// Override the maximum file size before rotation.
+    pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
+        self.max_bytes = max_bytes;
+        self
+    }
+
+    /// Returns `true` when dead-lettering is enabled.
+    pub fn is_enabled(&self) -> bool {
+        self.file.is_some()
+    }
+}
+
+/// One dead-letter record, serialized as a single JSONL line (Issue #634).
+#[derive(Debug, Clone, Serialize, serde::Deserialize)]
+pub struct DeadLetterRecord {
+    /// The full alert payload that could not be delivered.
+    pub payload: AlertPayload,
+    /// The webhook URL the delivery was attempted against.
+    pub url: String,
+    /// The contract id the payload belongs to.
+    pub contract_id: String,
+    /// ISO-8601 UTC timestamp of the first delivery attempt.
+    pub first_attempt_iso: String,
+    /// Number of attempts made before giving up.
+    pub attempts: u32,
+    /// The last error message observed.
+    pub last_error: String,
+}
+
+/// Append one dead-letter record to `config.file`, rotating the file first if
+/// appending would exceed `config.max_bytes` (Issue #634).
+///
+/// Rotation renames the current file to `<file>.1` (replacing any previous
+/// rotated file) and logs a warning. The parent directory is created if it
+/// does not exist. Returns `Ok(())` when dead-lettering is disabled.
+pub fn append_dead_letter(config: &DeadLetterConfig, record: &DeadLetterRecord) -> Result<()> {
+    let Some(path) = config.file.as_deref() else {
+        return Ok(());
+    };
+
+    let mut line = serde_json::to_string(record)?;
+    line.push('\n');
+
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                anyhow!("cannot create dead-letter directory '{}': {}", parent.display(), e)
+            })?;
+        }
+    }
+
+    let current_len = fs::metadata(path).map(|m| m.len()).unwrap_or(0);
+    let max_bytes = if config.max_bytes == 0 {
+        DEFAULT_DEAD_LETTER_MAX_BYTES
+    } else {
+        config.max_bytes
+    };
+    if current_len > 0 && current_len.saturating_add(line.len() as u64) > max_bytes {
+        let rotated = rotated_path(path);
+        fs::rename(path, &rotated).map_err(|e| {
+            anyhow!(
+                "cannot rotate dead-letter file '{}' to '{}': {}",
+                path.display(),
+                rotated.display(),
+                e
+            )
+        })?;
+        warn!(
+            dead_letter_file = %path.display(),
+            rotated_to       = %rotated.display(),
+            previous_bytes   = current_len,
+            max_bytes        = max_bytes,
+            "dead-letter file rotated after exceeding max size"
+        );
+    }
+
+    let mut file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .map_err(|e| anyhow!("cannot open dead-letter file '{}': {}", path.display(), e))?;
+    file.write_all(line.as_bytes())
+        .map_err(|e| anyhow!("cannot write dead-letter file '{}': {}", path.display(), e))?;
+    Ok(())
+}
+
+/// Path used when rotating `path`: `<path>.1`.
+fn rotated_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_os_string();
+    name.push(".1");
+    PathBuf::from(name)
+}
+
+/// Read every dead-letter record from `path`, skipping blank lines (Issue #634).
+pub fn read_dead_letters(path: &Path) -> Result<Vec<DeadLetterRecord>> {
+    let contents = fs::read_to_string(path)
+        .map_err(|e| anyhow!("cannot read dead-letter file '{}': {}", path.display(), e))?;
+    let mut records = Vec::new();
+    for (idx, line) in contents.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let record: DeadLetterRecord = serde_json::from_str(trimmed).map_err(|e| {
+            anyhow!(
+                "invalid dead-letter record at {}:{}: {}",
+                path.display(),
+                idx + 1,
+                e
+            )
+        })?;
+        records.push(record);
+    }
+    Ok(records)
+}
+
+/// Atomically rewrite `path` with only the records for which `keep` returns
+/// `true` (Issue #634). Used by replay to remove successfully replayed lines.
+pub fn rewrite_dead_letters<F>(path: &Path, keep: F) -> Result<usize>
+where
+    F: Fn(&DeadLetterRecord) -> bool,
+{
+    let records = read_dead_letters(path)?;
+    let mut kept = Vec::new();
+    let mut removed = 0usize;
+    for record in records {
+        if keep(&record) {
+            kept.push(record);
+        } else {
+            removed += 1;
+        }
+    }
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp_path = PathBuf::from(tmp);
+    {
+        let mut file = fs::File::create(&tmp_path)
+            .map_err(|e| anyhow!("cannot create '{}': {}", tmp_path.display(), e))?;
+        for record in &kept {
+            let mut line = serde_json::to_string(record)?;
+            line.push('\n');
+            file.write_all(line.as_bytes())
+                .map_err(|e| anyhow!("cannot write '{}': {}", tmp_path.display(), e))?;
+        }
+        file.sync_all().ok();
+    }
+    fs::rename(&tmp_path, path).map_err(|e| {
+        anyhow!(
+            "cannot replace dead-letter file '{}' with '{}': {}",
+            path.display(),
+            tmp_path.display(),
+            e
+        )
+    })?;
+    Ok(removed)
+}
+
+/// Replay a single dead-letter record by re-sending its payload to `url`
+/// (Issue #634). Returns the delivery result on success.
+pub async fn replay_dead_letter(
+    client: &Client,
+    record: &DeadLetterRecord,
+    url_override: Option<&str>,
+    secret: Option<&str>,
+) -> Result<DeliveryResult> {
+    let url = url_override.unwrap_or(&record.url);
+    send_webhook(client, url, &record.payload, secret, dummy_shutdown()).await
+}
 
 /// Bounded, structured timing evidence for a delivery that failed permanently
 /// (Issue #736). Emitted on the terminal failure log line so support can
@@ -242,6 +571,33 @@ pub struct DeliveryResult {
 /// incident/correlation id (Issue #744).
 pub const RECEIVER_ID_HEADER: &str = "X-TxWatch-Receiver-Id";
 
+/// Request header carrying the poll-cycle correlation id (Issue #660).
+///
+/// The value identifies the poll cycle that produced the alert, so a receiver
+/// can correlate deliveries that were fired by the same cycle. It is stable
+/// per cycle, not per delivery: retries and batched POSTs from the same cycle
+/// carry the same value.
+pub const CYCLE_ID_HEADER: &str = "X-TxWatch-Cycle-Id";
+
+/// Maximum length (in characters) accepted for a cycle correlation id
+/// (Issue #660). Longer values are rejected.
+pub const MAX_CYCLE_ID_LEN: usize = 128;
+
+/// Validate and normalize a candidate cycle correlation id (Issue #660).
+///
+/// Trims surrounding whitespace and rejects empty values, values longer than
+/// [`MAX_CYCLE_ID_LEN`] characters, and values containing control characters.
+fn normalize_cycle_id(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > MAX_CYCLE_ID_LEN {
+        return None;
+    }
+    if trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
 /// Maximum length (in characters) accepted for a receiver-supplied id
 /// (Issue #744). Longer values are rejected.
 pub const MAX_RECEIVER_ID_LEN: usize = 256;
@@ -282,6 +638,7 @@ fn extract_receiver_id(headers: &HeaderMap, body_text: &str) -> Option<String> {
     }
     None
 }
+=======
 
 /// Default webhook delivery timeout, used when no override is configured (Issue #462).
 pub const DEFAULT_WEBHOOK_TIMEOUT_SECS: u64 = 15;
@@ -300,6 +657,8 @@ pub struct HttpClientSettings {
     pub tcp_keepalive: Option<Duration>,
     /// Per-request timeout for webhook deliveries.
     pub timeout: Duration,
+    /// Validated DNS results for configured webhook hosts.
+    pub dns_overrides: HashMap<String, Vec<SocketAddr>>,
 }
 
 impl Default for HttpClientSettings {
@@ -309,6 +668,7 @@ impl Default for HttpClientSettings {
             pool_max_idle_per_host: 10,
             tcp_keepalive: Some(Duration::from_secs(60)),
             timeout: Duration::from_secs(DEFAULT_WEBHOOK_TIMEOUT_SECS),
+            dns_overrides: HashMap::new(),
         }
     }
 }
@@ -327,6 +687,9 @@ impl HttpClientSettings {
             .pool_max_idle_per_host(self.pool_max_idle_per_host);
         if let Some(keepalive) = self.tcp_keepalive {
             builder = builder.tcp_keepalive(keepalive);
+        }
+        for (domain, addresses) in &self.dns_overrides {
+            builder = builder.resolve_to_addrs(domain, addresses);
         }
         builder
     }
@@ -360,8 +723,12 @@ pub fn build_tls_client_with_settings(
 ) -> Result<Client> {
     let cert = fs::read(&tls.client_cert)
         .map_err(|e| anyhow!("cannot read tls.client_cert '{}': {}", tls.client_cert, e))?;
-    let key = fs::read(&tls.client_key)
-        .map_err(|e| anyhow!("cannot read tls.client_key '{}': {}", tls.client_key, e))?;
+    // Issue #658: read the private key through a zeroizing buffer so the raw
+    // key bytes are wiped from memory as soon as the identity is constructed.
+    let key = Zeroizing::new(
+        fs::read(&tls.client_key)
+            .map_err(|e| anyhow!("cannot read tls.client_key '{}': {}", tls.client_key, e))?,
+    );
     let identity = Identity::from_pkcs8_pem(&cert, &key).map_err(|e| {
         anyhow!(
             "invalid mTLS identity (client_cert '{}', client_key '{}'): {}",
@@ -370,6 +737,8 @@ pub fn build_tls_client_with_settings(
             e
         )
     })?;
+    // Explicitly drop the zeroizing key buffer once the identity owns its copy.
+    drop(key);
 
     let mut builder = settings.apply(Client::builder()).identity(identity);
     if let Some(ca_path) = &tls.ca_cert {
@@ -485,8 +854,11 @@ pub fn rebuild_webhook_client(
         _ => None,
     };
 
-    let client =
-        build_contract_webhook_client(tls.as_ref(), new.webhook_tls_cert_pem.as_deref(), settings)?;
+    let client = build_contract_webhook_client(
+        tls.as_ref(),
+        new.webhook_tls_cert_pem.as_deref(),
+        settings,
+    )?;
 
     info!(
         contract = %contract_label,
@@ -547,8 +919,8 @@ pub fn build_pinned_cert_client_with_settings(
 /// Returns `sha256=<hex>` where `<hex>` is the HMAC-SHA256 of `body`. Shared by
 /// [`send_webhook`] and the CLI `test-webhook` path (Issue #554).
 pub fn sign_payload(secret: &str, body: &[u8]) -> String {
-    let mut mac =
-        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC accepts any key length");
+    let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes())
+        .expect("HMAC accepts any key length");
     mac.update(body);
     format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
 }
@@ -560,6 +932,20 @@ pub fn sign_payload(secret: &str, body: &[u8]) -> String {
 /// appear in the filter list.
 pub fn rule_matches_filter(rule_type: &str, filter: &[String]) -> bool {
     filter.is_empty() || filter.iter().any(|f| f == rule_type)
+}
+
+/// Whether `status` should be treated as a successful delivery (Issue #688).
+///
+/// When `expected` is `Some(code)`, the response must match that exact status
+/// code — other 2xx statuses are treated as failures, so a receiver that only
+/// ever answers e.g. `202 Accepted` can require that specific code rather than
+/// silently accepting any 2xx. When `expected` is `None`, the default "any
+/// 2xx" behaviour applies.
+fn is_expected_success(status: reqwest::StatusCode, expected: Option<u16>) -> bool {
+    match expected {
+        Some(code) => status.as_u16() == code,
+        None => status.is_success(),
+    }
 }
 
 /// POST `payload` to `url`, retrying up to `MAX_RETRIES` times with
@@ -582,13 +968,35 @@ pub fn rule_matches_filter(rule_type: &str, filter: &[String]) -> bool {
 ///
 /// Returns a [`DeliveryResult`] describing how many attempts were needed.
 pub async fn send_webhook(
-    client: &Client,
-    url: &str,
-    payload: &AlertPayload,
-    secret: Option<&str>,
+    client:   &Client,
+    url:      &str,
+    payload:  &AlertPayload,
+    secret:   Option<&str>,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
-    send_webhook_with_backoff(client, url, payload, secret, RETRY_BASE_DELAY, shutdown).await
+    send_webhook_with_cycle_id(client, url, payload, secret, None, shutdown).await
+}
+
+/// Like [`send_webhook`], but attaches an optional poll-cycle correlation id
+/// (Issue #660) as the `X-TxWatch-Cycle-Id` header on every attempt.
+pub async fn send_webhook_with_cycle_id(
+    client:   &Client,
+    url:      &str,
+    payload:  &AlertPayload,
+    secret:   Option<&str>,
+    cycle_id: Option<&str>,
+    shutdown: oneshot::Receiver<()>,
+) -> Result<DeliveryResult> {
+    send_webhook_with_backoff_and_cycle_id(
+        client,
+        url,
+        payload,
+        secret,
+        RETRY_BASE_DELAY,
+        cycle_id,
+        shutdown,
+    )
+    .await
 }
 
 /// Deliver an alert with per-contract HTTP headers. Use a redirect-disabled webhook client.
@@ -601,12 +1009,29 @@ pub async fn send_webhook_with_headers(
     compress: bool,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
+    send_webhook_with_headers_and_cycle_id(
+        client, url, payload, secret, headers, compress, None, shutdown,
+    )
+    .await
+}
+
+/// Like [`send_webhook_with_headers`], but attaches an optional poll-cycle
+/// correlation id (Issue #660) as the `X-TxWatch-Cycle-Id` header.
+pub async fn send_webhook_with_headers_and_cycle_id(
+    client: &Client,
+    url: &str,
+    payload: &AlertPayload,
+    secret: Option<&str>,
+    headers: &HashMap<String, String>,
+    compress: bool,
+    cycle_id: Option<&str>,
+    shutdown: oneshot::Receiver<()>,
+) -> Result<DeliveryResult> {
     txwatch_config::validate_webhook_headers(headers)?;
     let mut fields = HeaderMap::new();
     for (name, value) in headers {
         let name = HeaderName::from_bytes(name.as_bytes())?;
-        let mut value =
-            HeaderValue::from_str(value).map_err(|_| anyhow!("invalid webhook header value"))?;
+        let mut value = HeaderValue::from_str(value).map_err(|_| anyhow!("invalid webhook header value"))?;
         value.set_sensitive(true);
         fields.insert(name, value);
     }
@@ -618,6 +1043,7 @@ pub async fn send_webhook_with_headers(
         compress,
         fields,
         RETRY_BASE_DELAY,
+        cycle_id,
         shutdown,
     )
     .await
@@ -629,10 +1055,10 @@ pub async fn send_webhook_with_headers(
 /// Creates a never-firing shutdown channel internally, so delivery always runs
 /// to completion (or permanent failure) without being aborted mid-backoff.
 pub async fn send_webhook_once(
-    client: &Client,
-    url: &str,
+    client:  &Client,
+    url:     &str,
     payload: &AlertPayload,
-    secret: Option<&str>,
+    secret:  Option<&str>,
 ) -> Result<DeliveryResult> {
     let (tx, rx) = oneshot::channel();
     // Keep the sender alive so the receiver never resolves.
@@ -640,15 +1066,53 @@ pub async fn send_webhook_once(
     send_webhook(client, url, payload, secret, rx).await
 }
 
+/// Like [`send_webhook_once`], but gzip-compresses the body (with
+/// `Content-Encoding: gzip`) when `compress` is `true` (Issue #540).
+pub async fn send_webhook_once_compressed(
+    client:   &Client,
+    url:      &str,
+    payload:  &AlertPayload,
+    secret:   Option<&str>,
+    compress: bool,
+) -> Result<DeliveryResult> {
+    let (tx, rx) = oneshot::channel();
+    // Keep the sender alive so the receiver never resolves.
+    std::mem::forget(tx);
+    send_webhook_with_backoff_opts(client, url, payload, secret, compress, RETRY_BASE_DELAY, rx).await
+}
+
 /// Internal variant of [`send_webhook`] that accepts a custom backoff base duration.
 /// Used by tests to speed up retry testing without changing retry count semantics.
 async fn send_webhook_with_backoff(
-    client: &Client,
-    url: &str,
-    payload: &AlertPayload,
-    secret: Option<&str>,
-    backoff_base: Duration,
-    mut shutdown: oneshot::Receiver<()>,
+    client:        &Client,
+    url:           &str,
+    payload:       &AlertPayload,
+    secret:        Option<&str>,
+    backoff_base:  Duration,
+    shutdown:      oneshot::Receiver<()>,
+) -> Result<DeliveryResult> {
+    send_webhook_with_backoff_and_cycle_id(
+        client,
+        url,
+        payload,
+        secret,
+        backoff_base,
+        None,
+        shutdown,
+    )
+    .await
+}
+
+/// Internal variant of [`send_webhook_with_backoff`] that carries an optional
+/// poll-cycle correlation id (Issue #660).
+async fn send_webhook_with_backoff_and_cycle_id(
+    client:        &Client,
+    url:           &str,
+    payload:       &AlertPayload,
+    secret:        Option<&str>,
+    backoff_base:  Duration,
+    cycle_id:      Option<&str>,
+    shutdown:      oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
     send_webhook_with_backoff_opts(
         client,
@@ -658,6 +1122,7 @@ async fn send_webhook_with_backoff(
         false,
         HeaderMap::new(),
         backoff_base,
+        cycle_id,
         shutdown,
     )
     .await
@@ -676,21 +1141,59 @@ fn gzip_compress(data: &[u8]) -> Result<Vec<u8>> {
 
 /// Core delivery loop. When `compress` is `true` the serialized payload is
 /// gzip-compressed and sent with `Content-Encoding: gzip` (Issue #540).
+/// Tracks cumulative elapsed time across all retry attempts; if the total
+/// delivery deadline expires, remaining attempts are skipped (Issue #716).
 async fn send_webhook_with_backoff_opts(
-    client: &Client,
-    url: &str,
-    payload: &AlertPayload,
-    secret: Option<&str>,
-    compress: bool,
-    headers: HeaderMap,
-    backoff_base: Duration,
-    mut shutdown: oneshot::Receiver<()>,
+    client:        &Client,
+    url:           &str,
+    payload:       &AlertPayload,
+    secret:        Option<&str>,
+    compress:      bool,
+    headers:       HeaderMap,
+    backoff_base:  Duration,
+    cycle_id:      Option<&str>,
+    mut shutdown:  oneshot::Receiver<()>,
+) -> Result<DeliveryResult> {
+    send_webhook_with_backoff_opts_dlq(
+        client,
+        url,
+        payload,
+        secret,
+        compress,
+        headers,
+        backoff_base,
+        &DeadLetterConfig::disabled(),
+        DEFAULT_MAX_RETRY_AFTER_SECS,
+        shutdown,
+    )
+    .await
+}
+
+/// Core delivery loop with dead-letter support (Issue #634) and configurable
+/// `Retry-After` clamping (Issue #635).
+///
+/// When `dead_letter` is enabled and the delivery exhausts [`MAX_RETRIES`], one
+/// JSONL record is appended to the configured dead-letter file before the
+/// error is returned.
+#[allow(clippy::too_many_arguments)]
+async fn send_webhook_with_backoff_opts_dlq(
+    client:               &Client,
+    url:                  &str,
+    payload:              &AlertPayload,
+    secret:               Option<&str>,
+    compress:             bool,
+    headers:              HeaderMap,
+    backoff_base:         Duration,
+    dead_letter:          &DeadLetterConfig,
+    max_retry_after_secs: u64,
+    mut shutdown:         oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
     let span = span!(
         Level::INFO,
         "send_webhook",
         contract = %payload.label,
-        rule     = %payload.rule_triggered
+        rule     = %payload.rule_triggered,
+        cycle_id = normalized_cycle_id.as_deref().unwrap_or("")
     );
     let _enter = span.enter();
 
@@ -704,6 +1207,11 @@ async fn send_webhook_with_backoff_opts(
     };
     let mut last_err: Option<anyhow::Error> = None;
     let mut schedule = AttemptSchedule::default();
+    let first_attempt_iso = Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string();
+
+    // Track total elapsed time across all retry attempts (Issue #716).
+    let delivery_start = Instant::now();
+    let total_deadline = Duration::from_secs(DEFAULT_WEBHOOK_TOTAL_DEADLINE_SECS);
 
     for attempt in 1..=MAX_RETRIES {
         schedule.record_start();
@@ -725,13 +1233,19 @@ async fn send_webhook_with_backoff_opts(
             .header("X-TxWatch-Idempotency-Key", idempotency_key)
             .body(body.clone());
 
+        if let Some(ref cid) = normalized_cycle_id {
+            req = req.header(CYCLE_ID_HEADER, cid);
+        }
+
         if compress {
             req = req.header("Content-Encoding", "gzip");
         }
 
         if let Some(s) = secret {
-            let sig = sign_payload(s, json_body.as_bytes());
-            req = req.header("X-TxWatch-Signature", format!("sha256={}", sig));
+            // `sign_payload` already returns the `sha256=<hex>` form documented
+            // for receivers; the signature always covers the uncompressed JSON
+            // body (Issues #540, #728).
+            req = req.header("X-TxWatch-Signature", sign_payload(s, json_body.as_bytes()));
         }
 
         let request_started = Instant::now();
@@ -739,8 +1253,10 @@ async fn send_webhook_with_backoff_opts(
         #[cfg(feature = "metrics")]
         observe_webhook_latency(request_started.elapsed());
 
+        let mut retry_after_directive: Option<RetryAfterDirective> = None;
+
         match response {
-            Ok(resp) if resp.status().is_success() => {
+            Ok(resp) if is_expected_success(resp.status(), expected_status) => {
                 let final_status = resp.status().as_u16();
                 span.record("status", final_status);
                 // Issue #744: capture an optional receiver-supplied id from the
@@ -782,20 +1298,22 @@ async fn send_webhook_with_backoff_opts(
                         "webhook delivered"
                     );
                 }
-                return Ok(DeliveryResult {
-                    attempts: attempt,
-                    final_status,
-                    receiver_id,
-                });
+                return Ok(DeliveryResult { attempts: attempt, final_status, receiver_id });
             }
             Ok(resp) => {
                 let status = resp.status();
                 span.record("status", status.as_u16());
-                if let Some(secs) = parse_retry_after_secs(resp.headers()) {
-                    schedule.record_retry_after(secs);
+                if is_retryable_status(status) {
+                    if let Some(directive) =
+                        parse_retry_after_directive(resp.headers(), max_retry_after_secs)
+                    {
+                        schedule.record_retry_after(directive.honoured_secs);
+                        retry_after_directive = Some(directive);
+                    }
                 }
                 if status.is_redirection() {
                     // Issue #455: never follow redirects — treat as a failure.
+                    last_reason = Some("redirect");
                     warn!(
                         timestamp = %ts,
                         attempt   = attempt,
@@ -804,7 +1322,20 @@ async fn send_webhook_with_backoff_opts(
                         "webhook attempt failed: redirect responses are not followed"
                     );
                     last_err = Some(anyhow!("HTTP {} (redirect not followed)", status));
+                } else if let Some(expected) = expected_status {
+                    // Issue #688: an explicit expected status was configured and this
+                    // response did not match it, even if it was otherwise a 2xx.
+                    warn!(
+                        timestamp = %ts,
+                        attempt   = attempt,
+                        url       = %url,
+                        status    = %status,
+                        expected  = expected,
+                        "webhook attempt failed: response status did not match the configured expected status"
+                    );
+                    last_err = Some(anyhow!("HTTP {} (expected {})", status, expected));
                 } else {
+                    last_reason = Some(status_failure_reason(status.as_u16()));
                     warn!(
                         timestamp = %ts,
                         attempt   = attempt,
@@ -816,6 +1347,7 @@ async fn send_webhook_with_backoff_opts(
                 }
             }
             Err(e) => {
+                last_reason = Some(transport_failure_reason(&e));
                 warn!(
                     timestamp = %ts,
                     attempt   = attempt,
@@ -827,10 +1359,29 @@ async fn send_webhook_with_backoff_opts(
             }
         }
 
+        // Issue #747: every failed attempt is observable as a retry attempt,
+        // independently of whether a later attempt eventually succeeds.
+        #[cfg(feature = "metrics")]
+        inc_webhook_retry_attempt();
+
         if attempt < MAX_RETRIES {
             // #260: check for shutdown during backoff. If shutdown fires, abort
             // the delivery instead of waiting for the full backoff period.
-            let backoff_duration = if backoff_base.is_zero() {
+            // #635: honour a valid Retry-After directive (clamped to
+            // `max_retry_after_secs`) on retryable statuses; otherwise fall
+            // back to exponential backoff.
+            let backoff_duration = if let Some(directive) = retry_after_directive {
+                warn!(
+                    url                  = %url,
+                    attempt              = attempt,
+                    retry_after_secs     = directive.honoured_secs,
+                    retry_after_raw_secs = directive.raw_secs,
+                    retry_after_clamped  = directive.clamped,
+                    max_retry_after_secs = max_retry_after_secs,
+                    "honouring Retry-After header before next webhook retry"
+                );
+                Duration::from_secs(directive.honoured_secs)
+            } else if backoff_base.is_zero() {
                 Duration::ZERO
             } else {
                 backoff_base * 2u32.pow(attempt)
@@ -868,16 +1419,74 @@ async fn send_webhook_with_backoff_opts(
         "webhook delivery failed permanently: {}",
         err
     );
+
+    if dead_letter.is_enabled() {
+        let record = DeadLetterRecord {
+            payload: payload.clone(),
+            url: url.to_string(),
+            contract_id: payload.contract_id.clone(),
+            first_attempt_iso,
+            attempts: schedule.starts.len() as u32,
+            last_error: err.to_string(),
+        };
+        if let Err(dlq_err) = append_dead_letter(dead_letter, &record) {
+            error!(
+                url   = %url,
+                error = %dlq_err,
+                "failed to write dead-letter record"
+            );
+        }
+    }
+
     Err(err)
 }
 
-/// Parse a `Retry-After` header expressed as an integer number of seconds.
-/// HTTP-date forms are ignored (returns `None`).
+/// Parsed and clamped `Retry-After` directive (Issue #635).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RetryAfterDirective {
+    /// Raw delay in seconds requested by the receiver before clamping.
+    raw_secs: u64,
+    /// Effective delay in seconds honoured after clamping to `max_secs`.
+    honoured_secs: u64,
+    /// `true` when `raw_secs` exceeded `max_secs` and was clamped.
+    clamped: bool,
+}
+
+/// HTTP statuses for which a receiver-supplied `Retry-After` header is
+/// honoured (Issue #635): `429 Too Many Requests` and `5xx` server errors
+/// (including `503 Service Unavailable`).
+fn is_retryable_status(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::TOO_MANY_REQUESTS || status.is_server_error()
+}
+
+/// Parse a `Retry-After` header expressed either as delta-seconds or an
+/// RFC 2822 HTTP-date (Issue #635). Negative, malformed, or absent headers
+/// return `None`.
 fn parse_retry_after_secs(headers: &HeaderMap) -> Option<u64> {
-    headers
+    let raw = headers
         .get(reqwest::header::RETRY_AFTER)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.trim().parse::<u64>().ok())
+        .and_then(|v| v.to_str().ok())?
+        .trim();
+    if let Ok(secs) = raw.parse::<u64>() {
+        return Some(secs);
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc2822(raw) {
+        let delta = dt.signed_duration_since(Utc::now()).num_seconds();
+        return Some(delta.max(0) as u64);
+    }
+    None
+}
+
+/// Parse and clamp a receiver `Retry-After` header to `max_secs` (Issue #635).
+fn parse_retry_after_directive(headers: &HeaderMap, max_secs: u64) -> Option<RetryAfterDirective> {
+    let raw_secs = parse_retry_after_secs(headers)?;
+    let clamped = raw_secs > max_secs;
+    let honoured_secs = raw_secs.min(max_secs);
+    Some(RetryAfterDirective {
+        raw_secs,
+        honoured_secs,
+        clamped,
+    })
 }
 
 #[cfg(all(test, feature = "metrics"))]
@@ -903,29 +1512,54 @@ mod webhook_metrics_tests {
 /// body is logged at debug level and otherwise ignored, and shutdown during a
 /// backoff wait aborts the delivery.
 pub async fn send_batched_webhook(
-    client: &Client,
-    url: &str,
-    batch: &BatchedAlertPayload,
-    secret: Option<&str>,
+    client:   &Client,
+    url:      &str,
+    batch:    &BatchedAlertPayload,
+    secret:   Option<&str>,
     shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
-    send_batched_webhook_with_backoff(client, url, batch, secret, RETRY_BASE_DELAY, shutdown).await
+    send_batched_webhook_with_cycle_id(client, url, batch, secret, None, shutdown).await
+}
+
+/// Like [`send_batched_webhook`], but attaches an optional poll-cycle
+/// correlation id (Issue #660) as the `X-TxWatch-Cycle-Id` header.
+pub async fn send_batched_webhook_with_cycle_id(
+    client:   &Client,
+    url:      &str,
+    batch:    &BatchedAlertPayload,
+    secret:   Option<&str>,
+    cycle_id: Option<&str>,
+    shutdown: oneshot::Receiver<()>,
+) -> Result<DeliveryResult> {
+    send_batched_webhook_with_backoff(
+        client,
+        url,
+        batch,
+        secret,
+        RETRY_BASE_DELAY,
+        cycle_id,
+        shutdown,
+    )
+    .await
 }
 
 /// Internal variant of [`send_batched_webhook`] accepting a custom backoff base.
 async fn send_batched_webhook_with_backoff(
-    client: &Client,
-    url: &str,
-    batch: &BatchedAlertPayload,
-    secret: Option<&str>,
+    client:       &Client,
+    url:          &str,
+    batch:        &BatchedAlertPayload,
+    secret:       Option<&str>,
     backoff_base: Duration,
+    cycle_id:     Option<&str>,
     mut shutdown: oneshot::Receiver<()>,
 ) -> Result<DeliveryResult> {
+    let normalized_cycle_id = cycle_id.and_then(normalize_cycle_id);
     let span = span!(
         Level::INFO,
         "send_batched_webhook",
         tx         = %batch.transaction_hash,
-        rule_count = batch.rule_count
+        rule_count = batch.rule_count,
+        cycle_id   = normalized_cycle_id.as_deref().unwrap_or("")
     );
     let _enter = span.enter();
 
@@ -940,7 +1574,7 @@ async fn send_batched_webhook_with_backoff(
             .unwrap_or_else(|_| Duration::from_secs(0))
             .as_secs();
 
-        let idempotency_key = format!("{}:batch", batch.transaction_hash);
+        let idempotency_key = batch_idempotency_key(batch);
 
         let mut req = client
             .post(url)
@@ -950,18 +1584,20 @@ async fn send_batched_webhook_with_backoff(
             .header("X-TxWatch-Batched", "true")
             .body(body.clone());
 
+        if let Some(ref cid) = normalized_cycle_id {
+            req = req.header(CYCLE_ID_HEADER, cid);
+        }
+
         if let Some(s) = secret {
-            let mut mac =
-                Hmac::<Sha256>::new_from_slice(s.as_bytes()).expect("HMAC accepts any key length");
-            mac.update(body.as_bytes());
-            let sig = hex::encode(mac.finalize().into_bytes());
-            req = req.header("X-TxWatch-Signature", format!("sha256={}", sig));
+            req = req.header("X-TxWatch-Signature", sign_payload(s, body.as_bytes()));
         }
 
         let request_started = Instant::now();
         let response = req.send().await;
         #[cfg(feature = "metrics")]
         observe_webhook_latency(request_started.elapsed());
+
+        let mut retry_after_directive: Option<RetryAfterDirective> = None;
 
         match response {
             Ok(resp) if resp.status().is_success() => {
@@ -1003,17 +1639,18 @@ async fn send_batched_webhook_with_backoff(
                         "batched webhook delivered"
                     );
                 }
-                return Ok(DeliveryResult {
-                    attempts: attempt,
-                    final_status,
-                    receiver_id,
-                });
+                return Ok(DeliveryResult { attempts: attempt, final_status, receiver_id });
             }
             Ok(resp) => {
                 let status = resp.status();
                 span.record("status", status.as_u16());
-                if let Some(secs) = parse_retry_after_secs(resp.headers()) {
-                    schedule.record_retry_after(secs);
+                if is_retryable_status(status) {
+                    if let Some(directive) =
+                        parse_retry_after_directive(resp.headers(), DEFAULT_MAX_RETRY_AFTER_SECS)
+                    {
+                        schedule.record_retry_after(directive.honoured_secs);
+                        retry_after_directive = Some(directive);
+                    }
                 }
                 warn!(
                     timestamp = %ts,
@@ -1025,6 +1662,7 @@ async fn send_batched_webhook_with_backoff(
                 last_err = Some(anyhow!("HTTP {}", status));
             }
             Err(e) => {
+                last_reason = Some(transport_failure_reason(&e));
                 warn!(
                     timestamp = %ts,
                     attempt   = attempt,
@@ -1036,8 +1674,23 @@ async fn send_batched_webhook_with_backoff(
             }
         }
 
+        // Issue #747: count every failed batched attempt as a retry attempt.
+        #[cfg(feature = "metrics")]
+        inc_webhook_retry_attempt();
+
         if attempt < MAX_RETRIES {
-            let backoff_duration = if backoff_base.is_zero() {
+            let backoff_duration = if let Some(directive) = retry_after_directive {
+                warn!(
+                    url                  = %url,
+                    attempt              = attempt,
+                    retry_after_secs     = directive.honoured_secs,
+                    retry_after_raw_secs = directive.raw_secs,
+                    retry_after_clamped  = directive.clamped,
+                    max_retry_after_secs = DEFAULT_MAX_RETRY_AFTER_SECS,
+                    "honouring Retry-After header before next batched webhook retry"
+                );
+                Duration::from_secs(directive.honoured_secs)
+            } else if backoff_base.is_zero() {
                 Duration::ZERO
             } else {
                 backoff_base * 2u32.pow(attempt)
@@ -1079,9 +1732,7 @@ async fn send_batched_webhook_with_backoff(
 /// Constant-time verification helper for webhook receivers to verify `X-TxWatch-Signature`
 /// without vulnerability to timing attacks (Issue #354).
 pub fn verify_signature_constant_time(secret: &[u8], body: &[u8], signature_header: &str) -> bool {
-    let expected_hex = signature_header
-        .strip_prefix("sha256=")
-        .unwrap_or(signature_header);
+    let expected_hex = signature_header.strip_prefix("sha256=").unwrap_or(signature_header);
     let expected_bytes = match hex::decode(expected_hex.trim()) {
         Ok(b) => b,
         Err(_) => return false,
@@ -1104,63 +1755,49 @@ pub fn verify_signature_constant_time(secret: &[u8], body: &[u8], signature_head
 
 /// Build a synthetic `AlertPayload` suitable for `test-webhook`.
 pub fn test_payload(label: &str, webhook_url: &str) -> AlertPayload {
-    test_payload_with_network(
-        label,
-        webhook_url,
-        &Network::Testnet,
-        "https://horizon-testnet.stellar.org",
-    )
+    test_payload_with_network(label, webhook_url, &Network::Testnet, "https://horizon-testnet.stellar.org")
 }
 
 /// Build a synthetic `AlertPayload` with an explicit network name and Horizon base URL.
 pub fn test_payload_with_network(
-    label: &str,
-    webhook_url: &str,
-    network: &txwatch_config::Network,
+    label:            &str,
+    webhook_url:      &str,
+    network:          &txwatch_config::Network,
     horizon_base_url: &str,
 ) -> AlertPayload {
-    let now = Utc::now();
+    let now     = Utc::now();
     let tx_hash = "0000000000000000000000000000000000000000000000000000000000000000";
     // Stellar Expert names the mainnet explorer path "public".
-    let explorer_network = if network.as_str() == "mainnet" {
-        "public"
-    } else {
-        network.as_str()
-    };
+    let explorer_network = if network.as_str() == "mainnet" { "public" } else { network.as_str() };
     let contract_id = "CTEST000000000000000000000000000000000000000000000000000";
     AlertPayload {
-        label: format!("{} (test-webhook to {})", label, webhook_url),
-        contract_id: contract_id.into(),
-        contract_type: ContractType::from_contract_id(contract_id)
-            .map(|t| t.as_str().to_string())
-            .unwrap_or_else(|| "soroban".to_string()),
-        network: network.as_str().to_string(),
-        network_passphrase: network.passphrase().to_string(),
-        rule_type: "TestWebhook".into(),
-        rule_triggered: "TestWebhook".into(),
-        transaction_hash: tx_hash.into(),
-        function_name: Some("test".into()),
-        function_names: vec!["test".into()],
-        amount_xlm: None,
-        amount_stroops: None,
+        label:               label.to_string(),
+        contract_id:         contract_id.into(),
+        contract_type:       ContractType::from_contract_id(contract_id)
+            .unwrap_or(ContractType::Soroban),
+        network:             network.clone(),
+        rule_type:           "TestWebhook".into(),
+        rule_name:           None,
+        rule_triggered:      "TestWebhook".into(),
+        transaction_hash:    tx_hash.into(),
+        function_name:       Some("test".into()),
+        function_names:      vec!["test".into()],
+        amount_xlm:          None,
+        amount_stroops:      None,
         fee_charged_stroops: None,
-        operation_count: None,
-        memo_type: None,
-        memo: None,
-        timestamp: now.timestamp(),
-        timestamp_iso: now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        horizon_link: format!("{}/transactions/{}", horizon_base_url, tx_hash),
-        explorer_link: format!(
-            "https://stellar.expert/explorer/{}/tx/{}",
-            explorer_network, tx_hash
-        ),
-        ledger_sequence: None,
-        source_account: None,
-        result_code: None,
-        envelope_xdr_ref: None,
-        result_xdr_ref: None,
-        tags: None,
+        operation_count:     None,
+        memo_type:           None,
+        memo:                None,
+        timestamp:           now.timestamp(),
+        timestamp_iso:       now.format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+        horizon_link:        format!("{}/transactions/{}", horizon_base_url, tx_hash),
+        explorer_link:       format!("https://stellar.expert/explorer/{}/tx/{}", explorer_network, tx_hash),
+        ledger_sequence:     None,
+        source_account:      None,
+        tags:                None,
+        suppressed_since_last: None,
     }
+    .with_label(format!("{} (test-webhook to {})", label, webhook_url))
 }
 
 // ── Tests ─────────────────────────────────────────────────────────────────────
@@ -1183,10 +1820,10 @@ pub(crate) fn dummy_shutdown() -> oneshot::Receiver<()> {
 /// bypassing the public `send_webhook` wrapper.
 #[cfg(test)]
 pub(crate) async fn send_webhook_with_backoff_test(
-    client: &Client,
-    url: &str,
-    payload: &AlertPayload,
-    secret: Option<&str>,
+    client:       &Client,
+    url:          &str,
+    payload:      &AlertPayload,
+    secret:       Option<&str>,
     backoff_base: Duration,
 ) -> Result<DeliveryResult> {
     let (_tx, rx) = oneshot::channel();
@@ -1194,14 +1831,38 @@ pub(crate) async fn send_webhook_with_backoff_test(
     send_webhook_with_backoff(client, url, payload, secret, backoff_base, rx).await
 }
 
+/// Test-only: call the delivery loop with a custom backoff base and cycle id.
+#[cfg(test)]
+pub(crate) async fn send_webhook_with_cycle_id_test(
+    client:       &Client,
+    url:          &str,
+    payload:      &AlertPayload,
+    secret:       Option<&str>,
+    cycle_id:     Option<&str>,
+    backoff_base: Duration,
+) -> Result<DeliveryResult> {
+    let (_tx, rx) = oneshot::channel();
+    std::mem::forget(_tx);
+    send_webhook_with_backoff_and_cycle_id(
+        client,
+        url,
+        payload,
+        secret,
+        backoff_base,
+        cycle_id,
+        rx,
+    )
+    .await
+}
+
 /// Test-only: call the compression-aware delivery loop with a custom backoff base.
 #[cfg(test)]
 pub(crate) async fn send_webhook_with_compression_test(
-    client: &Client,
-    url: &str,
-    payload: &AlertPayload,
-    secret: Option<&str>,
-    compress: bool,
+    client:       &Client,
+    url:          &str,
+    payload:      &AlertPayload,
+    secret:       Option<&str>,
+    compress:     bool,
     backoff_base: Duration,
 ) -> Result<DeliveryResult> {
     let (_tx, rx) = oneshot::channel();
@@ -1214,6 +1875,35 @@ pub(crate) async fn send_webhook_with_compression_test(
         compress,
         HeaderMap::new(),
         backoff_base,
+        None,
+        rx,
+    )
+    .await
+}
+
+/// Test-only: call the compression-aware delivery loop with dead-letter config.
+#[cfg(test)]
+pub(crate) async fn send_webhook_with_dead_letter_test(
+    client:       &Client,
+    url:          &str,
+    payload:      &AlertPayload,
+    secret:       Option<&str>,
+    compress:     bool,
+    backoff_base: Duration,
+    dead_letter:  &DeadLetterConfig,
+) -> Result<DeliveryResult> {
+    let (_tx, rx) = oneshot::channel();
+    std::mem::forget(_tx);
+    send_webhook_with_backoff_opts_dlq(
+        client,
+        url,
+        payload,
+        secret,
+        compress,
+        HeaderMap::new(),
+        backoff_base,
+        dead_letter,
+        DEFAULT_MAX_RETRY_AFTER_SECS,
         rx,
     )
     .await
@@ -1238,17 +1928,9 @@ mod tests {
 
         let headers = HashMap::from([("X-Api-Key".into(), "test-key".into())]);
         let client = build_client().unwrap();
-        send_webhook_with_headers(
-            &client,
-            &server.uri(),
-            &sample_payload(),
-            None,
-            &headers,
-            false,
-            dummy_shutdown(),
-        )
-        .await
-        .unwrap();
+        send_webhook_with_headers(&client, &server.uri(), &sample_payload(), None, &headers, false, dummy_shutdown())
+            .await
+            .unwrap();
     }
 
     // ── TLS integration test helpers (Issues #278, #362, #466) ────────────────
@@ -1271,17 +1953,18 @@ mod tests {
 
     /// A generated PKI bundle: PEM-encoded CA, server cert/key and client cert/key.
     struct TestPki {
-        ca_pem: String,
-        server_cert: String,
-        server_key: String,
-        client_cert: String,
-        client_key: String,
+        ca_pem:        String,
+        server_cert:   String,
+        server_key:    String,
+        client_cert:   String,
+        client_key:    String,
     }
 
     /// Generate a throwaway CA plus a server and client certificate signed by it.
     fn generate_pki() -> TestPki {
         use rcgen::{
-            BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose, SanType,
+            BasicConstraints, CertificateParams, DnType, IsCa, KeyPair, KeyUsagePurpose,
+            SanType,
         };
 
         // CA
@@ -1312,9 +1995,7 @@ mod tests {
             KeyUsagePurpose::KeyEncipherment,
         ];
         let server_key = KeyPair::generate().unwrap();
-        let server_cert = server_params
-            .signed_by(&server_key, &ca_cert, &ca_key)
-            .unwrap();
+        let server_cert = server_params.signed_by(&server_key, &ca_cert, &ca_key).unwrap();
 
         // Client cert signed by CA.
         let mut client_params = CertificateParams::new(Vec::<String>::new()).unwrap();
@@ -1326,16 +2007,14 @@ mod tests {
             KeyUsagePurpose::KeyEncipherment,
         ];
         let client_key = KeyPair::generate().unwrap();
-        let client_cert = client_params
-            .signed_by(&client_key, &ca_cert, &ca_key)
-            .unwrap();
+        let client_cert = client_params.signed_by(&client_key, &ca_cert, &ca_key).unwrap();
 
         TestPki {
-            ca_pem: ca_cert.pem(),
+            ca_pem:      ca_cert.pem(),
             server_cert: server_cert.pem(),
-            server_key: server_key.serialize_pem(),
+            server_key:  server_key.serialize_pem(),
             client_cert: client_cert.pem(),
-            client_key: client_key.serialize_pem(),
+            client_key:  client_key.serialize_pem(),
         }
     }
 
@@ -1361,9 +2040,7 @@ mod tests {
             KeyUsagePurpose::KeyEncipherment,
         ];
         let client_key = KeyPair::generate().unwrap();
-        let client_cert = client_params
-            .signed_by(&client_key, &ca_cert, &ca_key)
-            .unwrap();
+        let client_cert = client_params.signed_by(&client_key, &ca_cert, &ca_key).unwrap();
 
         (client_cert.pem(), client_key.serialize_pem())
     }
@@ -1372,9 +2049,9 @@ mod tests {
     /// and responds `200 OK` to any request. Returns the bound address and a
     /// shutdown handle.
     struct TlsMockServer {
-        addr: SocketAddr,
+        addr:     SocketAddr,
         shutdown: Option<oneshot::Sender<()>>,
-        handle: Option<tokio::task::JoinHandle<()>>,
+        handle:   Option<tokio::task::JoinHandle<()>>,
     }
 
     impl TlsMockServer {
@@ -1502,36 +2179,32 @@ mod tests {
     }
 
     fn sample_payload() -> AlertPayload {
-        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+        let contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4";
         AlertPayload {
-            label: "Test Contract".into(),
-            contract_id: contract_id.into(),
-            contract_type: ContractType::from_contract_id(contract_id)
-                .map(|t| t.as_str().to_string())
-                .unwrap_or_else(|| "soroban".to_string()),
-            network: Network::Testnet.as_str().into(),
-            network_passphrase: Network::Testnet.passphrase().into(),
-            rule_type: "AnyTransaction".into(),
-            rule_triggered: "AnyTransaction".into(),
-            transaction_hash: "abc123".into(),
-            function_name: None,
-            function_names: vec![],
-            amount_xlm: None,
-            amount_stroops: None,
+            label:               "Test Contract".into(),
+            contract_id:         contract_id.into(),
+            contract_type:       ContractType::from_contract_id(contract_id)
+                .unwrap_or(ContractType::Soroban),
+            network:             Network::Testnet,
+            rule_type:           "AnyTransaction".into(),
+            rule_name:           None,
+            rule_triggered:      "AnyTransaction".into(),
+            transaction_hash:    "abc123".into(),
+            function_name:       None,
+            function_names:      vec![],
+            amount_xlm:          None,
+            amount_stroops:      None,
             fee_charged_stroops: None,
-            operation_count: None,
-            memo_type: None,
-            memo: None,
-            timestamp: 1_700_000_000,
-            timestamp_iso: "2023-11-15T03:13:20Z".into(),
-            horizon_link: "https://horizon-testnet.stellar.org/transactions/abc123".into(),
-            explorer_link: "https://stellar.expert/explorer/testnet/tx/abc123".into(),
-            ledger_sequence: None,
-            source_account: None,
-            result_code: None,
-            envelope_xdr_ref: None,
-            result_xdr_ref: None,
-            tags: None,
+            operation_count:     None,
+            memo_type:           None,
+            memo:                None,
+            timestamp:           1_700_000_000,
+            timestamp_iso:       "2023-11-15T03:13:20Z".into(),
+            horizon_link:        "https://horizon-testnet.stellar.org/transactions/abc123".into(),
+            explorer_link:       "https://stellar.expert/explorer/testnet/tx/abc123".into(),
+            ledger_sequence:     None,
+            source_account:      None,
+            tags:                None,
         }
     }
 
@@ -1546,7 +2219,7 @@ mod tests {
             .await;
 
         let client = build_client().unwrap();
-        let url = format!("{}/hook", server.uri());
+        let url    = format!("{}/hook", server.uri());
         let result = send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown()).await;
         assert!(result.is_ok());
         let delivery = result.unwrap();
@@ -1570,7 +2243,7 @@ mod tests {
             .await;
 
         let client = build_client().unwrap();
-        let url = format!("{}/hook", server.uri());
+        let url    = format!("{}/hook", server.uri());
         let result = send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown()).await;
         assert!(result.is_ok());
     }
@@ -1590,8 +2263,8 @@ mod tests {
             .mount(&server)
             .await;
 
-        let client = Client::new();
-        let url = format!("{}/hook", server.uri());
+        let client   = Client::new();
+        let url      = format!("{}/hook", server.uri());
         let delivery = send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown())
             .await
             .expect("should succeed on second attempt");
@@ -1606,14 +2279,15 @@ mod tests {
         Mock::given(method("POST"))
             .and(path("/hook"))
             .respond_with(
-                ResponseTemplate::new(200).set_body_string(r#"{"error":"something went wrong"}"#),
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"{"error":"something went wrong"}"#),
             )
             .expect(1)
             .mount(&server)
             .await;
 
-        let client = build_client().unwrap();
-        let url = format!("{}/hook", server.uri());
+        let client   = build_client().unwrap();
+        let url      = format!("{}/hook", server.uri());
         let delivery = send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown())
             .await
             .expect("200 with error body should be treated as success");
@@ -1631,18 +2305,16 @@ mod tests {
             .await;
 
         let payload = sample_payload();
-        let body = serde_json::to_string(&payload).unwrap();
-        let secret = "test-secret";
+        let body    = serde_json::to_string(&payload).unwrap();
+        let secret  = "test-secret";
 
         let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
         mac.update(body.as_bytes());
         let expected = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
 
         let client = build_client().unwrap();
-        let url = format!("{}/hook", server.uri());
-        send_webhook(&client, &url, &payload, Some(secret), dummy_shutdown())
-            .await
-            .unwrap();
+        let url    = format!("{}/hook", server.uri());
+        send_webhook(&client, &url, &payload, Some(secret), dummy_shutdown()).await.unwrap();
 
         // The raw secret is never sent; only the HMAC signature header is.
         let requests = server.received_requests().await.unwrap();
@@ -1650,22 +2322,10 @@ mod tests {
         assert_eq!(sig, &expected);
 
         // Constant time verification succeeds
-        assert!(verify_signature_constant_time(
-            secret.as_bytes(),
-            body.as_bytes(),
-            sig.as_str()
-        ));
+        assert!(verify_signature_constant_time(secret.as_bytes(), body.as_bytes(), sig.as_str()));
         // Rejects mismatched signature
-        assert!(!verify_signature_constant_time(
-            secret.as_bytes(),
-            b"tampered body",
-            sig.as_str()
-        ));
-        assert!(!verify_signature_constant_time(
-            b"wrong-secret",
-            body.as_bytes(),
-            sig.as_str()
-        ));
+        assert!(!verify_signature_constant_time(secret.as_bytes(), b"tampered body", sig.as_str()));
+        assert!(!verify_signature_constant_time(b"wrong-secret", body.as_bytes(), sig.as_str()));
     }
 
     #[tokio::test]
@@ -1678,10 +2338,8 @@ mod tests {
             .await;
 
         let client = build_client().unwrap();
-        let url = format!("{}/hook", server.uri());
-        send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown())
-            .await
-            .unwrap();
+        let url    = format!("{}/hook", server.uri());
+        send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown()).await.unwrap();
 
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1);
@@ -1701,10 +2359,10 @@ mod tests {
             .await;
 
         let client = build_client().unwrap();
-        let url = format!("{}/hook", server.uri());
-        let result =
-            send_webhook_with_backoff_test(&client, &url, &sample_payload(), None, Duration::ZERO)
-                .await;
+        let url    = format!("{}/hook", server.uri());
+        let result = send_webhook_with_backoff_test(
+            &client, &url, &sample_payload(), None, Duration::ZERO,
+        ).await;
         assert!(result.is_err());
     }
 
@@ -1719,28 +2377,19 @@ mod tests {
             .await;
 
         let client = build_client().unwrap();
-        let url = format!("{}/hook", server.uri());
+        let url    = format!("{}/hook", server.uri());
 
         let (tx, rx) = oneshot::channel::<()>();
         // Trigger shutdown immediately.
         let _ = tx.send(());
 
         let result = send_webhook_with_backoff(
-            &client,
-            &url,
-            &sample_payload(),
-            None,
-            Duration::from_secs(60),
-            rx,
-        )
-        .await;
+            &client, &url, &sample_payload(), None, Duration::from_secs(60), rx,
+        ).await;
         assert!(result.is_err());
         let msg = result.unwrap_err().to_string();
-        assert!(
-            msg.contains("shutdown") || msg.contains("aborted") || msg.contains("retry"),
-            "expected shutdown-related error, got: {}",
-            msg
-        );
+        assert!(msg.contains("shutdown") || msg.contains("aborted") || msg.contains("retry"),
+            "expected shutdown-related error, got: {}", msg);
     }
 
     /// Issue #553: an empty filter delivers every rule type.
@@ -1775,11 +2424,7 @@ mod tests {
         let body = b"{\"hello\":\"world\"}";
         let sig = sign_payload(secret, body);
         assert!(sig.starts_with("sha256="));
-        assert!(verify_signature_constant_time(
-            secret.as_bytes(),
-            body,
-            &sig
-        ));
+        assert!(verify_signature_constant_time(secret.as_bytes(), body, &sig));
         assert!(!verify_signature_constant_time(b"wrong", body, &sig));
     }
 
@@ -1790,13 +2435,10 @@ mod tests {
         assert!(p.label.contains("My Contract"));
         assert_eq!(p.rule_triggered, "TestWebhook");
         assert_eq!(p.contract_id.len(), 56, "contract_id must be 56 characters");
-        assert!(
-            p.contract_id.starts_with('C'),
-            "contract_id must start with 'C'"
-        );
+        assert!(p.contract_id.starts_with('C'), "contract_id must start with 'C'");
         assert!(p.horizon_link.contains("/transactions/"));
         assert!(p.explorer_link.contains("stellar.expert"));
-        assert!(p.contract_type == *"soroban");
+        assert_eq!(p.contract_type, ContractType::Soroban);
     }
 
     /// Issue #351: test_payload serializes contract_type as "soroban".
@@ -1813,14 +2455,10 @@ mod tests {
         use txwatch_config::Network;
 
         let p = test_payload_with_network(
-            "Label",
-            "https://example.com/hook",
-            &Network::Mainnet,
-            "https://horizon.stellar.org",
+            "Label", "https://example.com/hook",
+            &Network::Mainnet, "https://horizon.stellar.org",
         );
-        assert!(p
-            .horizon_link
-            .starts_with("https://horizon.stellar.org/transactions/"));
+        assert!(p.horizon_link.starts_with("https://horizon.stellar.org/transactions/"));
         assert!(p.explorer_link.contains("/explorer/public/"));
         assert!(!p.explorer_link.contains("/explorer/mainnet/"));
         assert!(p.explorer_link.contains(&p.transaction_hash));
@@ -1847,15 +2485,15 @@ mod tests {
             .await;
 
         let client = build_client().unwrap();
-        let url = format!("{}/hook", server.uri());
+        let url    = format!("{}/hook", server.uri());
         let result = send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown()).await;
         assert!(result.is_ok());
     }
 
     #[tokio::test]
     async fn content_length_header_is_present_and_correct() {
-        let server = MockServer::start().await;
-        let body = serde_json::to_string(&sample_payload()).unwrap();
+        let server  = MockServer::start().await;
+        let body    = serde_json::to_string(&sample_payload()).unwrap();
 
         Mock::given(method("POST"))
             .and(path("/hook"))
@@ -1866,7 +2504,7 @@ mod tests {
             .await;
 
         let client = Client::new();
-        let url = format!("{}/hook", server.uri());
+        let url    = format!("{}/hook", server.uri());
         let result = send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown()).await;
         assert!(result.is_ok());
     }
@@ -1894,12 +2532,7 @@ mod tests {
         let client = build_client().unwrap();
         let url = format!("{}/hook", server.uri());
         let delivery = send_webhook_with_compression_test(
-            &client,
-            &url,
-            &payload,
-            Some(secret),
-            true,
-            Duration::ZERO,
+            &client, &url, &payload, Some(secret), true, Duration::ZERO,
         )
         .await
         .expect("compressed delivery should succeed");
@@ -1921,12 +2554,7 @@ mod tests {
         assert_eq!(decompressed, json_body);
 
         // Signature is computed over the uncompressed JSON body.
-        let sig = req
-            .headers
-            .get("x-txwatch-signature")
-            .unwrap()
-            .to_str()
-            .unwrap();
+        let sig = req.headers.get("x-txwatch-signature").unwrap().to_str().unwrap();
         assert!(verify_signature_constant_time(
             secret.as_bytes(),
             json_body.as_bytes(),
@@ -1951,9 +2579,11 @@ mod tests {
 
         let client = build_client().unwrap();
         let url = format!("{}/hook", server.uri());
-        send_webhook_with_compression_test(&client, &url, &payload, None, false, Duration::ZERO)
-            .await
-            .expect("uncompressed delivery should succeed");
+        send_webhook_with_compression_test(
+            &client, &url, &payload, None, false, Duration::ZERO,
+        )
+        .await
+        .expect("uncompressed delivery should succeed");
 
         let requests = server.received_requests().await.unwrap();
         assert_eq!(requests.len(), 1);
@@ -2034,9 +2664,14 @@ mod tests {
         let client = build_tls_client(&tls).expect("build_tls_client should succeed");
         let url = server.url("/hook");
         // Zero backoff keeps the test fast; the handshake must still fail.
-        let result =
-            send_webhook_with_backoff_test(&client, &url, &sample_payload(), None, Duration::ZERO)
-                .await;
+        let result = send_webhook_with_backoff_test(
+            &client,
+            &url,
+            &sample_payload(),
+            None,
+            Duration::ZERO,
+        )
+        .await;
         assert!(
             result.is_err(),
             "delivery with an untrusted client cert must fail, got: {:?}",
@@ -2054,15 +2689,18 @@ mod tests {
         let server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path("/hook"))
-            .respond_with(ResponseTemplate::new(429).insert_header("Retry-After", "2"))
+            .respond_with(
+                ResponseTemplate::new(429).insert_header("Retry-After", "2"),
+            )
             .mount(&server)
             .await;
 
         let client = build_client().unwrap();
         let url = format!("{}/hook", server.uri());
-        let result =
-            send_webhook_with_backoff_test(&client, &url, &sample_payload(), None, Duration::ZERO)
-                .await;
+        let result = send_webhook_with_backoff_test(
+            &client, &url, &sample_payload(), None, Duration::ZERO,
+        )
+        .await;
         assert!(result.is_err());
 
         // Reconstruct the schedule the same way the terminal log does.
@@ -2090,6 +2728,30 @@ mod tests {
         assert_eq!(deltas.len(), MAX_ATTEMPT_DELTAS_LOGGED);
     }
 
+    /// Issue #658: `Debug` output of delivery/config types must never contain
+    /// private key material.
+    #[test]
+    fn debug_output_never_contains_key_material() {
+        let canary = "CANARY-PRIVATE-KEY-MATERIAL-658";
+        let tls = TlsConfig {
+            client_cert: "/tmp/client.crt".into(),
+            client_key: format!("/tmp/{}", canary),
+            ca_cert: Some("/tmp/ca.crt".into()),
+        };
+        let snap = DeliveryConfigSnapshot::new(
+            "https://example.com/hook",
+            None,
+            Some(&tls),
+            Some(canary),
+        );
+        let debug = format!("{:?}", snap);
+        assert!(
+            !debug.contains(canary),
+            "Debug output must not contain key material: {}",
+            debug
+        );
+    }
+
     /// Issue #362 / #466: `build_pinned_cert_client` trusts the pinned CA and
     /// delivers successfully against a server presenting a cert signed by it.
     #[tokio::test]
@@ -2097,8 +2759,8 @@ mod tests {
         let pki = generate_pki();
         let server = TlsMockServer::start(&pki).await;
 
-        let client =
-            build_pinned_cert_client(&pki.ca_pem).expect("build_pinned_cert_client should succeed");
+        let client = build_pinned_cert_client(&pki.ca_pem)
+            .expect("build_pinned_cert_client should succeed");
         let url = server.url("/hook");
         let delivery = send_webhook(&client, &url, &sample_payload(), None, dummy_shutdown())
             .await
@@ -2133,6 +2795,83 @@ mod tests {
         assert_eq!(batches[0].rules_triggered[1].rule_triggered, "RuleC");
         assert_eq!(batches[1].transaction_hash, "tx2");
         assert_eq!(batches[1].rule_count, 1);
+    }
+
+    #[test]
+    fn batch_envelope_echoes_routing_metadata_and_rule_names_in_member_order() {
+        let tags = HashMap::from([
+            ("team".to_string(), "payments".to_string()),
+            ("env".to_string(), "prod".to_string()),
+        ]);
+        let mut first = payload_with_rule("tx1", "RuleA");
+        first.tags = Some(tags.clone());
+        let mut second = payload_with_rule("tx1", "RuleB");
+        second.tags = Some(tags.clone());
+
+        let batches = group_by_transaction(&[first.clone(), second.clone()]);
+        assert_eq!(batches.len(), 1);
+        let batch = &batches[0];
+
+        for member in &batch.rules_triggered {
+            assert_eq!(batch.contract_id, member.contract_id);
+            assert_eq!(batch.network, member.network);
+            assert_eq!(batch.tags, member.tags);
+        }
+        assert_eq!(batch.contract_id, first.contract_id);
+        assert_eq!(batch.network, first.network);
+        assert_eq!(batch.tags, Some(tags));
+        assert_eq!(batch.rule_names, vec!["RuleA", "RuleB"]);
+    }
+
+    #[tokio::test]
+    async fn batched_json_envelope_contains_routing_fields() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let tags = HashMap::from([("team".to_string(), "payments".to_string())]);
+        let mut first = payload_with_rule("tx1", "RuleA");
+        first.tags = Some(tags.clone());
+        let mut second = payload_with_rule("tx1", "RuleB");
+        second.tags = Some(tags.clone());
+
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let results = dispatch_alerts(
+            &client,
+            &url,
+            &[first.clone(), second.clone()],
+            None,
+            true,
+            dummy_shutdown(),
+        )
+        .await;
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_ok());
+
+        let requests = server.received_requests().await.unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+        assert_eq!(body["contract_id"], first.contract_id);
+        assert_eq!(body["network"], "testnet");
+        assert_eq!(body["tags"]["team"], "payments");
+        assert_eq!(body["rule_names"], serde_json::json!(["RuleA", "RuleB"]));
+        assert_eq!(body["rule_count"], 2);
+    }
+
+    #[test]
+    fn batch_envelope_omits_tags_when_members_have_none() {
+        let payloads = vec![
+            payload_with_rule("tx1", "RuleA"),
+            payload_with_rule("tx1", "RuleB"),
+        ];
+        let batches = group_by_transaction(&payloads);
+        let body = serde_json::to_value(&batches[0]).unwrap();
+        assert!(body.get("tags").is_none());
+        assert_eq!(body["rule_names"], serde_json::json!(["RuleA", "RuleB"]));
     }
 
     #[tokio::test]
@@ -2182,8 +2921,7 @@ mod tests {
             payload_with_rule("tx1", "RuleA"),
             payload_with_rule("tx1", "RuleB"),
         ];
-        let results =
-            dispatch_alerts(&client, &url, &payloads, None, false, dummy_shutdown()).await;
+        let results = dispatch_alerts(&client, &url, &payloads, None, false, dummy_shutdown()).await;
         assert_eq!(results.len(), 2);
         assert!(results.iter().all(|r| r.is_ok()));
 
@@ -2200,11 +2938,26 @@ mod tests {
 
     #[test]
     fn delivery_config_changed_detects_url_and_tls_changes() {
-        let base = DeliveryConfigSnapshot::new("https://a.example/hook", None, None, None);
-        let same = DeliveryConfigSnapshot::new("https://a.example/hook", None, None, None);
+        let base = DeliveryConfigSnapshot::new(
+            "https://a.example/hook",
+            None,
+            None,
+            None,
+        );
+        let same = DeliveryConfigSnapshot::new(
+            "https://a.example/hook",
+            None,
+            None,
+            None,
+        );
         assert!(!delivery_config_changed(&base, &same));
 
-        let url_changed = DeliveryConfigSnapshot::new("https://b.example/hook", None, None, None);
+        let url_changed = DeliveryConfigSnapshot::new(
+            "https://b.example/hook",
+            None,
+            None,
+            None,
+        );
         assert!(delivery_config_changed(&base, &url_changed));
 
         let tls = TlsConfig {
@@ -2212,8 +2965,12 @@ mod tests {
             client_key: "/tmp/c.key".into(),
             ca_cert: None,
         };
-        let tls_changed =
-            DeliveryConfigSnapshot::new("https://a.example/hook", None, Some(&tls), None);
+        let tls_changed = DeliveryConfigSnapshot::new(
+            "https://a.example/hook",
+            None,
+            Some(&tls),
+            None,
+        );
         assert!(delivery_config_changed(&base, &tls_changed));
     }
 
@@ -2222,10 +2979,7 @@ mod tests {
         let settings = HttpClientSettings::default();
         let snap = DeliveryConfigSnapshot::new("https://a.example/hook", None, None, None);
         let rebuilt = rebuild_webhook_client("ContractA", &snap, &snap, &settings).unwrap();
-        assert!(
-            rebuilt.is_none(),
-            "unchanged delivery config must not rebuild"
-        );
+        assert!(rebuilt.is_none(), "unchanged delivery config must not rebuild");
     }
 
     #[tokio::test]
@@ -2240,24 +2994,26 @@ mod tests {
             .await;
 
         let settings = HttpClientSettings::default();
-        let old_snap =
-            DeliveryConfigSnapshot::new(&format!("{}/hook", old_server.uri()), None, None, None);
-        let new_snap =
-            DeliveryConfigSnapshot::new(&format!("{}/hook", new_server.uri()), None, None, None);
+        let old_snap = DeliveryConfigSnapshot::new(
+            &format!("{}/hook", old_server.uri()),
+            None,
+            None,
+            None,
+        );
+        let new_snap = DeliveryConfigSnapshot::new(
+            &format!("{}/hook", new_server.uri()),
+            None,
+            None,
+            None,
+        );
 
         let client = rebuild_webhook_client("ContractA", &old_snap, &new_snap, &settings)
             .unwrap()
             .expect("URL change must trigger rebuild");
 
-        send_webhook(
-            &client,
-            &new_snap.webhook_url,
-            &sample_payload(),
-            None,
-            dummy_shutdown(),
-        )
-        .await
-        .expect("delivery to new receiver should succeed");
+        send_webhook(&client, &new_snap.webhook_url, &sample_payload(), None, dummy_shutdown())
+            .await
+            .expect("delivery to new receiver should succeed");
 
         assert!(old_server.received_requests().await.unwrap().is_empty());
         assert_eq!(new_server.received_requests().await.unwrap().len(), 1);
@@ -2303,6 +3059,357 @@ mod tests {
         assert_eq!(delivery.final_status, 200);
     }
 
+    // ── Batched vs per-rule delivery parity (Issue #648) ──────────────────────
+    //
+    // Deterministic rule order: `dispatch_alerts` (and `group_by_transaction`)
+    // preserve the first-seen order of payloads as supplied by the caller. For a
+    // single transaction firing three rules, non-batch mode sends three POSTs in
+    // that order and batch mode sends one POST whose `rules_triggered` array
+    // lists the same three payloads in the same order. The parity test below
+    // asserts that both modes deliver identical information: same rule types,
+    // transaction hashes, counts, per-payload idempotency material, and
+    // signature headers, with no payload dropped or duplicated.
+
+    /// Issue #648: batched and per-rule delivery must carry identical member
+    /// payloads (same rule types, transaction hashes, counts, idempotency
+    /// material, and signatures) in deterministic first-seen rule order.
+    #[tokio::test]
+    async fn batched_and_per_rule_delivery_have_content_parity() {
+        let secret = "parity-test-secret";
+        let tx_hash = "tx-parity-0001";
+        let payloads = vec![
+            payload_with_rule(tx_hash, "RuleA"),
+            payload_with_rule(tx_hash, "RuleB"),
+            payload_with_rule(tx_hash, "RuleC"),
+        ];
+
+        // ── Non-batch mode: expect three POSTs, one per rule ──────────────────
+        let per_rule_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(3)
+            .mount(&per_rule_server)
+            .await;
+
+        let client = build_client().unwrap();
+        let per_rule_url = format!("{}/hook", per_rule_server.uri());
+        let per_rule_results = dispatch_alerts(
+            &client,
+            &per_rule_url,
+            &payloads,
+            Some(secret),
+            false,
+            dummy_shutdown(),
+        )
+        .await;
+        assert_eq!(per_rule_results.len(), 3, "non-batch mode must send one POST per rule");
+        assert!(per_rule_results.iter().all(|r| r.is_ok()));
+
+        let per_rule_requests = per_rule_server.received_requests().await.unwrap();
+        assert_eq!(per_rule_requests.len(), 3, "non-batch mode must send exactly three POSTs");
+
+        // ── Batch mode: expect one POST containing all three rules ────────────
+        let batch_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&batch_server)
+            .await;
+
+        let batch_url = format!("{}/hook", batch_server.uri());
+        let batch_results = dispatch_alerts(
+            &client,
+            &batch_url,
+            &payloads,
+            Some(secret),
+            true,
+            dummy_shutdown(),
+        )
+        .await;
+        assert_eq!(batch_results.len(), 1, "batch mode must send one POST per transaction");
+        assert!(batch_results[0].is_ok());
+
+        let batch_requests = batch_server.received_requests().await.unwrap();
+        assert_eq!(batch_requests.len(), 1, "batch mode must send exactly one POST");
+
+        // ── Extract per-rule payloads from non-batch mode ─────────────────────
+        let per_rule_bodies: Vec<serde_json::Value> = per_rule_requests
+            .iter()
+            .map(|req| serde_json::from_slice(&req.body).unwrap())
+            .collect();
+
+        // ── Extract member payloads from batch mode ───────────────────────────
+        let batch_body: serde_json::Value =
+            serde_json::from_slice(&batch_requests[0].body).unwrap();
+        assert_eq!(batch_body["transaction_hash"], tx_hash);
+        assert_eq!(batch_body["rule_count"], 3);
+        let batch_rules = batch_body["rules_triggered"]
+            .as_array()
+            .expect("batch body must contain rules_triggered array");
+        assert_eq!(batch_rules.len(), 3, "batch must contain all three rule payloads");
+
+        // ── Parity: rule types, transaction hashes, counts, order ─────────────
+        let per_rule_types: Vec<&str> = per_rule_bodies
+            .iter()
+            .map(|b| b["rule_triggered"].as_str().unwrap())
+            .collect();
+        let batch_types: Vec<&str> = batch_rules
+            .iter()
+            .map(|b| b["rule_triggered"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            per_rule_types,
+            vec!["RuleA", "RuleB", "RuleC"],
+            "non-batch mode must deliver rules in first-seen order"
+        );
+        assert_eq!(
+            batch_types, per_rule_types,
+            "batch mode must deliver the same rule types in the same order"
+        );
+
+        for body in per_rule_bodies.iter().chain(batch_rules.iter()) {
+            assert_eq!(body["transaction_hash"], tx_hash);
+        }
+
+        // No payload dropped or duplicated: each rule type appears exactly once.
+        for rule in ["RuleA", "RuleB", "RuleC"] {
+            assert_eq!(
+                per_rule_types.iter().filter(|&&r| r == rule).count(),
+                1,
+                "non-batch mode must contain {} exactly once",
+                rule
+            );
+            assert_eq!(
+                batch_types.iter().filter(|&&r| r == rule).count(),
+                1,
+                "batch mode must contain {} exactly once",
+                rule
+            );
+        }
+
+        // ── Parity: per-payload idempotency material and signatures ───────────
+        // Non-batch mode sends an idempotency key and signature per rule; batch
+        // mode sends one batch-level idempotency key and a signature over the
+        // whole batch body. Both must be present and verifiable.
+        for (req, body) in per_rule_requests.iter().zip(per_rule_bodies.iter()) {
+            let idem = req
+                .headers
+                .get("x-txwatch-idempotency-key")
+                .expect("non-batch request must carry idempotency key")
+                .to_str()
+                .unwrap();
+            let expected_idem = format!(
+                "{}:{}:{}",
+                body["contract_id"].as_str().unwrap(),
+                tx_hash,
+                body["rule_type"].as_str().unwrap()
+            );
+            assert_eq!(idem, expected_idem, "per-rule idempotency key must match payload");
+
+            let sig = req
+                .headers
+                .get("x-txwatch-signature")
+                .expect("non-batch request must carry signature")
+                .to_str()
+                .unwrap();
+            assert!(verify_signature_constant_time(
+                secret.as_bytes(),
+                &req.body,
+                sig
+            ));
+        }
+
+        let batch_req = &batch_requests[0];
+        let batch_idem = batch_req
+            .headers
+            .get("x-txwatch-idempotency-key")
+            .expect("batch request must carry idempotency key")
+            .to_str()
+            .unwrap();
+        let expected_batch_key = batch_idempotency_key(&group_by_transaction(&payloads)[0]);
+        assert_eq!(batch_idem, expected_batch_key);
+        assert_eq!(
+            batch_req.headers.get("x-txwatch-batched").unwrap(),
+            "true"
+        );
+        let batch_sig = batch_req
+            .headers
+            .get("x-txwatch-signature")
+            .expect("batch request must carry signature")
+            .to_str()
+            .unwrap();
+        assert!(verify_signature_constant_time(
+            secret.as_bytes(),
+            &batch_req.body,
+            batch_sig
+        ));
+    }
+
+    /// Issue #628: the HMAC signature covers the uncompressed JSON body for
+    /// both compressed and uncompressed deliveries. A receiver must decompress
+    /// a `Content-Encoding: gzip` body before verifying.
+    #[tokio::test]
+    async fn signature_verifies_against_uncompressed_body_for_both_encodings() {
+        use flate2::read::GzDecoder;
+        use std::io::Read;
+
+        let secret = "hmac-contract-secret";
+        let payload = sample_payload();
+        let expected_json = serde_json::to_string(&payload).unwrap();
+
+        for compress in [false, true] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .and(path("/hook"))
+                .respond_with(ResponseTemplate::new(200))
+                .expect(1)
+                .mount(&server)
+                .await;
+
+            let client = build_client().unwrap();
+            let url = format!("{}/hook", server.uri());
+            send_webhook_with_compression_test(
+                &client,
+                &url,
+                &payload,
+                Some(secret),
+                compress,
+                Duration::ZERO,
+            )
+            .await
+            .expect("delivery should succeed");
+
+            let requests = server.received_requests().await.unwrap();
+            assert_eq!(requests.len(), 1);
+            let req = &requests[0];
+
+            // Receiver-side verification: decompress first when gzip is used.
+            let uncompressed: Vec<u8> = if compress {
+                assert_eq!(
+                    req.headers.get("content-encoding").unwrap(),
+                    "gzip",
+                    "compressed delivery must advertise gzip"
+                );
+                let mut decoder = GzDecoder::new(req.body.as_slice());
+                let mut out = Vec::new();
+                decoder.read_to_end(&mut out).unwrap();
+                out
+            } else {
+                assert!(
+                    !req.headers.contains_key("content-encoding"),
+                    "uncompressed delivery must not set Content-Encoding"
+                );
+                req.body.clone()
+            };
+
+            assert_eq!(
+                String::from_utf8(uncompressed.clone()).unwrap(),
+                expected_json,
+                "decompressed body must equal the serialized payload"
+            );
+
+            let sig = req
+                .headers
+                .get("x-txwatch-signature")
+                .expect("signature header must be present")
+                .to_str()
+                .unwrap();
+            assert!(
+                verify_signature_constant_time(secret.as_bytes(), &uncompressed, sig),
+                "signature must verify against the uncompressed body (compress={})",
+                compress
+            );
+            // Verifying against the raw (possibly compressed) wire bytes must fail
+            // when compression is enabled, proving the decompress-first contract.
+            if compress {
+                assert!(
+                    !verify_signature_constant_time(secret.as_bytes(), &req.body, sig),
+                    "signature must not verify against the compressed wire bytes"
+                );
+            }
+        }
+    }
+
+    /// Issue #634: a permanent failure writes exactly one JSONL line with the
+    /// full payload to the configured dead-letter file.
+    #[tokio::test]
+    async fn permanent_failure_writes_one_dead_letter_line() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        let dir = TempDir::new();
+        let dlq_path = dir.path.join("dead-letter.jsonl");
+        let config = DeadLetterConfig::new(&dlq_path);
+
+        let payload = sample_payload();
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let result = send_webhook_with_dead_letter_test(
+            &client,
+            &url,
+            &payload,
+            None,
+            false,
+            Duration::ZERO,
+            &config,
+        )
+        .await;
+        assert!(result.is_err(), "persistent 500 must fail permanently");
+
+        let contents = fs::read_to_string(&dlq_path).expect("dead-letter file must exist");
+        let lines: Vec<&str> = contents.lines().filter(|l| !l.trim().is_empty()).collect();
+        assert_eq!(lines.len(), 1, "exactly one JSONL line must be written");
+
+        let record: DeadLetterRecord = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(record.url, url);
+        assert_eq!(record.contract_id, payload.contract_id);
+        assert_eq!(record.attempts, MAX_RETRIES);
+        assert!(record.last_error.contains("500"));
+        assert!(!record.first_attempt_iso.is_empty());
+        assert_eq!(
+            serde_json::to_value(&record.payload).unwrap(),
+            serde_json::to_value(&payload).unwrap(),
+            "dead-letter record must carry the full payload"
+        );
+
+        // Reading back through the helper yields the same record.
+        let records = read_dead_letters(&dlq_path).unwrap();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].contract_id, payload.contract_id);
+    }
+
+    /// Issue #634: the dead-letter file rotates once it would exceed max_bytes.
+    #[test]
+    fn dead_letter_file_rotates_beyond_max_bytes() {
+        let dir = TempDir::new();
+        let dlq_path = dir.path.join("dead-letter.jsonl");
+        let config = DeadLetterConfig::new(&dlq_path).with_max_bytes(64);
+
+        let payload = sample_payload();
+        let record = DeadLetterRecord {
+            payload: payload.clone(),
+            url: "https://example.com/hook".into(),
+            contract_id: payload.contract_id.clone(),
+            first_attempt_iso: "2024-01-01T00:00:00Z".into(),
+            attempts: MAX_RETRIES,
+            last_error: "HTTP 500".into(),
+        };
+
+        append_dead_letter(&config, &record).unwrap();
+        append_dead_letter(&config, &record).unwrap();
+
+        let rotated = rotated_path(&dlq_path);
+        assert!(rotated.exists(), "previous file must be rotated to .1");
+        assert_eq!(read_dead_letters(&dlq_path).unwrap().len(), 1);
+        assert_eq!(read_dead_letters(&rotated).unwrap().len(), 1);
+    }
+
     #[tokio::test]
     async fn batched_webhook_signature_covers_batch_body() {
         let server = MockServer::start().await;
@@ -2333,5 +3440,430 @@ mod tests {
             body.as_bytes(),
             sig.to_str().unwrap()
         ));
+    }
+
+    /// Reads a counter's current value from the default Prometheus registry.
+    #[cfg(feature = "metrics")]
+    fn counter_value(name: &str) -> f64 {
+        prometheus::gather()
+            .iter()
+            .find(|family| family.get_name() == name)
+            .and_then(|family| family.get_metric().first().map(|m| m.get_counter().get_value()))
+            .unwrap_or(0.0)
+    }
+
+    /// Issue #747: both new series register, and the failure counter carries the
+    /// documented `reason` label with bounded values.
+    #[cfg(feature = "metrics")]
+    #[test]
+    fn webhook_retry_and_failure_counters_register() {
+        inc_webhook_retry_attempt();
+        inc_webhook_failure("http_5xx");
+        inc_webhook_failure("not-a-bucket");
+
+        let families = prometheus::gather();
+        let retry = families
+            .iter()
+            .find(|family| family.get_name() == "txwatch_webhook_retry_attempts_total")
+            .expect("txwatch_webhook_retry_attempts_total should be registered");
+        assert!(retry.get_metric()[0].get_counter().get_value() >= 1.0);
+
+        let failures = families
+            .iter()
+            .find(|family| family.get_name() == "txwatch_webhook_failures_total")
+            .expect("txwatch_webhook_failures_total should be registered");
+        let labelled: Vec<&str> = failures
+            .get_metric()
+            .iter()
+            .filter(|metric| {
+                metric.get_label().iter().any(|label| label.get_name() == "reason")
+            })
+            .filter_map(|metric| {
+                metric
+                    .get_label()
+                    .iter()
+                    .find(|label| label.get_name() == "reason")
+                    .map(|label| label.get_value())
+            })
+            .collect();
+        assert!(labelled.contains(&"http_5xx"));
+        assert!(
+            labelled.contains(&"unknown"),
+            "unbucketed reasons must fall back to the `unknown` bucket"
+        );
+    }
+
+    /// Issue #747: a transient 500 followed by a 200 increments the retry
+    /// counter exactly once and the permanent-failure counter zero times.
+    #[cfg(feature = "metrics")]
+    #[tokio::test]
+    async fn transient_failure_then_success_counts_retry_but_not_failure() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(500))
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let retries_before = counter_value("txwatch_webhook_retry_attempts_total");
+        let client = build_client().unwrap();
+        let url    = format!("{}/hook", server.uri());
+        let delivery = send_webhook_with_backoff_test(
+            &client, &url, &sample_payload(), None, Duration::ZERO,
+        )
+        .await
+        .expect("second attempt should succeed");
+        assert_eq!(delivery.attempts, 2);
+        assert_eq!(
+            counter_value("txwatch_webhook_retry_attempts_total"),
+            retries_before + 1.0
+        );
+
+        let failures = prometheus::gather()
+            .into_iter()
+            .find(|family| family.get_name() == "txwatch_webhook_failures_total");
+        assert!(
+            failures.is_none()
+                || failures
+                    .unwrap()
+                    .get_metric()
+                    .iter()
+                    .all(|metric| metric.get_counter().get_value() == 0.0),
+            "no permanent failure should be counted for a transient error"
+        );
+    }
+
+    /// Issue #747: HTTP status classes map to the documented reason buckets.
+    #[test]
+    fn status_failure_reason_buckets_status_classes() {
+        assert_eq!(status_failure_reason(500), "http_5xx");
+        assert_eq!(status_failure_reason(503), "http_5xx");
+        assert_eq!(status_failure_reason(404), "http_4xx");
+        assert_eq!(status_failure_reason(429), "http_4xx");
+        assert_eq!(status_failure_reason(301), "redirect");
+        assert_eq!(status_failure_reason(200), "unknown");
+    }
+
+    /// Issue #745: batch envelopes carry the suppression annotation only when a
+    /// grouped payload has one, so both golden shapes stay stable.
+    #[test]
+    fn batched_payload_carries_suppressed_annotation_only_when_present() {
+        let mut annotated = payload_with_rule("tx1", "RuleA");
+        let mut counts = BTreeMap::new();
+        counts.insert("RuleA".to_string(), 2);
+        annotated.suppressed_since_last = Some(counts);
+
+        let annotated_batch = group_by_transaction(&[annotated]);
+        let json = serde_json::to_value(&annotated_batch[0]).unwrap();
+        assert_eq!(json["suppressed_since_last"]["RuleA"], 2);
+
+        let plain_batch = group_by_transaction(&[payload_with_rule("tx2", "RuleB")]);
+        let plain = serde_json::to_value(&plain_batch[0]).unwrap();
+        assert!(plain.get("suppressed_since_last").is_none());
+    }
+
+    // ── Issue #629: batch idempotency key & body shape ────────────────────────
+
+    #[test]
+    fn batch_idempotency_key_is_deterministic_order_independent_and_distinct() {
+        let p_a = payload_with_rule("tx-batch-1", "LargeTransfer");
+        let p_b = payload_with_rule("tx-batch-1", "AdminFunctionCalled");
+
+        let batch_ab = &group_by_transaction(&[p_a.clone(), p_b.clone()])[0];
+        let batch_ba = &group_by_transaction(&[p_b.clone(), p_a.clone()])[0];
+
+        let key_ab = batch_idempotency_key(batch_ab);
+        let key_ba = batch_idempotency_key(batch_ba);
+        assert_eq!(key_ab, key_ba, "rule ordering must not change the batch key");
+        assert!(
+            key_ab.starts_with(&format!("{}:tx-batch-1:batch[2:", p_a.contract_id)),
+            "unexpected batch key format: {key_ab}"
+        );
+        assert_ne!(
+            key_ab,
+            format!("{}:tx-batch-1:LargeTransfer", p_a.contract_id),
+            "batch key must differ from single-rule keys"
+        );
+        assert_ne!(
+            key_ab,
+            format!("{}:tx-batch-1:AdminFunctionCalled", p_b.contract_id),
+            "batch key must differ from single-rule keys"
+        );
+
+        // Different rule set of same size on same tx yields a distinct key.
+        let p_c = payload_with_rule("tx-batch-1", "HighFee");
+        let batch_ac = &group_by_transaction(&[p_a, p_c])[0];
+        assert_ne!(key_ab, batch_idempotency_key(batch_ac));
+    }
+
+    #[tokio::test]
+    async fn two_rule_batch_webhook_emits_batch_key_and_documented_body() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        let mut p1 = payload_with_rule("tx-two-rule", "LargeTransfer");
+        p1.rule_name = Some("Whale transfer".into());
+        let p2 = payload_with_rule("tx-two-rule", "AdminFunctionCalled");
+
+        let payloads = vec![p1.clone(), p2.clone()];
+        let expected_batch = &group_by_transaction(&payloads)[0];
+        let expected_key = batch_idempotency_key(expected_batch);
+        let secret = "batch-secret";
+
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let results = dispatch_alerts(
+            &client,
+            &url,
+            &payloads,
+            Some(secret),
+            true,
+            dummy_shutdown(),
+        )
+        .await;
+        assert_eq!(results.len(), 1);
+        assert!(results[0].is_ok());
+
+        let requests = server.received_requests().await.unwrap();
+        assert_eq!(requests.len(), 1);
+        let req = &requests[0];
+
+        let idem = req
+            .headers
+            .get("x-txwatch-idempotency-key")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(idem, expected_key);
+        assert_eq!(req.headers.get("x-txwatch-batched").unwrap(), "true");
+
+        let sig = req
+            .headers
+            .get("x-txwatch-signature")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(verify_signature_constant_time(
+            secret.as_bytes(),
+            &req.body,
+            sig
+        ));
+
+        let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+        assert_eq!(body["transaction_hash"], "tx-two-rule");
+        assert_eq!(body["contract_id"], p1.contract_id);
+        assert_eq!(body["rule_count"], 2);
+        let members = body["rules_triggered"].as_array().unwrap();
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0]["rule_name"], "Whale transfer");
+        assert!(members[1]["rule_name"].is_null());
+
+        // Retrying the same batch produces the identical idempotency key.
+        let retry_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&retry_server)
+            .await;
+        let retry_url = format!("{}/hook", retry_server.uri());
+        let retry_res = send_batched_webhook(
+            &client,
+            &retry_url,
+            expected_batch,
+            Some(secret),
+            dummy_shutdown(),
+        )
+        .await;
+        assert!(retry_res.is_ok());
+        let retry_reqs = retry_server.received_requests().await.unwrap();
+        assert_eq!(
+            retry_reqs[0]
+                .headers
+                .get("x-txwatch-idempotency-key")
+                .unwrap()
+                .to_str()
+                .unwrap(),
+            expected_key
+        );
+    }
+
+    // ── Issue #635: honour Retry-After on webhook retries ─────────────────────
+
+    #[test]
+    fn parse_retry_after_directive_parses_clamps_and_rejects_malformed() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(parse_retry_after_directive(&headers, 300), None);
+
+        headers.insert(reqwest::header::RETRY_AFTER, "30".parse().unwrap());
+        assert_eq!(
+            parse_retry_after_directive(&headers, 300),
+            Some(RetryAfterDirective {
+                raw_secs: 30,
+                honoured_secs: 30,
+                clamped: false,
+            })
+        );
+
+        headers.insert(reqwest::header::RETRY_AFTER, "600".parse().unwrap());
+        assert_eq!(
+            parse_retry_after_directive(&headers, 300),
+            Some(RetryAfterDirective {
+                raw_secs: 600,
+                honoured_secs: 300,
+                clamped: true,
+            })
+        );
+
+        for invalid in ["", "not-a-number", "-5", "12.5"] {
+            headers.insert(reqwest::header::RETRY_AFTER, invalid.parse().unwrap());
+            assert_eq!(
+                parse_retry_after_directive(&headers, 300),
+                None,
+                "invalid header {invalid:?} should fall back to exponential backoff"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn webhook_503_honours_retry_after_30_secs() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(
+                ResponseTemplate::new(503).insert_header("Retry-After", "30"),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let start = std::time::Instant::now();
+        let res = send_webhook_with_backoff_opts_dlq(
+            &client,
+            &url,
+            &sample_payload(),
+            None,
+            false,
+            HeaderMap::new(),
+            Duration::ZERO,
+            &DeadLetterConfig::disabled(),
+            DEFAULT_MAX_RETRY_AFTER_SECS,
+            dummy_shutdown(),
+        )
+        .await;
+        let elapsed = start.elapsed();
+
+        assert!(res.is_ok());
+        assert_eq!(res.unwrap().attempts, 2);
+        assert!(
+            elapsed >= Duration::from_secs(29),
+            "expected ~30s Retry-After delay, got {:?}",
+            elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_retry_after_is_clamped_to_configured_maximum() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(
+                ResponseTemplate::new(429).insert_header("Retry-After", "999"),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let start = std::time::Instant::now();
+        let res = send_webhook_with_backoff_opts_dlq(
+            &client,
+            &url,
+            &sample_payload(),
+            None,
+            false,
+            HeaderMap::new(),
+            Duration::ZERO,
+            &DeadLetterConfig::disabled(),
+            1, // clamp to 1 second
+            dummy_shutdown(),
+        )
+        .await;
+        let elapsed = start.elapsed();
+
+        assert!(res.is_ok());
+        assert!(
+            elapsed >= Duration::from_millis(900) && elapsed < Duration::from_secs(5),
+            "expected Retry-After to be clamped to ~1s, got {:?}",
+            elapsed
+        );
+    }
+
+    #[tokio::test]
+    async fn webhook_retry_falls_back_to_exponential_backoff_on_malformed_retry_after() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(
+                ResponseTemplate::new(503).insert_header("Retry-After", "bogus"),
+            )
+            .up_to_n_times(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/hook"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        let client = build_client().unwrap();
+        let url = format!("{}/hook", server.uri());
+        let start = std::time::Instant::now();
+        let res = send_webhook_with_backoff_opts_dlq(
+            &client,
+            &url,
+            &sample_payload(),
+            None,
+            false,
+            HeaderMap::new(),
+            Duration::from_millis(50),
+            &DeadLetterConfig::disabled(),
+            DEFAULT_MAX_RETRY_AFTER_SECS,
+            dummy_shutdown(),
+        )
+        .await;
+        let elapsed = start.elapsed();
+
+        assert!(res.is_ok());
+        // Attempt 1 fails -> backoff = 50ms * 2^1 = 100ms.
+        assert!(
+            elapsed >= Duration::from_millis(80) && elapsed < Duration::from_secs(2),
+            "expected ~100ms exponential fallback delay, got {:?}",
+            elapsed
+        );
     }
 }

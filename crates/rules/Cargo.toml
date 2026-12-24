@@ -19,3 +19,8 @@ tracing = "0.1"
 [dev-dependencies]
 proptest = "1"
 toml = { workspace = true }
+criterion = "0.5"
+
+[[bench]]
+name = "eval_benchmark"
+harness = false

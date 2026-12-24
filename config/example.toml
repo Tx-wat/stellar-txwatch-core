@@ -1,61 +1,50 @@
 poll_interval_seconds = 10
 # webhook_timeout_seconds = 15   # optional: per-request webhook delivery timeout in seconds (default: 15)
 # batch_alerts_per_tx = true     # optional: group alerts by transaction hash and send a single webhook POST (default: false)
-
-# ---------------------------------------------------------------------------
-# Rule templates (optional)
-# ---------------------------------------------------------------------------
-# Named, reusable rule sets. Define a template once under [rule_templates] and
-# reference it by name from any contract's `rules` list instead of duplicating
-# the same [[contracts.rules]] blocks across many contracts.
-#
-# Template names must be unique. Each template holds a list of rules using the
-# exact same shape as inline [[contracts.rules]] entries. References are
-# expanded before per-rule validation, so a template reference resolves to the
-# identical validated rules as writing them inline. Referencing an unknown
-# template name is a validation error that names the offending contract.
-#
-# A contract's `rules` list may contain template names (strings) and inline
-# rule tables mixed together; the effective rules list is the concatenation of
-# the expanded templates and the inline rules, in the order written.
-
-[rule_templates]
-# Reusable admin-watch rule set: alert on privileged function calls.
-admin-watch = [
-  { type = "AdminFunctionCalled", function_names = ["set_admin", "upgrade", "initialize"] },
-]
-
-# Reusable baseline rule set: alert on failed transactions and large transfers.
-baseline = [
-  { type = "TransactionFailed" },
-  { type = "LargeTransfer", threshold_xlm = 10000 },
-]
+# include_suppressed_annotations = true   # optional: annotate the first payload delivered after suppressed alerts with per-rule-type counts (default: true)
 
 [[contracts]]
 label       = "My Escrow Contract"
 # Replace with your actual Soroban contract address (56 characters, starts with 'C')
-contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+contract_id = "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4"
 network     = "testnet"
 webhook_url = "https://hooks.example.com/my-webhook"
-# webhook_secret = "my-secret-token"   # optional: HMAC-SHA256 signature sent as X-TxWatch-Signature header
-# include_xdr_refs = false             # optional: append raw envelope/result XDR references to alert payloads (#703)
+# webhook_secret = "${TXWATCH_WEBHOOK_SECRET}"   # optional: HMAC-SHA256 signature sent as X-TxWatch-Signature header (load secrets via ${VAR} interpolation, never inline literals)
 # horizon_url = "https://horizon-testnet.stellar.org"   # optional: per-contract Horizon URL override (defaults to the network's public Horizon)
 # webhook_rule_filter = ["LargeTransfer", "TransactionFailed"]   # optional: only deliver alerts whose rule_type is in this list; empty list (default) delivers all rule types
+# webhook_compress = true   # optional: gzip-compress webhook request bodies and send Content-Encoding: gzip (default: false); the HMAC signature is computed over the uncompressed body
 # alert_cooldown_secs = 300   # optional: suppress repeated alerts of the same rule type for 5 minutes
+# webhook_require_https = true   # optional: per-contract override of the global require_https_webhooks flag (true = https:// only, false = allow http://)
 
   # Mixed template reference + inline rule: "baseline" expands to the
   # TransactionFailed and LargeTransfer rules defined above, and the inline
-  # MultiSigThreshold rule is appended after them.
+  # SuccessRateThreshold rule is appended after them.
   rules = ["baseline"]
 
   [[contracts.rules]]
-  type        = "MultiSigThreshold"
-  min_signers = 2   # alert when more than two signatures are attached
+  type            = "SuccessRateThreshold"
+  min_success_rate = 0.95   # alert when success rate drops below 95%
+  window_size      = 100    # over the last 100 transactions
+
+  # Example: LedgerSequenceRange rule (from <= to required).
+  # Fires for transactions whose ledger_sequence falls within [from, to].
+  # Does not fire when Horizon omits ledger_sequence.
+  #  [[contracts.rules]]
+  #  type = "LedgerSequenceRange"
+  #  from = 50000000
+  #  to   = 50100000
+
+  # Example: FunctionCallCount rule (min_count must be >= 1).
+  # Counts invocations of `function_name` per transaction (not per cycle).
+  #  [[contracts.rules]]
+  #  type          = "FunctionCallCount"
+  #  function_name = "mint"
+  #  min_count     = 3
 
 [[contracts]]
 label       = "Mainnet Vault"
 # Replace with your actual Soroban contract address (56 characters, starts with 'C')
-contract_id = "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB"
+contract_id = "CAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQCAIBAEAQMCJ"
 network     = "mainnet"
 webhook_url = "https://hooks.example.com/vault-webhook"
 # horizon_url = "https://my-private-horizon.example.com"   # optional: per-contract Horizon URL override
@@ -82,12 +71,12 @@ webhook_url = "https://hooks.example.com/vault-webhook"
 [[contracts]]
 label       = "Mainnet Bridge Gateway"
 # Replace with your actual Soroban contract address (56 characters, starts with 'C')
-contract_id = "CDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDDD"
+contract_id = "CAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBQGAYDAMBRQDC"
 # network must be one of: mainnet / testnet / futurenet
 network     = "mainnet"
 # webhook_url can differ per contract — this allows routing alerts to different endpoints
 webhook_url = "https://hooks.example.com/bridge-webhook"
-# webhook_secret = "another-secret-token"
+# webhook_secret = "${TXWATCH_BRIDGE_WEBHOOK_SECRET}"   # optional: load secrets via ${VAR} interpolation, never inline literals
 # horizon_url = "https://horizon.stellar.org"   # optional: per-contract Horizon URL override
 # webhook_rule_filter = ["HighFee"]   # optional: only deliver HighFee alerts to this webhook
 
@@ -138,7 +127,8 @@ webhook_url = "https://hooks.example.com/bridge-webhook"
 #    Wrong:  webhook_rule_filter = ["LargeTransfer", "NotARule"]
 #    Error:  unknown rule type "NotARule" in webhook_rule_filter
 #    Fix:    use only valid rule types, e.g. LargeTransfer, AdminFunctionCalled,
-#            TransactionFailed, AnyTransaction, FunctionCalled, HighFee
+#            TransactionFailed, AnyTransaction, FunctionCalled, HighFee,
+#            LedgerSequenceRange, FunctionCallCount
 #            (an empty list delivers all rule types)
 #
 # 6) Unknown rule template reference
@@ -151,3 +141,18 @@ webhook_url = "https://hooks.example.com/bridge-webhook"
 #    Wrong:  two entries named `admin-watch` under [rule_templates]
 #    Error:  duplicate rule template name "admin-watch"
 #    Fix:    give every template a unique name.
+#
+# 8) Plain-HTTP webhook URL with HTTPS enforcement enabled
+#    Wrong:  require_https_webhooks = true
+#            webhook_url = "http://hooks.example.com/my-webhook"
+#    Error:  contract "My Escrow Contract": webhook_url must use https://
+#            (scheme "http" rejected by require_https_webhooks)
+#    Fix:    serve the webhook over TLS (https://...), or set
+#            `webhook_require_https = false` on that contract to override the
+#            global flag for a trusted internal receiver.
+#
+# 9) Duplicate label or contract id across fragments
+#    Wrong:  label = "Mainnet Vault" in both config.toml and conf.d/team-b.toml
+#    Error:  conf.d/team-b.toml: duplicate contract label "Mainnet Vault"
+#    Fix:    labels and contract ids must be unique across the main file and
+#            every fragment in contracts_dir; rename one of them.
