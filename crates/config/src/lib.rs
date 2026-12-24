@@ -715,6 +715,61 @@ impl AlertRule {
     }
 }
 
+// ── SecretString ──────────────────────────────────────────────────────────────
+
+/// A string holding sensitive material (e.g. a webhook secret) (Issue #456).
+///
+/// `Debug` always prints `"<redacted>"`, so a `{:?}` of any struct containing a
+/// `SecretString` — a panic message, a `tracing::debug!(c = ?contract)` call or a
+/// derived-`Debug` dump of the whole config — can never leak the value. There is
+/// deliberately no `Display` or `Serialize` impl; callers must opt in to reading the
+/// plaintext with [`SecretString::expose_secret`].
+#[derive(Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    pub fn new(value: impl Into<String>) -> Self {
+        Self(value.into())
+    }
+
+    /// Returns the plaintext secret. Never log or print the result.
+    pub fn expose_secret(&self) -> &str {
+        &self.0
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for SecretString {
+    fn from(value: &str) -> Self {
+        Self(value.to_owned())
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl fmt::Display for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl std::ops::Deref for SecretString {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
 // ── TlsConfig ─────────────────────────────────────────────────────────────────
 
 /// Optional mutual-TLS settings for webhook delivery to one contract.
@@ -808,73 +863,6 @@ impl TlsConfig {
     }
 }
 
-// ── SecretString ──────────────────────────────────────────────────────────────
-
-/// A string holding sensitive material (e.g. a webhook signing secret).
-///
-/// `Debug` and `Display` always print `<redacted>`, so the value can never leak
-/// through `{:?}` / `{}` formatting in logs, panics or error contexts. Use
-/// [`SecretString::expose_secret`] (or deref to `&str`) at the single point
-/// where the raw value is actually needed, e.g. HMAC signing.
-#[derive(Clone, PartialEq, Eq, Deserialize, JsonSchema)]
-#[serde(transparent)]
-pub struct SecretString(String);
-
-impl schemars::JsonSchema for SecretString {
-    fn schema_name() -> String {
-        "SecretString".to_string()
-    }
-
-    fn json_schema(_gen: &mut schemars::gen::SchemaGenerator) -> schemars::schema::Schema {
-        schemars::schema::Schema::Object(schemars::schema::SchemaObject {
-            instance_type: Some(schemars::schema::InstanceType::String.into()),
-            ..Default::default()
-        })
-    }
-}
-
-impl SecretString {
-    pub fn new(value: impl Into<String>) -> Self {
-        Self(value.into())
-    }
-
-    /// Returns the raw secret value. Never log the result.
-    pub fn expose_secret(&self) -> &str {
-        &self.0
-    }
-}
-
-impl std::ops::Deref for SecretString {
-    type Target = str;
-    fn deref(&self) -> &str {
-        &self.0
-    }
-}
-
-impl From<String> for SecretString {
-    fn from(value: String) -> Self {
-        Self(value)
-    }
-}
-
-impl From<&str> for SecretString {
-    fn from(value: &str) -> Self {
-        Self(value.to_owned())
-    }
-}
-
-impl fmt::Debug for SecretString {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("<redacted>")
-    }
-}
-
-impl fmt::Display for SecretString {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("<redacted>")
-    }
-}
-
 // ── WatchedContract ───────────────────────────────────────────────────────────
 
 /// A single entry in a contract's `rules` list: either an inline rule
@@ -912,6 +900,7 @@ pub struct WatchedContract {
     /// Optional secret sent as X-TxWatch-Secret header on every webhook POST.
     /// Supports `${ENV_VAR}` interpolation (e.g. `webhook_secret = "${MY_SECRET}"`).
     /// Wrapped in [`SecretString`] so `{:?}` formatting never prints the value.
+    #[serde(default)]
     #[schemars(with = "Option<String>")]
     pub webhook_secret: Option<SecretString>,
     #[serde(default)]
@@ -1241,6 +1230,20 @@ impl WatchedContract {
     /// `'G'` → Classic). Defaults to `Soroban` for unrecognised prefixes.
     pub fn contract_type(&self) -> ContractType {
         ContractType::from_contract_id(&self.contract_id).unwrap_or(ContractType::Soroban)
+    }
+
+    /// Plaintext webhook secret, if configured. Never log the result.
+    pub fn webhook_secret_str(&self) -> Option<&str> {
+        self.webhook_secret.as_ref().map(SecretString::expose_secret)
+    }
+
+    /// Horizon base URL used for API requests: the per-contract `horizon_url`
+    /// override when set, otherwise the network default.
+    pub fn horizon_base_url(&self) -> &str {
+        self.horizon_url
+            .as_deref()
+            .unwrap_or_else(|| self.network.horizon_base_url())
+            .trim_end_matches('/')
     }
 
     pub fn validate(&mut self) -> Result<()> {
@@ -1580,7 +1583,7 @@ pub const MAX_CONTRACTS: usize = 100;
 //    needless ceremony and break test ergonomics across the workspace.
 // 3. Deserialization: Serde deserialization directly into the struct remains idiomatic and clean;
 //    runtime validation via `validate()` provides richer error reporting with field contexts.
-#[derive(Debug, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct AppConfig {
     pub poll_interval_seconds: u64,
@@ -1633,6 +1636,26 @@ pub struct AppConfig {
     /// Warn-only: a failed probe never aborts the poller. Default: false.
     #[serde(default)]
     pub horizon_startup_check: bool,
+    /// Whether suppressed (rate-limited/deduplicated) alerts are still annotated
+    /// and surfaced (Issue #745). Unset means the annotation is enabled.
+    #[serde(default)]
+    pub include_suppressed_annotations: Option<bool>,
+    /// Number of records requested per Horizon page (Issue #653). Must be within
+    /// [`MIN_HORIZON_PAGE_SIZE`]..=[`MAX_HORIZON_PAGE_SIZE`].
+    #[serde(default = "default_horizon_page_size")]
+    pub horizon_page_size: u32,
+    /// Optional path to a file where undeliverable webhook payloads are appended
+    /// (dead-letter queue). Unset disables dead-lettering.
+    #[serde(default)]
+    pub dead_letter_file: Option<PathBuf>,
+    /// Maximum size in bytes the dead-letter file may grow to before rotation.
+    /// Unset means unbounded.
+    #[serde(default)]
+    pub dead_letter_max_bytes: Option<u64>,
+    /// When enabled, rule-set lint findings are treated as validation errors
+    /// instead of warnings.
+    #[serde(default)]
+    pub strict_rule_lints: bool,
     /// Client-side Horizon request budget shared across all contracts (Issue #652).
     ///
     /// Caps the total number of Horizon requests per minute issued by this
@@ -1660,6 +1683,10 @@ pub const MIN_HORIZON_MAX_REQUESTS_PER_MINUTE: u64 = 12;
 
 fn default_webhook_timeout_seconds() -> Option<u64> {
     Some(DEFAULT_WEBHOOK_TIMEOUT_SECONDS)
+}
+
+fn default_horizon_page_size() -> u32 {
+    DEFAULT_HORIZON_PAGE_SIZE
 }
 
 fn default_http_pool_max_idle_per_host() -> Option<usize> {
@@ -3815,6 +3842,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            strict_rule_lints: false,
             horizon_page_size: DEFAULT_HORIZON_PAGE_SIZE,
             dead_letter_file: None,
             dead_letter_max_bytes: None,
@@ -3901,6 +3929,8 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            strict_rule_lints: false,
+            horizon_page_size: DEFAULT_HORIZON_PAGE_SIZE,
             dead_letter_file: None,
             dead_letter_max_bytes: None,
         };
@@ -4281,6 +4311,7 @@ webhook_url = "https://example.com/hook"
             webhook_timeout_seconds: None,
             allow_internal_webhook_urls: None,
             horizon_startup_check: false,
+            strict_rule_lints: false,
             horizon_page_size: DEFAULT_HORIZON_PAGE_SIZE,
             dead_letter_file: None,
             dead_letter_max_bytes: None,

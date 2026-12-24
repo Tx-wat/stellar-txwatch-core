@@ -1,14 +1,15 @@
 use std::{fmt, path::{Path, PathBuf}, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
-use clap::{Parser, Subcommand};
-use reqwest::Client;
+use clap::{Parser, Subcommand, ValueEnum};
+use reqwest::{Client, StatusCode};
 use tokio::sync::{watch, RwLock};
 use tracing::{info, warn};
-use txwatch_config::{AppConfig, TomlSourceSpan};
+use txwatch_config::{AppConfig, TomlSourceSpan, WatchedContract};
 use serde::Deserialize;
 use txwatch_notifier::{
-    build_client, send_webhook_once_with_cycle_id, test_payload_with_network,
+    build_client, build_client_with_settings, send_webhook_once_compressed,
+    test_payload_with_network, HttpClientSettings,
 };
 
 mod stream;
@@ -224,10 +225,6 @@ const VERSION: &str = concat!(
     about   = "Stellar Soroban contract monitor & webhook alert engine"
 )]
 struct Cli {
-    /// Print version information and exit
-    #[arg(short = 'V', long = "version", action = clap::ArgAction::Version)]
-    version: Option<bool>,
-
     /// Path to the TOML config file [env: TXWATCH_CONFIG]
     #[arg(short, long, env = "TXWATCH_CONFIG", default_value = "config/example.toml")]
     config: PathBuf,
@@ -292,6 +289,11 @@ enum Command {
         /// Only watch contracts whose label matches one of these (comma-separated)
         #[arg(long, value_delimiter = ',')]
         contracts: Option<Vec<String>>,
+
+        /// Before polling, look up each contract_id on Horizon and warn (without
+        /// failing) when it is not found on the configured network.
+        #[arg(long)]
+        check_contracts: bool,
 
         /// Output format for the `--poll-once --dry-run` report: `text` (default) or `json`.
         #[arg(long, value_enum, default_value_t = OutputFormat::Text)]
@@ -818,6 +820,15 @@ fn render_import_toml(doc: &ImportDocument) -> String {
     out
 }
 
+/// Output format for the `validate` subcommand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+enum OutputFormat {
+    /// Human-readable summary (default).
+    Text,
+    /// Machine-readable JSON, for CI pipelines.
+    Json,
+}
+
 // ── Validate summary formatter ────────────────────────────────────────────────
 
 /// Renders the human-readable summary printed by the `validate` subcommand.
@@ -872,6 +883,313 @@ impl fmt::Display for ValidateSummary<'_> {
             writeln!(f)?;
         }
         Ok(())
+    }
+}
+
+// ── Startup banner ────────────────────────────────────────────────────────────
+
+/// Renders the human-readable startup banner printed when the watch engine starts.
+struct StartupBanner<'a> {
+    config: &'a AppConfig,
+}
+
+impl fmt::Display for StartupBanner<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let cfg = self.config;
+        let mut networks: Vec<String> = cfg
+            .contracts
+            .iter()
+            .map(|c| c.network.display_name().to_string())
+            .collect();
+        networks.sort();
+        networks.dedup();
+        let networks = if networks.is_empty() {
+            "none".to_string()
+        } else {
+            networks.join(", ")
+        };
+
+        writeln!(f, "╔══════════════════════════════════════════════════════════╗")?;
+        writeln!(f, "║  txwatch — Stellar Soroban contract monitor              ║")?;
+        writeln!(f, "╚══════════════════════════════════════════════════════════╝")?;
+        writeln!(f, "  version        : {}", VERSION)?;
+        writeln!(f, "  contracts      : {}", cfg.contracts.len())?;
+        writeln!(f, "  networks       : {}", networks)?;
+        writeln!(f, "  poll_interval  : {}s", cfg.poll_interval_seconds)?;
+        Ok(())
+    }
+}
+
+// ── Validate JSON output ──────────────────────────────────────────────────────
+
+/// Results of the optional `validate` network checks for one contract.
+/// `None` means the check was not requested.
+#[derive(Default, Clone, Copy)]
+struct ContractChecks {
+    webhook_reachable: Option<bool>,
+    contract_found: Option<bool>,
+}
+
+/// Builds the JSON document printed by `validate --output json` (Issue #530).
+///
+/// The webhook secret is never included — only whether one is set.
+fn validate_json(cfg: &AppConfig, checks: &[ContractChecks]) -> serde_json::Value {
+    let contracts: Vec<serde_json::Value> = cfg
+        .contracts
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let mut entry = serde_json::json!({
+                "label": c.label,
+                "contract_id": c.contract_id,
+                "network": c.network.as_str(),
+                "webhook_url": c.webhook_url,
+                "secret": if c.webhook_secret.is_some() { "set" } else { "none" },
+                "rules": c.rules.iter().map(|r| r.label()).collect::<Vec<_>>(),
+                "horizon": c.horizon_base_url(),
+            });
+            let check = checks.get(i).copied().unwrap_or_default();
+            if let Some(reachable) = check.webhook_reachable {
+                entry["webhook_reachable"] = serde_json::Value::Bool(reachable);
+            }
+            if let Some(found) = check.contract_found {
+                entry["contract_found"] = serde_json::Value::Bool(found);
+            }
+            entry
+        })
+        .collect();
+
+    serde_json::json!({
+        "valid": true,
+        "poll_interval_seconds": cfg.poll_interval_seconds,
+        "contracts": contracts,
+    })
+}
+
+// ── Webhook reachability helper ───────────────────────────────────────────────
+
+/// Returns `Ok(true)` if the endpoint responded with a non-error status,
+/// `Ok(false)` if it responded with an error status, and `Err` on transport failure.
+async fn check_webhook_reachable(client: &Client, url: &str) -> Result<bool> {
+    let resp = client
+        .head(url)
+        .send()
+        .await
+        .with_context(|| format!("HEAD request to '{}' failed", url))?;
+    Ok(!resp.status().is_client_error() && !resp.status().is_server_error()
+        && resp.status() != StatusCode::NOT_FOUND)
+}
+
+/// Runs the webhook reachability check for every contract, logging a warning
+/// for each unreachable endpoint. Returns one result per contract.
+async fn check_all_webhooks(client: &Client, contracts: &[WatchedContract]) -> Vec<bool> {
+    let mut results = Vec::with_capacity(contracts.len());
+    for c in contracts {
+        let ok = match check_webhook_reachable(client, &c.webhook_url).await {
+            Err(e) => {
+                warn!(webhook_url = %c.webhook_url, contract = %c.label, error = %e, "webhook reachability check failed");
+                false
+            }
+            Ok(false) => {
+                warn!(webhook_url = %c.webhook_url, contract = %c.label, "webhook endpoint is unreachable");
+                false
+            }
+            Ok(true) => true,
+        };
+        results.push(ok);
+    }
+    results
+}
+
+// ── Contract existence check (Issue #525) ─────────────────────────────────────
+
+/// Looks up `contract_id` via `GET {horizon_base}/accounts/{contract_id}`.
+///
+/// Returns `Ok(true)` when Horizon knows the address, `Ok(false)` on 404, and
+/// `Err` on transport failures or any other unexpected status.
+async fn check_contract_exists(client: &Client, horizon_base: &str, contract_id: &str) -> Result<bool> {
+    let url = format!("{}/accounts/{}", horizon_base.trim_end_matches('/'), contract_id);
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .with_context(|| format!("GET {} failed", url))?;
+    match resp.status() {
+        s if s.is_success() => Ok(true),
+        StatusCode::NOT_FOUND => Ok(false),
+        s => anyhow::bail!("Horizon returned HTTP {} for {}", s, url),
+    }
+}
+
+/// Checks every contract against its network's Horizon. Never fails: a missing
+/// contract or an unreachable Horizon only produces a warning, since the
+/// contract may simply not have been deployed yet.
+///
+/// Returns one entry per contract: `Some(found)` when Horizon answered, or
+/// `None` when the lookup itself failed.
+async fn check_all_contracts(client: &Client, contracts: &[WatchedContract]) -> Vec<Option<bool>> {
+    let mut results = Vec::with_capacity(contracts.len());
+    for c in contracts {
+        let horizon = c.horizon_base_url();
+        let result = match check_contract_exists(client, horizon, &c.contract_id).await {
+            Ok(true) => Some(true),
+            Ok(false) => {
+                warn!(
+                    contract = %c.label,
+                    contract_id = %c.contract_id,
+                    network = %c.network.as_str(),
+                    horizon = %horizon,
+                    "contract_id not found on the configured network — check the network setting or deployment"
+                );
+                Some(false)
+            }
+            Err(e) => {
+                warn!(contract = %c.label, contract_id = %c.contract_id, error = %e, "contract existence check failed");
+                None
+            }
+        };
+        results.push(result);
+    }
+    results
+}
+
+fn check_http_client() -> Result<Client> {
+    Client::builder()
+        .timeout(Duration::from_secs(15))
+        .build()
+        .context("failed to build HTTP client")
+}
+
+// ── Tracing ───────────────────────────────────────────────────────────────────
+
+/// Installs the log subscriber. Logs go to stderr so that stdout carries only
+/// command output (e.g. `validate --output json` stays machine-parseable).
+fn init_tracing() {
+    use tracing_subscriber::{fmt, EnvFilter};
+    fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .with_target(false)
+        .with_writer(std::io::stderr)
+        .init();
+}
+
+// ── Tests ─────────────────────────────────────────────────────────────────────
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use txwatch_config::Network;
+
+    fn contract(label: &str, contract_id: &str, network: Network, webhook_url: &str) -> WatchedContract {
+        WatchedContract {
+            label: label.to_string(),
+            contract_id: contract_id.to_string(),
+            network,
+            rules: vec![],
+            webhook_url: webhook_url.to_string(),
+            webhook_secret: None,
+            test_horizon_base_url: None,
+            horizon_url: None,
+            max_alerts_per_cycle: None,
+            webhook_timeout_seconds: None,
+            allow_internal_webhook_urls: None,
+            tags: None,
+            tls: None,
+            webhook_tls_cert_pem: None,
+            webhook_compress: false,
+        }
+    }
+
+    fn fixed_config() -> AppConfig {
+        // Deserialise (without validation) so every optional field takes its default.
+        let mut cfg: AppConfig =
+            serde_json::from_value(serde_json::json!({ "poll_interval_seconds": 30, "contracts": [] }))
+                .expect("minimal AppConfig should deserialise");
+        cfg.contracts = vec![
+            contract(
+                "alpha",
+                "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAD2KM",
+                Network::Testnet,
+                "https://example.com/hook-a",
+            ),
+            contract(
+                "beta",
+                "CBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBSC4",
+                Network::Mainnet,
+                "https://example.com/hook-b",
+            ),
+            contract(
+                "gamma",
+                "CCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCCC",
+                Network::Testnet,
+                "https://example.com/hook-c",
+            ),
+        ];
+        cfg
+    }
+
+    #[test]
+    fn startup_banner_snapshot() {
+        let cfg = fixed_config();
+        let rendered = StartupBanner { config: &cfg }.to_string();
+        let expected = format!(
+            "╔══════════════════════════════════════════════════════════╗\n\
+             ║  txwatch — Stellar Soroban contract monitor              ║\n\
+             ╚══════════════════════════════════════════════════════════╝\n\
+             \x20 version        : {}\n\
+             \x20 contracts      : 3\n\
+             \x20 networks       : Stellar Mainnet, Stellar Testnet\n\
+             \x20 poll_interval  : 30s\n",
+            VERSION
+        );
+        assert_eq!(rendered, expected);
+    }
+
+    #[test]
+    fn validate_json_lists_contracts_with_label_rules_and_webhook_url() {
+        let mut cfg = fixed_config();
+        cfg.contracts[0].rules = vec![txwatch_config::AlertRule::AnyTransaction];
+        cfg.contracts[1].webhook_secret = Some("super-secret".into());
+
+        let json = validate_json(&cfg, &[]);
+        let contracts = json["contracts"].as_array().expect("contracts array");
+        assert_eq!(json["valid"], true);
+        assert_eq!(json["poll_interval_seconds"], 30);
+        assert_eq!(contracts.len(), 3);
+        assert_eq!(contracts[0]["label"], "alpha");
+        assert_eq!(contracts[0]["webhook_url"], "https://example.com/hook-a");
+        assert_eq!(contracts[0]["rules"], serde_json::json!(["AnyTransaction"]));
+        assert_eq!(contracts[1]["secret"], "set");
+        assert!(contracts[0].get("contract_found").is_none());
+        assert!(
+            !json.to_string().contains("super-secret"),
+            "secret must never appear in JSON output"
+        );
+    }
+
+    #[test]
+    fn validate_json_includes_check_results_when_run() {
+        let cfg = fixed_config();
+        let checks = vec![
+            ContractChecks { webhook_reachable: Some(true), contract_found: Some(false) },
+            ContractChecks::default(),
+            ContractChecks::default(),
+        ];
+        let json = validate_json(&cfg, &checks);
+        assert_eq!(json["contracts"][0]["webhook_reachable"], true);
+        assert_eq!(json["contracts"][0]["contract_found"], false);
+        assert!(json["contracts"][1].get("webhook_reachable").is_none());
+    }
+
+    #[test]
+    fn debug_output_redacts_webhook_secret() {
+        let mut cfg = fixed_config();
+        cfg.contracts[0].webhook_secret = Some("super-secret".into());
+        let dumped = format!("{:?}", cfg);
+        assert!(!dumped.contains("super-secret"), "Debug leaked secret: {}", dumped);
+        assert!(dumped.contains("<redacted>"));
     }
 }
 
@@ -1044,16 +1362,6 @@ async fn main() -> Result<()> {
 
     match cli.command {
         Command::Schema => {
-            let schema = serde_json::to_string_pretty(&AppConfig::json_schema())?;
-            println!("{}", schema);
-            return Ok(());
-        }
-        
-        Command::Healthcheck => {
-            check_container_process()?;
-            return Ok(());
-        }
-        
             // Schema generation must be feature-independent: always emit the
             // same AppConfig::json_schema() document regardless of which
             // optional features are compiled in, and keep stdout free of logs.
@@ -1062,34 +1370,30 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Validate { check_webhooks, check_contracts, output } => {
-            let cfg = load_config(&cli.config)
-                .with_context(|| format!("failed to load config from {}", cli.config.display()))?;
-            match output {
-                OutputFormat::Text => print!("{}", ValidateSummary { config: &cfg }),
-                OutputFormat::Json => {
-                    println!("{}", serde_json::to_string_pretty(&validate_json(&cfg))?)
+            let cfg = AppConfig::from_file(&cli.config)?;
+
+            let mut checks = vec![ContractChecks::default(); cfg.contracts.len()];
+            if check_webhooks || check_contracts {
+                let client = check_http_client()?;
+                if check_webhooks {
+                    for (check, ok) in checks.iter_mut().zip(check_all_webhooks(&client, &cfg.contracts).await) {
+                        check.webhook_reachable = Some(ok);
+                    }
+                }
+                if check_contracts {
+                    for (check, found) in checks.iter_mut().zip(check_all_contracts(&client, &cfg.contracts).await) {
+                        check.contract_found = found;
+                    }
                 }
             }
 
-            if check_webhooks {
-                let client = Client::builder()
-                    .timeout(Duration::from_secs(15))
-                    .build()
-                    .context("failed to build HTTP client")?;
-
-                for c in &cfg.contracts {
-                    match check_webhook_reachable(&client, &c.webhook_url).await {
-                        Err(e) => {
-                            warn!(webhook_url = %c.webhook_url, contract = %c.label, error = %e, "webhook reachability check failed");
-                        }
-                        Ok(false) => {
-                            warn!(webhook_url = %c.webhook_url, contract = %c.label, "webhook endpoint is unreachable");
-                        }
-                        Ok(true) => {
-                            info!(webhook_url = %c.webhook_url, contract = %c.label, "webhook reachable");
-                        }
-                    }
-                }
+            match output {
+                OutputFormat::Text => print!("{}", ValidateSummary { config: &cfg }),
+                OutputFormat::Json => println!(
+                    "{}",
+                    serde_json::to_string_pretty(&validate_json(&cfg, &checks))
+                        .context("failed to serialise validate output")?
+                ),
             }
 
             if check_contracts {
@@ -1511,25 +1815,6 @@ async fn main() -> Result<()> {
             }
         }
 
-        Command::Healthcheck => {
-            // Simple health check: verify PID 1 is alive (running in container)
-            // If this process is PID 1, it means we're running in a container and are alive
-            #[cfg(unix)]
-            {
-                let pid = std::process::id();
-                if pid == 1 {
-                    Ok(())
-                } else {
-                    Err(anyhow::anyhow!("not running as PID 1"))
-                }
-            }
-            #[cfg(not(unix))]
-            {
-                // On non-Unix systems, just return OK (not in a container)
-                Ok(())
-            }
-        }
-
         Command::Watch {
             dry_run,
             from_beginning,
@@ -1539,6 +1824,7 @@ async fn main() -> Result<()> {
             stream_token,
             stream_signing_secret,
             contracts,
+            check_contracts,
             report,
         } => {
             let mut cfg = load_config(&cli.config)
@@ -1547,6 +1833,13 @@ async fn main() -> Result<()> {
             if let Some(labels) = &contracts {
                 apply_contract_label_filter(&mut cfg, labels)?;
             }
+
+            if check_contracts {
+                let client = check_http_client()?;
+                check_all_contracts(&client, &cfg.contracts).await;
+            }
+
+            info!("\n{}", StartupBanner { config: &cfg });
 
             if stream_addr.is_some() {
                 warn!("--stream-addr is deprecated; use --ops-addr to serve /metrics and /stream on one listener");
@@ -1622,28 +1915,6 @@ fn apply_contract_label_filter(cfg: &mut AppConfig, labels: &[String]) -> Result
     }
 
     Ok(())
-}
-
-/// Sends a HEAD request to `url` and reports whether the endpoint responded.
-/// Any HTTP response (including 405 Method Not Allowed) counts as reachable;
-/// only 5xx responses and transport errors are treated as unreachable.
-async fn check_webhook_reachable(client: &Client, url: &str) -> Result<bool> {
-    let resp = client.head(url).send().await?;
-    Ok(!resp.status().is_server_error())
-}
-
-/// Queries `GET {horizon}/accounts/{contract_id}`. Returns `Ok(false)` on 404
-/// (contract not present on that network) and `Ok(true)` on any success status.
-async fn check_contract_exists(client: &Client, horizon: &str, contract_id: &str) -> Result<bool> {
-    let url = format!("{}/accounts/{}", horizon.trim_end_matches('/'), contract_id);
-    let resp = client.get(&url).send().await?;
-    if resp.status() == reqwest::StatusCode::NOT_FOUND {
-        return Ok(false);
-    }
-    if !resp.status().is_success() {
-        anyhow::bail!("Horizon returned HTTP {} for {}", resp.status(), url);
-    }
-    Ok(true)
 }
 
 /// Collects every Soroban function name referenced by a contract's configured

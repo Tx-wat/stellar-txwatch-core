@@ -14,7 +14,7 @@ use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use serde_json;
 use std::fs;
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{broadcast, oneshot, watch};
 use tracing::{debug, error, info, warn};
 use txwatch_config::{AppConfig, WatchedContract};
 use txwatch_notifier::{
@@ -586,7 +586,7 @@ pub async fn run_with_shutdown(
     dry_run: bool,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    run_internal(cfg, dry_run, false, shutdown_rx).await
+    run_internal(cfg, dry_run, false, shutdown_rx, None).await
 }
 
 /// Full internal entry point with all options.
@@ -596,7 +596,19 @@ pub async fn run_with_options(
     from_beginning: bool,
     shutdown_rx: watch::Receiver<bool>,
 ) -> Result<()> {
-    run_internal(cfg, dry_run, from_beginning, shutdown_rx).await
+    run_internal(cfg, dry_run, from_beginning, shutdown_rx, None).await
+}
+
+/// Like [`run_with_options`], but also publishes every fired alert (as its JSON
+/// payload) on `alerts_tx`, e.g. for the CLI's SSE `/stream` endpoint.
+pub async fn run_with_broadcast(
+    cfg: AppConfig,
+    dry_run: bool,
+    from_beginning: bool,
+    shutdown_rx: watch::Receiver<bool>,
+    alerts_tx: Option<broadcast::Sender<String>>,
+) -> Result<()> {
+    run_internal(cfg, dry_run, from_beginning, shutdown_rx, alerts_tx).await
 }
 
 async fn run_internal(
@@ -604,6 +616,7 @@ async fn run_internal(
     dry_run: bool,
     from_beginning: bool,
     mut shutdown_rx: watch::Receiver<bool>,
+    alerts_tx: Option<broadcast::Sender<String>>,
 ) -> Result<()> {
     let webhook_dns_overrides = txwatch_config::resolve_webhook_hosts(&cfg.contracts)?;
     let client = build_http_client_with_overrides(&cfg, &webhook_dns_overrides)?;
@@ -1211,6 +1224,16 @@ impl HorizonClient for Client {
 /// starting cursors as `run_with_shutdown`. Returns the number of contracts whose
 /// poll failed; a contract that fails is logged and does not stop the others.
 pub async fn run_once(cfg: AppConfig, dry_run: bool) -> Result<usize> {
+    run_once_with_broadcast(cfg, dry_run, None).await
+}
+
+/// Like [`run_once`], but also publishes every fired alert (as its JSON payload)
+/// on `alerts_tx`.
+pub async fn run_once_with_broadcast(
+    cfg: AppConfig,
+    dry_run: bool,
+    alerts_tx: Option<broadcast::Sender<String>>,
+) -> Result<usize> {
     let client = build_http_client(&cfg)?;
     let page_size = resolve_horizon_page_size(&cfg)?;
     let mut cursors = initial_cursors(&cfg);
@@ -1723,6 +1746,15 @@ fn reset_idle_counter(contract_id: &str) {
             alert_count += 1;
             info!(contract = %contract.label, rule = %payload.rule_triggered,
                 tx = %payload.transaction_hash, "rule matched");
+
+            if let Some(tx) = alerts_tx {
+                match serde_json::to_string(&payload) {
+                    // A send error only means no SSE client is subscribed right now.
+                    Ok(json) => { let _ = tx.send(json); }
+                    Err(e) => warn!(contract = %contract.label, error = %e,
+                        "failed to serialise alert for broadcast"),
+                }
+            }
 
             if dry_run {
                 info!(contract = %contract.label, rule = %payload.rule_triggered,

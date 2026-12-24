@@ -1009,7 +1009,7 @@ pub(crate) async fn process_page(
                     client,
                     &contract.webhook_url,
                     &payload,
-                    contract.webhook_secret.as_deref(),
+                    contract.webhook_secret_str(),
                     shutdown_rx,
                 )
                 .await

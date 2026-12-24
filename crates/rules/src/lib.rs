@@ -910,36 +910,8 @@ pub fn evaluate_with_tracker(
 
     rules
         .iter()
-        .filter_map(|rule| match eval_rule_with_clock(rule, tx, contract_id, tracker, &clock) {
-            Ok(true) => Some(AlertPayload {
-                label: label.to_string(),
-                contract_id: contract_id.to_string(),
-                contract_type: ContractType::from_contract_id(contract_id)
-                    .unwrap_or(ContractType::Soroban),
-                network: network.clone(),
-                network_passphrase: passphrase.clone(),
-                rule_type: rule.rule_type(),
-                rule_name: rule.name().map(str::to_string),
-                rule_triggered: rule.label(),
-                transaction_hash: tx.hash.clone(),
-                function_name: tx.function_names.first().cloned(),
-                function_names: tx.function_names.clone(),
-                amount_xlm: tx.amount_stroops.map(|s| s / 10_000_000),
-                amount_stroops: tx.amount_stroops,
-                payments: tx.payments.clone(),
-                fee_charged_stroops: tx.fee_charged_stroops,
-                operation_count: tx.operation_count,
-                memo_type: tx.memo_type.clone(),
-                memo: tx.memo.clone(),
-                timestamp,
-                timestamp_iso: timestamp_iso.clone(),
-                horizon_link: horizon_link.clone(),
-                explorer_link: explorer_link.clone(),
-                ledger_sequence: tx.ledger_sequence,
-                source_account: tx.source_account.clone(),
-                tags: tags.cloned(),
-                suppressed_since_last: None,
-            }),
+        .filter_map(|rule| match eval_rule(rule, tx, contract_id, tracker) {
+            Ok(true) => Some(AlertPayload::new(&ctx, tx, rule)),
             Ok(false) => None,
             Err(e) => {
                 tracing::warn!(
@@ -1702,6 +1674,7 @@ mod tests {
             memo: None,
             result_code: None,
             source_account: None,
+            ledger_sequence: None,
             signer_count: None,
             contract_idle_secs: None,
         }
@@ -1807,7 +1780,7 @@ mod tests {
             let ctx = PayloadContext {
                 label: "Label",
                 contract_id,
-                network: "testnet",
+                network: &Network::Testnet,
                 horizon_base: "https://horizon-testnet.stellar.org",
                 explorer_base: "https://stellar.expert/explorer/testnet",
                 tags: None,
@@ -1921,8 +1894,8 @@ mod tests {
     fn alert_payload_new_populates_fields_from_context_and_transaction() {
         let ctx = PayloadContext {
             label: "Label",
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
-            network: "testnet",
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            network: &Network::Testnet,
             horizon_base: "https://horizon-testnet.stellar.org",
             explorer_base: "https://stellar.expert/explorer/testnet",
             tags: None,
@@ -1933,7 +1906,7 @@ mod tests {
         let payload = AlertPayload::new(&ctx, &tx, &AlertRule::AnyTransaction);
 
         assert_eq!(payload.label, "Label");
-        assert_eq!(payload.network, "testnet");
+        assert_eq!(payload.network, Network::Testnet);
         assert_eq!(payload.rule_type, "AnyTransaction");
         assert_eq!(payload.rule_triggered, "AnyTransaction");
         assert_eq!(payload.transaction_hash, "abc123");
@@ -1961,8 +1934,8 @@ mod tests {
         let tx = make_tx(false, &[], None);
         let payloads = evaluate(
             "Label",
-            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
-            "testnet",
+            "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            &Network::Testnet,
             "https://horizon-testnet.stellar.org",
             "https://stellar.expert/explorer/testnet",
             &[AlertRule::AnyTransaction, AlertRule::TransactionFailed],
@@ -2027,6 +2000,7 @@ mod tests {
             memo_type: None,
             memo: None,
             source_account: None,
+            ledger_sequence: None,
         }
     }
 
@@ -2621,6 +2595,7 @@ mod tests {
             memo_type: None,
             memo: None,
             source_account: None,
+            ledger_sequence: None,
         };
 
         let explicit = EnrichedTransaction::from_horizon(raw(Some("100")), vec![], None, Some(999)).unwrap();
@@ -2746,12 +2721,13 @@ mod tests {
                 memo: None,
                 result_code: None,
                 source_account: None,
+                ledger_sequence: None,
                 signer_count: None,
                 contract_idle_secs: None,
             };
             let mut payloads = evaluate(
-                "L", "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
-                "testnet", horizon_base, explorer_base,
+                "L", "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                &Network::Testnet, horizon_base, explorer_base,
                 &[AlertRule::AnyTransaction], None, &tx,
             );
             payloads.remove(0)
@@ -2779,8 +2755,8 @@ mod tests {
         let tx = make_tx(true, &[], None);
         let ctx = PayloadContext {
             label: "TestContract",
-            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
-            network: "testnet",
+            contract_id: "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            network: &Network::Testnet,
             horizon_base: "https://horizon-testnet.stellar.org/",
             explorer_base: "https://stellar.expert/explorer/testnet/",
             tags: None,
@@ -3095,6 +3071,7 @@ mod tests {
             memo_type: None,
             memo: None,
             source_account: Some(SOURCE.into()),
+            ledger_sequence: None,
         };
         let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
         assert_eq!(enriched.source_account.as_deref(), Some(SOURCE));
@@ -3114,6 +3091,7 @@ mod tests {
             memo_type: None,
             memo: None,
             source_account: None,
+            ledger_sequence: None,
         };
         let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
         assert_eq!(enriched.timestamp.year(), 2024);
@@ -3127,21 +3105,23 @@ mod tests {
             successful: true,
             paging_token: "2".into(),
             fee_charged: None,
+            operation_count: None,
             envelope_xdr: None,
             result_xdr: None,
             memo_type: Some("text".into()),
             memo: Some("order-1234".into()),
             source_account: None,
+            ledger_sequence: None,
         };
         let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
         assert_eq!(enriched.memo_type.as_deref(), Some("text"));
         assert_eq!(enriched.memo.as_deref(), Some("order-1234"));
 
         let payloads = evaluate(
-            "L", "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAABSC4",
-            "testnet", "https://horizon-testnet.stellar.org",
+            "L", "CAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            &Network::Testnet, "https://horizon-testnet.stellar.org",
             "https://stellar.expert/explorer/testnet",
-            &[AlertRule::AnyTransaction], &enriched,
+            &[AlertRule::AnyTransaction], None, &enriched,
         );
         assert_eq!(payloads[0].memo_type.as_deref(), Some("text"));
         assert_eq!(payloads[0].memo.as_deref(), Some("order-1234"));
@@ -3193,6 +3173,7 @@ mod tests {
             memo_type: None,
             memo: None,
             source_account: None,
+            ledger_sequence: None,
         };
         let result = EnrichedTransaction::from_horizon(raw, vec![], None, None);
         assert!(result.is_err(), "expected Err for invalid timestamp");
@@ -3270,6 +3251,7 @@ mod tests {
             memo_type: None,
             memo: None,
             source_account: None,
+            ledger_sequence: None,
         };
         let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
         assert_eq!(enriched.operation_count, Some(5));
@@ -3294,6 +3276,7 @@ mod tests {
             memo_type: None,
             memo: None,
             source_account: None,
+            ledger_sequence: None,
         };
         let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
         assert_eq!(enriched.operation_count, None);
@@ -3406,6 +3389,7 @@ mod tests {
             memo_type: None,
             memo: None,
             source_account: Some("GABC1234567890".into()),
+            ledger_sequence: None,
         };
         let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
         assert_eq!(enriched.source_account.as_deref(), Some("GABC1234567890"));
@@ -3440,6 +3424,7 @@ mod tests {
             memo_type: None,
             memo: None,
             source_account: None,
+            ledger_sequence: None,
         };
         let enriched = EnrichedTransaction::from_horizon(raw, vec![], None, None).unwrap();
         assert_eq!(enriched.ledger_sequence, None);
