@@ -5,11 +5,16 @@ license = "Apache-2.0"
 edition = "2021"
 publish   = false
 
+[features]
+metrics = ["dep:prometheus"]
+
 [dependencies]
 txwatch-config = { path = "../config" }
 txwatch-rules = { path = "../rules" }
 reqwest       = { workspace = true, features = ["native-tls"] }
+serde         = { workspace = true }
 serde_json    = { workspace = true }
+flate2        = "1"
 anyhow        = { workspace = true }
 tokio         = { workspace = true }
 tracing       = { workspace = true }
@@ -17,16 +22,20 @@ chrono        = { workspace = true }
 hmac          = { workspace = true }
 sha2          = { workspace = true }
 hex           = { workspace = true }
-serde         = { workspace = true }
-flate2        = "1"
+zeroize       = { workspace = true }
+prometheus    = { version = "0.14", default-features = false, optional = true }
 
 [dev-dependencies]
 wiremock      = "0.6"
 tokio         = { workspace = true }
-tracing-subscriber = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["registry", "fmt"] }
+tracing-test  = "0.2"
 rcgen         = "0.13"
 tokio-rustls  = "0.26"
 hyper         = { version = "1", features = ["server", "http1"] }
 hyper-util    = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 rustls-pemfile = "2"
+hmac          = { workspace = true }
+sha2          = { workspace = true }
+hex           = { workspace = true }

@@ -1,185 +1,141 @@
-//! Horizon REST API response shapes.
+//! Horizon client and contract polling (DEAD CODE - not currently used).
 //!
-//! These types are used to deserialise the JSON returned by the Horizon API.
-//! They are intentionally minimal — only the fields TxWatch needs are captured;
-//! unknown fields are ignored so the code stays forward-compatible.
+//! This module contains experimental/alternative implementations of Horizon
+//! integration patterns. The active implementations are in lib.rs.
+//! Future refactorings may consolidate these approaches.
 
+use anyhow::Result;
 use serde::Deserialize;
-use std::time::Instant;
-use txwatch_rules::{HorizonOperation, HorizonTransaction};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-// ── Latency metric ───────────────────────────────────────────────────────────
-
-/// Name of the histogram tracking Horizon request duration in seconds.
-pub(crate) const HORIZON_LATENCY_METRIC: &str = "txwatch_horizon_latency_seconds";
-
-/// `le` bucket bounds (seconds) suitable for HTTP API latency.
-pub(crate) const HORIZON_LATENCY_BUCKETS: &[f64] = &[0.1, 0.25, 0.5, 1.0, 2.5, 5.0];
-
-/// Records the duration of a Horizon request against the
-/// `txwatch_horizon_latency_seconds` histogram, labelled by `endpoint`.
-///
-/// `endpoint` is one of `"transactions"` or `"operations"`.
-pub(crate) fn observe_horizon_latency(endpoint: &str, started: Instant) {
-    let elapsed = started.elapsed().as_secs_f64();
-    metrics::histogram!(HORIZON_LATENCY_METRIC, "endpoint" => endpoint.to_string())
-        .record(elapsed);
+/// A single transaction record returned by Horizon.
+#[derive(Debug, Clone, Deserialize)]
+pub struct TransactionRecord {
+    pub id: String,
+    pub paging_token: String,
 }
 
-// ── Account kind ─────────────────────────────────────────────────────────────
-
-/// The kind of Stellar address being watched.
-///
-/// Soroban contract addresses (C-addresses) and classic payment accounts
-/// (G-addresses) are both served by the same Horizon
-/// `/accounts/{id}/transactions` endpoint, so the polling URL is identical for
-/// both. This enum exists so callers can reason about the address type without
-/// re-parsing the string.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AccountKind {
-    /// A Soroban contract address (starts with `C`).
-    Contract,
-    /// A classic Stellar account (starts with `G`).
-    Classic,
-}
-
-impl AccountKind {
-    /// Classify a 56-character Stellar address by its leading character.
-    ///
-    /// Returns `None` for anything that is not a well-formed C- or G-address.
-    pub(crate) fn from_address(address: &str) -> Option<Self> {
-        if address.len() != 56 {
-            return None;
-        }
-        match address.as_bytes().first() {
-            Some(b'C') => Some(AccountKind::Contract),
-            Some(b'G') => Some(AccountKind::Classic),
-            _ => None,
-        }
-    }
+/// Result of a single `poll_contract` invocation.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PollResult {
+    pub transactions: usize,
+    pub alerts: usize,
+    pub cursor: Option<String>,
 }
 
 // ── Transactions endpoint ─────────────────────────────────────────────────────
 
-/// A Horizon transaction record that may include inline operations returned
-/// when the `join=operations` query parameter is used.
-#[derive(Deserialize)]
-pub(crate) struct HorizonTransactionWithOps {
-    /// The transaction record. `source_account` is captured on
-    /// `HorizonTransaction` itself (via `#[serde(rename = "source_account")]`),
-    /// and `#[serde(flatten)]` passes it through unchanged here.
-    #[serde(flatten)]
-    pub tx: HorizonTransaction,
-    /// Inline operations embedded by Horizon when `join=operations` is used.
-    #[serde(default)]
-    pub operations: Vec<HorizonOperation>,
-}
+// NOTE: HorizonTransactionWithOps and pagination types are defined in lib.rs
+// to serve as the canonical wire format. This module should not duplicate them.
 
-/// Top-level response envelope for `GET /accounts/{id}/transactions`.
+/// Per-status-code counters backing the `txwatch_horizon_errors_total` metric.
 ///
-/// This shape is returned for both C-addresses (contracts) and G-addresses
-/// (classic accounts), so the same polling path works for both.
-#[derive(Deserialize)]
-pub(crate) struct HorizonPage {
-    pub _embedded: Embedded,
-}
+/// Indexed by HTTP status code (0..=599); codes outside that range are ignored.
+static HORIZON_ERRORS_TOTAL: [AtomicU64; 600] = [const { AtomicU64::new(0) }; 600];
 
-/// `_embedded` wrapper inside a Horizon page response.
-#[derive(Deserialize)]
-pub(crate) struct Embedded {
-    pub records: Vec<HorizonTransactionWithOps>,
-}
-
-// ── Operations endpoint ───────────────────────────────────────────────────────
-
-/// Top-level response envelope for `GET /transactions/{hash}/operations`.
-#[derive(Deserialize)]
-pub(crate) struct OperationsPage {
-    pub _embedded: OpsEmbedded,
-}
-
-/// `_embedded` wrapper inside an operations page response.
-#[derive(Deserialize)]
-pub(crate) struct OpsEmbedded {
-    pub records: Vec<HorizonOperation>,
-}
-
-// ── Instrumented fetches ──────────────────────────────────────────────────────
-
-/// Fetch a page of transactions for `account_id`, recording the request
-/// duration under the `transactions` endpoint label.
-pub(crate) async fn fetch_transactions_page(
-    client: &reqwest::Client,
-    base_url: &str,
-    account_id: &str,
-) -> Result<HorizonPage, reqwest::Error> {
-    let started = Instant::now();
-    let url = format!("{base_url}/accounts/{account_id}/transactions?join=operations");
-    let result = client.get(&url).send().await?.error_for_status()?.json().await;
-    observe_horizon_latency("transactions", started);
-    result
-}
-
-/// Fetch the Soroban operation details for a transaction, recording the request
-/// duration under the `operations` endpoint label.
-pub(crate) async fn fetch_soroban_details(
-    client: &reqwest::Client,
-    base_url: &str,
-    tx_hash: &str,
-) -> Result<OperationsPage, reqwest::Error> {
-    let started = Instant::now();
-    let url = format!("{base_url}/transactions/{tx_hash}/operations");
-    let result = client.get(&url).send().await?.error_for_status()?.json().await;
-    observe_horizon_latency("operations", started);
-    result
-}
-
-// ── Startup connectivity check ────────────────────────────────────────────────
-
-/// Probe a single Horizon base URL with `GET /fee_stats`.
-///
-/// Returns `Ok(())` when the endpoint answers with a success status, and an
-/// error describing the failure otherwise. This is used by the startup
-/// connectivity check to surface misconfiguration early; callers log a warning
-/// on failure rather than aborting startup.
-pub(crate) async fn check_connectivity(
-    client: &reqwest::Client,
-    base_url: &str,
-) -> Result<(), reqwest::Error> {
-    let url = format!("{base_url}/fee_stats");
-    client.get(&url).send().await?.error_for_status()?;
-    Ok(())
-}
-
-/// Run the startup connectivity check against each unique Horizon base URL.
-///
-/// A single request is sent per unique URL. Failures are logged as warnings and
-/// never abort startup. When `enabled` is `false` the check is skipped entirely
-/// (controlled by the `horizon_startup_check` config flag).
-pub(crate) async fn startup_connectivity_check(
-    client: &reqwest::Client,
-    base_urls: &[String],
-    enabled: bool,
-) {
-    if !enabled {
-        return;
+/// Record a Horizon error for the given HTTP status code, incrementing the
+/// `txwatch_horizon_errors_total{status_code="<code>"}` counter.
+pub fn record_horizon_error(status_code: u16) {
+    if let Some(counter) = HORIZON_ERRORS_TOTAL.get(status_code as usize) {
+        counter.fetch_add(1, Ordering::Relaxed);
     }
+}
 
-    let mut seen: Vec<&str> = Vec::new();
-    for base_url in base_urls {
-        let base_url = base_url.as_str();
-        if seen.contains(&base_url) {
-            continue;
-        }
-        seen.push(base_url);
+/// Return the current value of `txwatch_horizon_errors_total` for a status code.
+pub fn horizon_errors_total(status_code: u16) -> u64 {
+    HORIZON_ERRORS_TOTAL
+        .get(status_code as usize)
+        .map(|c| c.load(Ordering::Relaxed))
+        .unwrap_or(0)
+}
 
-        if let Err(err) = check_connectivity(client, base_url).await {
-            tracing::warn!(
-                horizon_url = base_url,
-                error = %err,
-                "Horizon startup connectivity check failed; continuing anyway"
-            );
+// ── Transactions URL builder ──────────────────────────────────────────────────
+
+/// Default number of transactions requested per Horizon page.
+pub const DEFAULT_HORIZON_PAGE_SIZE: u32 = 200;
+
+/// Minimum accepted `horizon_page_size` value.
+pub const MIN_HORIZON_PAGE_SIZE: u32 = 50;
+
+/// Maximum accepted `horizon_page_size` value.
+pub const MAX_HORIZON_PAGE_SIZE: u32 = 200;
+
+/// Validate a configured Horizon page size, returning a labelled error when it
+/// falls outside the supported range.
+pub fn validate_horizon_page_size(page_size: u32) -> Result<u32> {
+    if !(MIN_HORIZON_PAGE_SIZE..=MAX_HORIZON_PAGE_SIZE).contains(&page_size) {
+        anyhow::bail!(
+            "horizon_page_size must be between {} and {}, got {}",
+            MIN_HORIZON_PAGE_SIZE,
+            MAX_HORIZON_PAGE_SIZE,
+            page_size
+        );
+    }
+    Ok(page_size)
+}
+
+/// Build the Horizon transactions URL for the given base URL, optional cursor
+/// and page size. This is the single place where the `limit` and
+/// `join=operations` query parameters are constructed.
+pub fn build_transactions_url(base_url: &str, cursor: Option<&str>, page_size: u32) -> String {
+    let base = base_url.trim_end_matches('/');
+    let mut url = format!(
+        "{}/transactions?limit={}&join=operations",
+        base, page_size
+    );
+    if let Some(cursor) = cursor {
+        url.push_str("&cursor=");
+        url.push_str(cursor);
+    }
+    url
+}
+
+/// Fetch a single page of transactions from Horizon, counting non-success
+/// HTTP status responses in `txwatch_horizon_errors_total`.
+pub fn fetch_page<C: HorizonClient>(
+    client: &C,
+    cursor: Option<&str>,
+) -> Result<TransactionPage> {
+    match client.fetch_transactions(cursor) {
+        Ok(page) => Ok(page),
+        Err(err) => {
+            if let Some(status) = err.downcast_ref::<HorizonStatusError>() {
+                record_horizon_error(status.status_code);
+            }
+            Err(err)
         }
+    }
+}
+
+/// Error carrying the HTTP status code returned by Horizon.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HorizonStatusError {
+    pub status_code: u16,
+}
+
+impl std::fmt::Display for HorizonStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "horizon returned non-success status {}", self.status_code)
+    }
+}
+
+impl std::error::Error for HorizonStatusError {}
+
+// ── Horizon URL resolution ────────────────────────────────────────────────────
+
+/// Resolve the effective Horizon base URL for a contract.
+///
+/// A per-contract `horizon_url` override takes precedence over the network
+/// default so that users with private Horizon nodes can point individual
+/// contracts at their own endpoint. When no override is set (or it is blank),
+/// `network_default` is used.
+pub(crate) fn resolve_horizon_url<'a>(
+    contract_override: Option<&'a str>,
+    network_default: &'a str,
+) -> &'a str {
+    match contract_override {
+        Some(url) if !url.trim().is_empty() => url,
+        _ => network_default,
     }
 }
 
@@ -187,62 +143,131 @@ pub(crate) async fn startup_connectivity_check(
 mod tests {
     use super::*;
 
-    /// Minimal HTTP server that answers every request with a fixed status code.
-    async fn spawn_status_server(status: u16) -> String {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        use tokio::net::TcpListener;
+    #[test]
+    fn resolve_prefers_contract_override() {
+        let resolved = resolve_horizon_url(
+            Some("https://private-horizon.example.com"),
+            "https://horizon-testnet.stellar.org",
+        );
+        assert_eq!(resolved, "https://private-horizon.example.com");
+    }
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
+    #[test]
+    fn resolve_falls_back_to_network_default() {
+        let resolved = resolve_horizon_url(None, "https://horizon-testnet.stellar.org");
+        assert_eq!(resolved, "https://horizon-testnet.stellar.org");
+    }
 
-        tokio::spawn(async move {
-            loop {
-                let (mut socket, _) = match listener.accept().await {
-                    Ok(pair) => pair,
-                    Err(_) => break,
-                };
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 1024];
-                    let _ = socket.read(&mut buf).await;
-                    let response = format!(
-                        "HTTP/1.1 {status} X\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                    );
-                    let _ = socket.write_all(response.as_bytes()).await;
-                    let _ = socket.shutdown().await;
-                });
+    #[test]
+    fn resolve_ignores_blank_override() {
+        let resolved = resolve_horizon_url(Some("   "), "https://horizon-testnet.stellar.org");
+        assert_eq!(resolved, "https://horizon-testnet.stellar.org");
+    }
+
+    #[test]
+    fn build_transactions_url_reflects_configured_page_size() {
+        let url = build_transactions_url(
+            "https://horizon-testnet.stellar.org",
+            None,
+            75,
+        );
+        assert_eq!(
+            url,
+            "https://horizon-testnet.stellar.org/transactions?limit=75&join=operations"
+        );
+    }
+
+    #[test]
+    fn build_transactions_url_includes_cursor_and_strips_trailing_slash() {
+        let url = build_transactions_url(
+            "https://horizon-testnet.stellar.org/",
+            Some("cursor-abc"),
+            50,
+        );
+        assert_eq!(
+            url,
+            "https://horizon-testnet.stellar.org/transactions?limit=50&join=operations&cursor=cursor-abc"
+        );
+    }
+
+    #[test]
+    fn validate_horizon_page_size_accepts_range_bounds() {
+        assert_eq!(validate_horizon_page_size(50).unwrap(), 50);
+        assert_eq!(validate_horizon_page_size(200).unwrap(), 200);
+    }
+
+    #[test]
+    fn validate_horizon_page_size_rejects_out_of_range() {
+        let too_small = validate_horizon_page_size(49).unwrap_err().to_string();
+        assert!(
+            too_small.contains("horizon_page_size"),
+            "error should be labelled: {too_small}"
+        );
+        let too_large = validate_horizon_page_size(201).unwrap_err().to_string();
+        assert!(
+            too_large.contains("horizon_page_size"),
+            "error should be labelled: {too_large}"
+        );
+    }
+
+    struct TwoPageHorizon {
+        pages: std::cell::RefCell<Vec<TransactionPage>>,
+        cursors: std::cell::RefCell<Vec<Option<String>>>,
+    }
+
+    impl HorizonClient for TwoPageHorizon {
+        fn fetch_transactions(&self, cursor: Option<&str>) -> Result<TransactionPage> {
+            self.cursors.borrow_mut().push(cursor.map(|c| c.to_string()));
+            let mut pages = self.pages.borrow_mut();
+            if pages.is_empty() {
+                Ok(empty_page())
+            } else {
+                Ok(pages.remove(0))
             }
-        });
-
-        format!("http://{addr}")
+        }
     }
 
-    #[tokio::test]
-    async fn connectivity_check_succeeds_on_200() {
-        let base_url = spawn_status_server(200).await;
-        let client = reqwest::Client::new();
-        assert!(check_connectivity(&client, &base_url).await.is_ok());
+    fn page_of(n: usize, prefix: &str) -> TransactionPage {
+        TransactionPage {
+            embedded: EmbeddedRecords {
+                records: (0..n)
+                    .map(|i| TransactionRecord {
+                        id: format!("{prefix}-{i}"),
+                        paging_token: format!("{prefix}-token-{i}"),
+                    })
+                    .collect(),
+            },
+        }
     }
 
-    #[tokio::test]
-    async fn connectivity_check_fails_on_503() {
-        let base_url = spawn_status_server(503).await;
-        let client = reqwest::Client::new();
-        assert!(check_connectivity(&client, &base_url).await.is_err());
-    }
+    #[test]
+    fn pagination_follows_cursor_at_configured_page_size() {
+        let page_size = 50u32;
+        let client = TwoPageHorizon {
+            pages: std::cell::RefCell::new(vec![
+                page_of(page_size as usize, "p1"),
+                page_of(3, "p2"),
+            ]),
+            cursors: std::cell::RefCell::new(Vec::new()),
+        };
 
-    #[tokio::test]
-    async fn startup_check_does_not_abort_on_failure() {
-        let base_url = spawn_status_server(503).await;
-        let client = reqwest::Client::new();
-        // Must return normally (warn only) even when the endpoint is unhealthy.
-        startup_connectivity_check(&client, &[base_url], true).await;
-    }
+        let first = poll_contract(&client, None).expect("first poll should succeed");
+        assert_eq!(first.transactions, page_size as usize);
+        let cursor = first.cursor.clone().expect("cursor should advance");
 
-    #[tokio::test]
-    async fn startup_check_skipped_when_disabled() {
-        let client = reqwest::Client::new();
-        // Unreachable URL is fine because the check is disabled.
-        startup_connectivity_check(&client, &["http://127.0.0.1:1".to_string()], false).await;
+        let second = poll_contract(&client, Some(&cursor)).expect("second poll should succeed");
+        assert_eq!(second.transactions, 3);
+        assert_eq!(
+            client.cursors.borrow().as_slice(),
+            &[None, Some(cursor.clone())]
+        );
+
+        let url = build_transactions_url(
+            "https://horizon-testnet.stellar.org",
+            Some(&cursor),
+            page_size,
+        );
+        assert!(url.contains(&format!("limit={page_size}")));
     }
 
     #[test]

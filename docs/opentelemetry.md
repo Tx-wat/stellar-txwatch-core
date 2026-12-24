@@ -104,6 +104,38 @@ export OTEL_SERVICE_NAME="txwatch"
 txwatch --config config/example.toml
 ```
 
+## Rule-tuning fields on poll-cycle spans
+
+Each poll cycle emits a span that aggregates rule activity across the cycle. In
+addition to transaction and alert counts, the span carries per-rule-type
+evaluated/matched counters so you can tune rules without enabling per-miss debug
+logging.
+
+| Field | Description |
+| --- | --- |
+| `rule.<rule_type>.evaluated` | Number of transactions evaluated against rules of this type during the cycle. |
+| `rule.<rule_type>.matched` | Number of those evaluations that matched at least one rule of this type. |
+
+The field set is bounded by the configured rule types, so cardinality stays
+predictable. The same numbers are also exposed as the optional, feature-gated
+counter `txwatch_rule_evaluations_total{outcome}` with `outcome` set to
+`evaluated` or `matched` (and a `rule_type` label), which lets you graph ratios
+over time in Prometheus/Grafana.
+
+### Interpreting the evaluated/matched ratio
+
+- **High evaluated, near-zero matched** — rules are too narrow (thresholds too
+  tight, `TimeWindow` windows too short, or filters too strict). Consider
+  relaxing them.
+- **High evaluated, high matched** — rules are firing broadly; check alert
+  volume for noise.
+- **Zero evaluated** — the contract is idle or no transactions reach the rule
+  type; this is not a rule-tuning signal.
+
+The per-contract 60-second summary line also prints the evaluated/matched ratio
+for each rule type, giving a quick tuning loop alongside dry-run per-rule match
+reports.
+
 ## Verifying export
 
 If no spans appear in your backend, check that:
