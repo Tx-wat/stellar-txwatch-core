@@ -5,16 +5,27 @@ on:
     branches: [main]
     paths:
       - "crates/rules/**"
+  schedule:
+    # Weekly fuzzing run (Mondays 03:00 UTC)
+    - cron: "0 3 * * 1"
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
   fuzz-rules:
-    name: Fuzz txwatch-rules (60s)
+    name: Fuzz txwatch-rules
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - from_horizon
+          - signer_count
+          - result_code
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Install nightly toolchain
         uses: dtolnay/rust-toolchain@nightly
@@ -22,6 +33,103 @@ jobs:
       - name: Install cargo-fuzz
         run: cargo install cargo-fuzz
 
-      - name: Fuzz from_horizon for 60 seconds
+      - name: Discover fuzz targets
+        id: targets
         working-directory: crates/rules
-        run: cargo fuzz run from_horizon -- -max_total_time=60
+        run: |
+          set -euo pipefail
+          # Parse [[bin]] entries from fuzz/Cargo.toml to pick up all committed targets.
+          targets=$(awk '
+            /^\[\[bin\]\]/ { in_bin = 1; next }
+            /^\[/ { in_bin = 0 }
+            in_bin && /^[[:space:]]*name[[:space:]]*=/ {
+              gsub(/^[[:space:]]*name[[:space:]]*=[[:space:]]*"/, "")
+              gsub(/".*$/, "")
+              print
+            }
+          ' fuzz/Cargo.toml)
+          if [ -z "$targets" ]; then
+            echo "::error::No fuzz targets found in crates/rules/fuzz/Cargo.toml"
+            exit 1
+          fi
+          echo "Discovered targets:"
+          echo "$targets"
+          {
+            echo "list<<EOF"
+            echo "$targets"
+            echo "EOF"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Run fuzz targets
+        id: fuzz
+        working-directory: crates/rules
+        env:
+          TARGETS: ${{ steps.targets.outputs.list }}
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -uo pipefail
+          # Short budgets for PR smoke runs; longer budgets for scheduled/manual runs.
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            BUDGET_ARGS="-runs=1000"
+          else
+            BUDGET_ARGS="-runs=100000"
+          fi
+
+          summary_file="$GITHUB_STEP_SUMMARY"
+          echo "## Fuzz results" >> "$summary_file"
+          echo "" >> "$summary_file"
+          echo "| Target | Iterations | Status |" >> "$summary_file"
+          echo "| --- | --- | --- |" >> "$summary_file"
+
+          failed=0
+          while IFS= read -r target; do
+            [ -z "$target" ] && continue
+            echo "::group::Fuzzing $target ($BUDGET_ARGS)"
+            log_file="fuzz-${target}.log"
+            set +e
+            cargo fuzz run "$target" -- $BUDGET_ARGS 2>&1 | tee "$log_file"
+            status=${PIPESTATUS[0]}
+            set -e
+
+            # cargo-fuzz prints "Done N runs in ..." on completion.
+            iterations=$(grep -oE 'Done [0-9]+ runs' "$log_file" | tail -n1 | grep -oE '[0-9]+' || true)
+            if [ -z "$iterations" ]; then
+              iterations=$(grep -oE '[0-9]+ runs' "$log_file" | tail -n1 | grep -oE '[0-9]+' || true)
+            fi
+            [ -z "$iterations" ] && iterations="0"
+
+            if [ "$status" -eq 0 ]; then
+              echo "| \`$target\` | $iterations | pass |" >> "$summary_file"
+            else
+              echo "| \`$target\` | $iterations | **FAIL** |" >> "$summary_file"
+              failed=1
+              {
+                echo ""
+                echo "### Crash in \`$target\`"
+                echo ""
+                echo "Reproduce locally with:"
+                echo ""
+                echo '```'
+                echo "cd crates/rules && cargo fuzz run $target"
+                echo '```'
+              } >> "$summary_file"
+            fi
+            echo "::endgroup::"
+          done <<< "$TARGETS"
+
+          if [ "$failed" -ne 0 ]; then
+            echo "::error::One or more fuzz targets failed; see job summary for reproducing commands."
+            exit 1
+          fi
+
+      - name: Upload fuzz artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-artifacts-${{ github.run_id }}
+          path: |
+            crates/rules/fuzz/artifacts/
+            crates/rules/fuzz/corpus/
+            crates/rules/fuzz-*.log
+          if-no-files-found: ignore
+          retention-days: 30

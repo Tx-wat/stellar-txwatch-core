@@ -33,6 +33,7 @@ async fn main() -> anyhow::Result<()> {
 
     // In-memory config for a testnet contract
     let config = AppConfig {
+        include_suppressed_annotations: None,
         poll_interval_seconds: 10,
         cursor_file: None,
         http_pool_max_idle_per_host: None,
@@ -59,6 +60,8 @@ async fn main() -> anyhow::Result<()> {
             webhook_rule_filter: Vec::new(),
             webhook_compress: false,
             enabled: true,
+            webhook_expected_status: None,
+            horizon_timeout_secs: None,
             test_horizon_base_url: None,
         }],
     };
